@@ -15,6 +15,8 @@ import (
 	resource "github.com/hashicorp/terraform-plugin-framework/resource"
 	identityschema "github.com/hashicorp/terraform-plugin-framework/resource/identityschema"
 	schema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	planmodifier "github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	stringplanmodifier "github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	types "github.com/hashicorp/terraform-plugin-framework/types"
 	client "github.com/mycloud/terraform-provider-mycloud/internal/client"
 )
@@ -50,7 +52,7 @@ func (r *StackResource) Metadata(_ context.Context, _ resource.MetadataRequest, 
 
 // Schema returns the Terraform schema for this resource.
 func (r *StackResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
-	resp.Schema = schema.Schema{MarkdownDescription: "Create a Stack", Attributes: map[string]schema.Attribute{"api_version": schema.StringAttribute{Optional: true, Computed: true}, "id": schema.StringAttribute{Computed: true}, "kind": schema.StringAttribute{Optional: true, Computed: true}, "name": schema.StringAttribute{Required: true}, "spec": schema.SingleNestedAttribute{Optional: true, Computed: true, Attributes: map[string]schema.Attribute{"replicas": schema.Int64Attribute{Optional: true, Computed: true}, "selector": schema.MapAttribute{Optional: true, Computed: true, ElementType: types.StringType}}}, "status": schema.SingleNestedAttribute{Optional: true, Computed: true, Attributes: map[string]schema.Attribute{"ready_replicas": schema.Int64Attribute{Optional: true, Computed: true}}}, "workspace": schema.StringAttribute{Required: true}}}
+	resp.Schema = schema.Schema{MarkdownDescription: "Create a Stack", Attributes: map[string]schema.Attribute{"api_version": schema.StringAttribute{Optional: true, Computed: true}, "id": schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}}, "kind": schema.StringAttribute{Optional: true, Computed: true}, "name": schema.StringAttribute{Required: true}, "spec": schema.SingleNestedAttribute{Optional: true, Computed: true, Attributes: map[string]schema.Attribute{"replicas": schema.Int64Attribute{Optional: true, Computed: true}, "selector": schema.MapAttribute{Optional: true, Computed: true, ElementType: types.StringType}}}, "status": schema.SingleNestedAttribute{Optional: true, Computed: true, Attributes: map[string]schema.Attribute{"ready_replicas": schema.Int64Attribute{Optional: true, Computed: true}}}, "workspace": schema.StringAttribute{Required: true}}}
 }
 
 // IdentitySchema returns the resource identity schema shared with the paired list resource.

@@ -425,8 +425,9 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 // Dynamic attribute can be round-tripped through tftypes' DynamicPseudoType
 // envelope (see dynamicValueFromRaw). Decoded numbers are json.Number when the
 // decoder used UseNumber (the generated CRUD always does); float64 is accepted
-// as a fallback. Arrays of a single element type become a List; arrays whose
-// elements have differing types become a Tuple (the heterogeneous case that a
+// as a fallback. Arrays whose elements all have exactly the same type
+// (compared deeply, including object attribute types) become a List; arrays
+// whose elements have differing types become a Tuple (the heterogeneous case that a
 // Dynamic array legitimately represents). Empty arrays become a List of
 // DynamicPseudoType so the element type is unconstrained.
 func inferTFTypes(raw any) (tftypes.Type, error) {
@@ -465,7 +466,12 @@ func inferTFTypes(raw any) (tftypes.Type, error) {
 		first := elemTypes[0]
 		homogeneous := true
 		for _, et := range elemTypes[1:] {
-			if !et.Is(first) {
+			// Equal, not Is: Is only compares the kind of type (any two
+			// objects, any two lists), so an array of objects with different
+			// keys was typed as a List of the first object's type and failed
+			// to parse. Equal compares attribute and element types deeply, so
+			// such an array becomes a Tuple of its element types.
+			if !et.Equal(first) {
 				homogeneous = false
 				break
 			}
