@@ -3309,12 +3309,11 @@ func TestActionFromOverride_PreflightMappings(t *testing.T) {
 	}
 }
 
-// TestNestedOneOf_StillWarns locks in the D1 boundary: a oneOf/anyOf
-// composition nested inside an object property still emits the fail-loud
-// "composition not modeled" warning (the flat attribute model cannot switch on
-// alternatives there), while a top-level oneOf response no longer warns — it
-// is wired through to the IR as a union instead.
-func TestNestedOneOf_StillWarns(t *testing.T) {
+// TestNestedOneOf_TypedVariants locks in the nested-union shape: a
+// non-discriminated oneOf nested inside an object property becomes a typed
+// variant object (one attribute per alternative) instead of a Dynamic
+// attribute, and no "composition not modeled" warning is emitted.
+func TestNestedOneOf_TypedVariants(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.1.0",
 		"info": {"title": "Nested Poly API", "version": "1.0.0"},
@@ -3341,14 +3340,25 @@ func TestNestedOneOf_StillWarns(t *testing.T) {
 	if !resp.Valid {
 		t.Fatalf("expected valid response (warning, not error), got diagnostics: %+v", resp.Diagnostics)
 	}
-	var sawNestedWarning bool
 	for _, d := range resp.Diagnostics {
-		if strings.Contains(d.Summary, "oneOf composition not modeled") {
-			sawNestedWarning = true
+		if strings.Contains(d.Summary, "composition not modeled") {
+			t.Errorf("nested oneOf is modeled and must not warn, got %+v", d)
 		}
 	}
-	if !sawNestedWarning {
-		t.Errorf("expected a nested oneOf composition warning, got diagnostics: %+v", resp.Diagnostics)
+	if resp.IRPreview == nil || len(resp.IRPreview.DataSources) == 0 {
+		t.Fatalf("expected a data source in the IR preview")
+	}
+	var pet *ir.AttributeIR
+	for i, a := range resp.IRPreview.DataSources[0].Schema.Attributes {
+		if a.Name == "pet" {
+			pet = &resp.IRPreview.DataSources[0].Schema.Attributes[i]
+		}
+	}
+	if pet == nil || !pet.Schema.VariantUnion || len(pet.Schema.Attributes) != 2 {
+		t.Fatalf("pet = %+v, want a VariantUnion with two alternatives", pet)
+	}
+	if pet.Schema.Attributes[0].Name != "object" || pet.Schema.Attributes[1].Name != "object_2" {
+		t.Errorf("alternative names = %q, %q; want object, object_2", pet.Schema.Attributes[0].Name, pet.Schema.Attributes[1].Name)
 	}
 }
 

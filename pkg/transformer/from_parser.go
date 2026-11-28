@@ -28,6 +28,13 @@ func OperationsFromSpec(spec *parser.Spec) map[string]map[HTTPMethod]Operation {
 // represent (such as boolean `items`/`additionalProperties` schemas) instead
 // of dropping them silently (L-97).
 func OperationsFromSpecWithDiagnostics(spec *parser.Spec) (map[string]map[HTTPMethod]Operation, diagnostics.Diagnostics) {
+	return OperationsFromSpecWithOptions(spec, SchemaOptions{})
+}
+
+// OperationsFromSpecWithOptions is OperationsFromSpecWithDiagnostics with
+// schema-conversion options (e.g. the recursion bound from generator.yaml
+// max_recursion_depth).
+func OperationsFromSpecWithOptions(spec *parser.Spec, opts SchemaOptions) (map[string]map[HTTPMethod]Operation, diagnostics.Diagnostics) {
 	if spec == nil || len(spec.Paths) == 0 {
 		return nil, nil
 	}
@@ -50,7 +57,7 @@ func OperationsFromSpecWithDiagnostics(spec *parser.Spec) (map[string]map[HTTPMe
 			if op == nil {
 				return
 			}
-			ops[method] = operationFromParser(spec, path, method, op, pi, &diags)
+			ops[method] = operationFromParser(spec, path, method, op, pi, opts, &diags)
 		}
 		add(MethodGet, pi.Get)
 		add(MethodPut, pi.Put)
@@ -64,7 +71,7 @@ func OperationsFromSpecWithDiagnostics(spec *parser.Spec) (map[string]map[HTTPMe
 	return out, diags
 }
 
-func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *parser.Operation, pi *parser.PathItem, diags *diagnostics.Diagnostics) Operation {
+func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *parser.Operation, pi *parser.PathItem, opts SchemaOptions, diags *diagnostics.Diagnostics) Operation {
 	out := Operation{
 		Method:      method,
 		Path:        path,
@@ -85,7 +92,7 @@ func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *
 		out.RequestBody = rb != nil && len(rb.Content) > 0
 		out.RequestMediaType = selectMediaType(rb.Content)
 		if s := firstContentSchema(rb.Content); s != nil {
-			out.RequestSchema = schemaSpecFromParser(spec, resolveSchemaRef(spec, s, diags), diags)
+			out.RequestSchema = schemaSpecFromParserWithOptions(spec, resolveSchemaRef(spec, s, diags), opts, diags)
 			// resolveSchemaRef drops the $ref, so restore the referenced schema
 			// name for union wrapper naming (D1).
 			if out.RequestSchema != nil && out.RequestSchema.RefName == "" {
@@ -116,7 +123,7 @@ func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *
 	if resp := successfulResponse(spec, op.OperationID, op.Responses, diags); resp != nil {
 		out.ResponseBody = len(resp.Content) > 0
 		if s := firstContentSchema(resp.Content); s != nil {
-			out.ResponseSchema = schemaSpecFromParser(spec, resolveSchemaRef(spec, s, diags), diags)
+			out.ResponseSchema = schemaSpecFromParserWithOptions(spec, resolveSchemaRef(spec, s, diags), opts, diags)
 			// resolveSchemaRef drops the $ref, so restore the referenced schema
 			// name for union wrapper naming (D1).
 			if out.ResponseSchema != nil && out.ResponseSchema.RefName == "" {
@@ -723,10 +730,38 @@ type schemaMemoKey struct {
 	schema     *parser.Schema
 	cycleDepth int
 }
-type schemaMemo map[schemaMemoKey]*SchemaSpec
+
+// schemaMemo carries the per-conversion memo plus the conversion options
+// (the recursion bound), so both reach every recursive step without widening
+// each signature.
+type schemaMemo struct {
+	entries        map[schemaMemoKey]*SchemaSpec
+	maxCyclicDepth int
+}
+
+func newSchemaMemo(opts SchemaOptions) schemaMemo {
+	depth := opts.MaxRecursionDepth
+	if depth <= 0 {
+		depth = maxCyclicDepth
+	}
+	return schemaMemo{entries: make(map[schemaMemoKey]*SchemaSpec), maxCyclicDepth: depth}
+}
+
+// SchemaOptions tunes the OpenAPI-schema → SchemaSpec conversion.
+type SchemaOptions struct {
+	// MaxRecursionDepth is how many times a recursive ($ref cycle) schema is
+	// expanded before the recursion is cut (generator.yaml
+	// max_recursion_depth). Zero uses the default (maxCyclicDepth). The
+	// property that would recurse past the bound is left out of the schema.
+	MaxRecursionDepth int
+}
 
 func schemaSpecFromParser(spec *parser.Spec, s *parser.Schema, diags *diagnostics.Diagnostics) *SchemaSpec {
-	return schemaSpecFromParserDepth(spec, s, 0, 0, nil, make(schemaMemo), diags)
+	return schemaSpecFromParserWithOptions(spec, s, SchemaOptions{}, diags)
+}
+
+func schemaSpecFromParserWithOptions(spec *parser.Spec, s *parser.Schema, opts SchemaOptions, diags *diagnostics.Diagnostics) *SchemaSpec {
+	return schemaSpecFromParserDepth(spec, s, 0, 0, nil, newSchemaMemo(opts), diags)
 }
 
 // applyConstraintsFromParser copies the scalar constraints (enum, const,
@@ -826,15 +861,17 @@ func schemaSpecFromParserDepth(spec *parser.Spec, s *parser.Schema, depth, cycle
 			// re-expanding the cycle on every operation. Cyclic refs are not
 			// added to the visited set: cycleDepth is the only path-varying
 			// dimension, which keeps the (schema, cycleDepth) memo sound.
-			if cycleDepth >= maxCyclicDepth {
+			if cycleDepth >= memo.maxCyclicDepth {
 				cut := &SchemaSpec{
-					Type:        schemaTypeString(s.Type),
-					Description: s.Description,
-					Format:      s.Format,
-					Nullable:    s.Nullable,
-					RefName:     refName,
+					Type:         schemaTypeString(s.Type),
+					Description:  s.Description,
+					Format:       s.Format,
+					Nullable:     s.Nullable,
+					RefName:      refName,
+					RecursionCut: true,
 				}
 				applyConstraintsFromParser(cut, s)
+				infoRecursionTruncated(diags, refName, memo.maxCyclicDepth, s.SourceLocation)
 				return cut
 			}
 			resolved := resolveSchemaRef(spec, s, diags)
@@ -901,12 +938,12 @@ func schemaSpecFromParserDepth(spec *parser.Spec, s *parser.Schema, depth, cycle
 	// is returned as a shallow copy so callers that stamp a RefName
 	// (operationFromParser, unionSpecsFromParser) never mutate the cache.
 	key := schemaMemoKey{schema: s, cycleDepth: cycleDepth}
-	if cached, ok := memo[key]; ok {
+	if cached, ok := memo.entries[key]; ok {
 		cp := *cached
 		return &cp
 	}
 	out := schemaSpecFromParserDepthInner(spec, s, depth, cycleDepth, visited, memo, diags)
-	memo[key] = out
+	memo.entries[key] = out
 	// Return a copy on the first conversion too: callers stamp a RefName on the
 	// result (operationFromParser, unionSpecsFromParser), and mutating the
 	// memoized entry would leak that name into every later ref to the same
@@ -946,6 +983,11 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 	case *parser.Schema:
 		if v != nil {
 			out.Items = schemaSpecFromParserDepth(spec, v, depth+1, cycleDepth, visited, memo, diags)
+			// An array of a cut recursive schema is itself cut: its elements
+			// have no shape left to model.
+			if out.Items != nil && out.Items.RecursionCut {
+				out.RecursionCut = true
+			}
 		}
 	case bool:
 		// items: false means no items are allowed; items: true is the permissive
@@ -965,15 +1007,39 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 			if prop == nil {
 				continue
 			}
-			if child := schemaSpecFromParserDepth(spec, prop, depth+1, cycleDepth, visited, memo, diags); child != nil {
-				out.Properties[name] = *child
+			child := schemaSpecFromParserDepth(spec, prop, depth+1, cycleDepth, visited, memo, diags)
+			if child == nil {
+				continue
 			}
+			// A property that recurses past max_recursion_depth is left out
+			// (reported once by infoRecursionTruncated) rather than kept as
+			// an empty placeholder that would render as Dynamic.
+			if child.RecursionCut {
+				// Copy before filtering: out.Required aliases the parser
+				// schema's slice.
+				kept := make([]string, 0, len(out.Required))
+				for _, r := range out.Required {
+					if r != name {
+						kept = append(kept, r)
+					}
+				}
+				out.Required = kept
+				continue
+			}
+			out.Properties[name] = *child
 		}
 	}
 	switch v := s.AdditionalProperties.(type) {
 	case *parser.Schema:
 		if v != nil {
 			out.AdditionalProperties = schemaSpecFromParserDepth(spec, v, depth+1, cycleDepth, visited, memo, diags)
+			if out.AdditionalProperties != nil && out.AdditionalProperties.RecursionCut {
+				if len(out.Properties) == 0 {
+					out.RecursionCut = true
+				} else {
+					out.AdditionalProperties = nil
+				}
+			}
 		}
 	case bool:
 		if v {
@@ -1013,9 +1079,9 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 // IR can represent the union (D1): a top-level composition (depth 0, the
 // response/request root schema) wires through to generation as a
 // discriminated SingleNestedAttribute or split resources, while a nested
-// composition still renders as a Dynamic attribute and emits a fail-loud
-// Warning (L-97) because the flat attribute model cannot switch on
-// alternatives there.
+// composition becomes a typed variant object (one attribute per alternative,
+// see typedUnionSchema) unless it is a discriminated union whose variants
+// merge.
 func flattenCompositionInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) {
 	for _, member := range s.AllOf {
 		if member == nil {
@@ -1042,15 +1108,9 @@ func flattenCompositionInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema
 	if len(s.OneOf) > 0 {
 		out.OneOf = unionSpecsFromParser(spec, s.OneOf, depth, cycleDepth, visited, memo, diags)
 		out.Discriminator = discriminatorSpecFromParser(s.Discriminator)
-		if depth > 0 {
-			warnCompositionNotModeled(diags, "oneOf", s.SourceLocation)
-		}
 	}
 	if len(s.AnyOf) > 0 {
 		out.AnyOf = unionSpecsFromParser(spec, s.AnyOf, depth, cycleDepth, visited, memo, diags)
-		if depth > 0 {
-			warnCompositionNotModeled(diags, "anyOf", s.SourceLocation)
-		}
 	}
 }
 
@@ -1065,7 +1125,7 @@ func unionSpecsFromParser(spec *parser.Spec, members []*parser.Schema, depth, cy
 			continue
 		}
 		converted := schemaSpecFromParserDepth(spec, member, depth+1, cycleDepth, visited, memo, diags)
-		if converted == nil {
+		if converted == nil || converted.RecursionCut {
 			continue
 		}
 		if converted.RefName == "" {
@@ -1232,19 +1292,34 @@ func withoutDescriptionsSlice(in []SchemaSpec, depth int) []SchemaSpec {
 	return out
 }
 
-// warnCompositionNotModeled records a warning that a oneOf/anyOf composition in a
-// nested property could not be represented as a single Terraform attribute and
-// was left as-is (Dynamic when no concrete type/properties were present). A nil
-// diags sink makes the helper a no-op so callers without a diagnostics channel
-// are not affected (L-97).
-func warnCompositionNotModeled(diags *diagnostics.Diagnostics, kind string, loc parser.SourceLocation) {
+// infoRecursionTruncated records that a recursive schema was expanded
+// maxDepth times and the property recursing deeper was left out of the
+// generated schema. Values below that depth are not managed by Terraform;
+// raising generator.yaml max_recursion_depth models more levels. It is Info,
+// not Warning: the bound is a deliberate, configurable modeling choice and the
+// schema is otherwise valid. Repeats (the same schema reached from several
+// operations) are reported once.
+func infoRecursionTruncated(diags *diagnostics.Diagnostics, refName string, maxDepth int, loc parser.SourceLocation) {
 	if diags == nil {
 		return
 	}
+	name := refName
+	if name == "" {
+		name = "(inline schema)"
+	}
+	detail := fmt.Sprintf(
+		"Schema %q is recursive. It is expanded %d level(s) deep; the property that recurses further is left out of the generated schema, so values nested deeper are not managed by Terraform. Set generator.yaml max_recursion_depth to model more levels.",
+		name, maxDepth,
+	)
+	for _, d := range *diags {
+		if d.Detail == detail {
+			return
+		}
+	}
 	*diags = diags.Append(diagnostics.Diagnostic{
-		Severity:       diagnostics.Warning,
-		Summary:        fmt.Sprintf("%s composition not modeled", kind),
-		Detail:         fmt.Sprintf("%s describes alternative schemas that the flat Terraform attribute model cannot represent; the attribute falls back to Dynamic. Split the schema or use a generator.yaml override if a concrete type is required.", kind),
+		Severity:       diagnostics.Info,
+		Summary:        "recursive schema truncated",
+		Detail:         detail,
 		SourceLocation: locPtrOrNil(loc),
 	})
 }

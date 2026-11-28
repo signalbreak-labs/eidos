@@ -78,6 +78,11 @@ type Config struct {
 	// security fix in an indirect dependency before eidos raises its floors).
 	// Nil uses the built-in defaults.
 	GoModule *GoModuleConfig `yaml:"go_module,omitempty" json:"go_module,omitempty"`
+	// MaxRecursionDepth is how many times a recursive schema (an item that
+	// contains items) is expanded before the recursion is cut; the property
+	// that would recurse deeper is left out of the generated schema. Zero
+	// uses the default (2).
+	MaxRecursionDepth int `yaml:"max_recursion_depth,omitempty" json:"max_recursion_depth,omitempty"`
 	// Limits caps generated output sizes against Terraform platform limits
 	// (provider schema, docs files, descriptions). Nil uses the built-in
 	// defaults; see LimitsConfig.
@@ -109,6 +114,11 @@ var (
 	moduleVersionRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+incompatible)?$`)
 	modulePathRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~/-]*$`)
 )
+
+// maxRecursionDepthLimit caps max_recursion_depth: every level multiplies
+// the generated schema of a recursive type, so an unbounded value could
+// produce a provider schema too large to load.
+const maxRecursionDepthLimit = 10
 
 // validateGoModuleConfig rejects malformed go_module values fail-loud: each
 // value is written verbatim into go.mod, so a typo would otherwise produce a
@@ -947,6 +957,9 @@ func Validate(cfg *Config) error {
 	}
 
 	errs = append(errs, validateGoModuleConfig(cfg.GoModule)...)
+	if cfg.MaxRecursionDepth < 0 || cfg.MaxRecursionDepth > maxRecursionDepthLimit {
+		errs = append(errs, fmt.Errorf("max_recursion_depth must be between 0 (default) and %d, got %d", maxRecursionDepthLimit, cfg.MaxRecursionDepth))
+	}
 
 	if err := validatePaginationConfig(cfg.Pagination, "pagination"); err != nil {
 		errs = append(errs, err)

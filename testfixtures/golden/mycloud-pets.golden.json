@@ -133,7 +133,7 @@
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "f6d9a056cb8d5d0d"
+      "body_hash": "521d9dd1609b895a"
     },
     {
       "path": "internal/provider/list_pet.go",

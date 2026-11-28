@@ -23,29 +23,125 @@ import (
 // parser/transformer diagnostics, not the schema renderer).
 func schemaIRFromSpecRecursive(spec SchemaSpec) ir.SchemaIR {
 	// Union composition (oneOf/anyOf) wins over the concrete type: the variants
-	// carry the alternative shapes (D1). Variant names come from the $ref the
-	// variant resolved to (RefName), so split-resources and the discriminator
-	// mapping can address them.
+	// carry the alternative shapes (D1). A discriminated union whose variants
+	// merge keeps its Union (the generator renders it as one object with a
+	// discriminator); any other union becomes a typed variant object.
 	if len(spec.OneOf) > 0 || len(spec.AnyOf) > 0 {
-		union := &ir.UnionType{Kind: ir.OneOf}
-		members := spec.OneOf
-		if len(members) == 0 {
-			union.Kind = ir.AnyOf
-			members = spec.AnyOf
-		}
-		for _, m := range members {
-			variant := schemaIRFromSpecRecursive(m)
-			variant.Name = m.RefName
-			union.Variants = append(union.Variants, variant)
-		}
-		if spec.Discriminator != nil {
-			union.Discriminator = &ir.DiscriminatorIR{
-				PropertyName: spec.Discriminator.PropertyName,
-				Mapping:      spec.Discriminator.Mapping,
-			}
-		}
-		return ir.SchemaIR{Union: union}
+		return typedUnionSchema(unionSchemaIRFromSpec(spec), spec)
 	}
+	return nonUnionSchemaIRFromSpec(spec)
+}
+
+// unionSchemaIRFromSpec converts a oneOf/anyOf SchemaSpec into a SchemaIR
+// carrying the raw Union. Variant names come from the $ref the variant
+// resolved to (RefName), so split-resources and the discriminator mapping can
+// address them. The resource-root union wrapper (unionWrapperAttribute) keeps
+// this form for the polymorphism strategies.
+func unionSchemaIRFromSpec(spec SchemaSpec) ir.SchemaIR {
+	union := &ir.UnionType{Kind: ir.OneOf}
+	members := spec.OneOf
+	if len(members) == 0 {
+		union.Kind = ir.AnyOf
+		members = spec.AnyOf
+	}
+	for _, m := range members {
+		variant := schemaIRFromSpecRecursive(m)
+		variant.Name = m.RefName
+		union.Variants = append(union.Variants, variant)
+	}
+	if spec.Discriminator != nil {
+		union.Discriminator = &ir.DiscriminatorIR{
+			PropertyName: spec.Discriminator.PropertyName,
+			Mapping:      spec.Discriminator.Mapping,
+		}
+	}
+	return ir.SchemaIR{Union: union}
+}
+
+// typedUnionSchema returns s (a raw Union) unchanged when it is a
+// discriminated union whose variants merge into one object — the generator
+// renders that as a SingleNestedAttribute with a DiscriminatorValidator.
+// Every other union becomes a VariantUnion object: one attribute per variant,
+// named for the variant's $ref (or its kind: string, integer, number,
+// boolean, list, map, object), of which exactly one is set. That shape is
+// typed, so it can sit inside a list and round-trip, where the Dynamic
+// fallback it replaces could not.
+func typedUnionSchema(s ir.SchemaIR, spec SchemaSpec) ir.SchemaIR {
+	if s.Union.Discriminator != nil {
+		if merged, err := ApplyDynamicUnion(&s); err == nil && len(merged.Attributes) > 0 {
+			return s
+		}
+	}
+	// A single-member oneOf/anyOf is just that member.
+	if len(s.Union.Variants) == 1 {
+		only := s.Union.Variants[0]
+		only.Name = ""
+		return only
+	}
+	members := spec.OneOf
+	if len(members) == 0 {
+		members = spec.AnyOf
+	}
+	used := make(map[string]bool, len(s.Union.Variants))
+	attrs := make([]ir.AttributeIR, 0, len(s.Union.Variants))
+	for i, variant := range s.Union.Variants {
+		name := variantAttributeName(variant, used)
+		desc := ""
+		if i < len(members) {
+			desc = members[i].Description
+		}
+		variant.Name = ""
+		attrs = append(attrs, ir.AttributeIR{
+			Name:        name,
+			Schema:      variant,
+			Description: desc,
+			Computed:    true,
+		})
+	}
+	return ir.SchemaIR{Attributes: attrs, VariantUnion: true}
+}
+
+// variantAttributeName names a union variant's attribute: the snake_cased
+// $ref name when the variant has one, else its kind. A repeated name gets a
+// numeric suffix (string, string_2) so every variant has its own attribute.
+func variantAttributeName(v ir.SchemaIR, used map[string]bool) string {
+	base := SanitizeAttributeName(ToSnakeCase(v.Name))
+	if strings.TrimSpace(v.Name) == "" || base == "" {
+		base = variantKindName(v)
+	}
+	name := base
+	for n := 2; used[name]; n++ {
+		name = fmt.Sprintf("%s_%d", base, n)
+	}
+	used[name] = true
+	return name
+}
+
+// variantKindName describes a union variant by the kind of value it holds.
+func variantKindName(v ir.SchemaIR) string {
+	switch {
+	case v.Collection != nil && v.Collection.Kind == ir.Map:
+		return "map"
+	case v.Collection != nil:
+		return "list"
+	case len(v.Attributes) > 0 || len(v.Blocks) > 0 || v.VariantUnion:
+		return "object"
+	}
+	switch v.Type {
+	case ir.TypeString:
+		return "string"
+	case ir.TypeInt:
+		return "integer"
+	case ir.TypeFloat:
+		return "number"
+	case ir.TypeBool:
+		return "boolean"
+	}
+	return "value"
+}
+
+// nonUnionSchemaIRFromSpec converts a SchemaSpec without oneOf/anyOf.
+func nonUnionSchemaIRFromSpec(spec SchemaSpec) ir.SchemaIR {
 	switch strings.ToLower(strings.TrimSpace(spec.Type)) {
 	case "string":
 		s := ir.SchemaIR{Type: ir.TypeString, Format: spec.Format}
@@ -172,6 +268,29 @@ func reconcileNestedRequestFlags(s *ir.SchemaIR, requestProp SchemaSpec, respons
 	// property's items (array) or additionalProperties (map). A collection
 	// element inherits the parent's response-echo status: the response returns
 	// the element only if it returns the enclosing collection.
+	// A variant object reconciles each alternative against the request's
+	// matching oneOf/anyOf member: every variant is an Optional input (the
+	// generated validator requires exactly one to be set) and its nested
+	// shape follows that member's request schema.
+	if s.VariantUnion {
+		members := requestProp.OneOf
+		if len(members) == 0 {
+			members = requestProp.AnyOf
+		}
+		if len(members) == 0 {
+			return
+		}
+		for i := range s.Attributes {
+			a := &s.Attributes[i]
+			a.Required = false
+			a.Optional = true
+			a.Computed = responseEchoes
+			if i < len(members) {
+				reconcileNestedRequestFlags(&a.Schema, members[i], responseEchoes)
+			}
+		}
+		return
+	}
 	if s.Collection != nil {
 		if s.Collection.Kind == ir.Map {
 			if requestProp.AdditionalProperties != nil {
@@ -1522,7 +1641,7 @@ func unionWrapperAttribute(spec SchemaSpec) ir.AttributeIR {
 	if name == "" {
 		name = "value"
 	}
-	schema := schemaIRFromSpecRecursive(spec)
+	schema := unionSchemaIRFromSpec(spec)
 	// Carry the component schema name (e.g. "Pet") so SelectStrategy can match
 	// per-oneOf generator.yaml overrides and SplitResources can name the split
 	// base. Computed marks the wrapper as an output shape, so the dynamic-union

@@ -28,8 +28,9 @@ paths: {}
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected circular ref #/components/schemas/Node, got %v", refs)
 	}
-	if len(diags) != 1 || diags[0].Severity != SeverityWarning {
-		t.Fatalf("expected one warning, got %v", diags)
+	// A recursive schema is valid OpenAPI, so the cycle is reported as Info.
+	if len(diags) != 1 || diags[0].Severity != SeverityInfo {
+		t.Fatalf("expected one info diagnostic, got %v", diags)
 	}
 
 	spec, convertDiags, err := ConvertV30(root)

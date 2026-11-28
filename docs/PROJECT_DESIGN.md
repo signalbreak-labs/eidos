@@ -1340,7 +1340,7 @@ All three build the config from the IR via `generator.GenerateConfig` in `pkg/ge
 **Package**: `pkg/transformer/` (normalization phase; the `normalizer_*.go` files)
 
 **Responsibilities**:
-1. **`$ref` resolution**: Recursively dereference all JSON Pointer `$ref` entries. Circular references are detected by the parser and produce a warning; the parser marks the cyclic ref holders `Opaque`, and the transformer expands a cyclic ref up to `maxCyclicDepth` levels (preserving first-entry properties) before cutting deeper re-entry to an opaque boundary (see §12.4).
+1. **`$ref` resolution**: Recursively dereference all JSON Pointer `$ref` entries. Circular references are detected by the parser and produce an Info diagnostic; the parser marks the cyclic ref holders `Opaque`, and the transformer expands a cyclic ref up to `maxCyclicDepth` levels (preserving first-entry properties) before cutting deeper re-entry to an opaque boundary (see §12.4).
 2. **`allOf` flattening**: Merge all `allOf` schemas into a single flat object, resolving property conflicts (duplicate required fields with same type → merge; conflicting types → error).
 3. **Polymorphism normalization**: Convert `oneOf` + `discriminator` combinations into `UnionType` with `DiscriminatorIR`; `anyOf` becomes `UnionType` without a discriminator.
 4. **Parameter resolution**: Merge path-level parameters into operation-level parameters; resolve `parameters` references.
@@ -2209,7 +2209,7 @@ The parser reports diagnostics at the source location rather than failing silent
 | Invalid `$ref` target | Error with ref path and location |
 | Type mismatch | Warning with suggested coercion |
 | Unsupported keyword | Info: the parser ignores the keyword, so the diagnostic only notes an uninterpreted vendor extension |
-| Circular `$ref` | Warning; ref holder marked Opaque and expansion bounded to `maxCyclicDepth` levels |
+| Circular `$ref` | Info; ref holder marked Opaque and expansion bounded to `max_recursion_depth` levels (default 2) |
 
 #### Technology stack update
 
@@ -2420,13 +2420,13 @@ The default remains the existing dynamic-union behavior, so existing specs and c
 
 ### 12.3 `anyOf` (Inclusive Union)
 
-A top-level `anyOf` reaches the IR as a union (kind `AnyOf`) and renders with the same `dynamic_union` strategy as `oneOf`: a discriminated `anyOf` renders as a `SingleNestedAttribute` with a `DiscriminatorValidator`, and an undiscriminated one renders as a `DynamicAttribute`. Nested `anyOf` (inside properties, collection elements) is fail-loud: it emits a `warnCompositionNotModeled` Warning and falls back to `DynamicAttribute` because the flat Terraform attribute model cannot represent alternatives. No `AnyOfValidator` is emitted — the `DiscriminatorValidator` (allowed-keys check) is the only validator produced for a discriminated union.
+A top-level `anyOf` reaches the IR as a union (kind `AnyOf`) and renders with the same `dynamic_union` strategy as `oneOf`: a discriminated `anyOf` renders as a `SingleNestedAttribute` with a `DiscriminatorValidator`, and an undiscriminated one renders as a `DynamicAttribute`. Nested `anyOf` (inside properties, collection elements) renders like nested `oneOf`: a typed variant object with one optional attribute per alternative and a `UnionVariantValidator` (exactly one set). No `AnyOfValidator` is emitted — the `DiscriminatorValidator` (allowed-keys check) is the only validator produced for a discriminated union.
 
 ### 12.4 Circular References
 
 When `$ref` forms a cycle (e.g., `Person` → `children: Person[]`), the parser's
-`DetectCircularSchemaRefs` detects it and emits a `Warning` diagnostic
-("Circular schema reference" — the ref "resolves back to itself or an ancestor
+`DetectCircularSchemaRefs` detects it and emits an `Info` diagnostic (a
+recursive schema is valid OpenAPI) ("Circular schema reference" — the ref "resolves back to itself or an ancestor
 schema, forming a cycle"). Every schema whose `$ref` participates in a cycle is
 then marked `Opaque` (`markCircularSchemaRefs`); the parser marks the *ref
 holder* (the property/inline schema carrying the cyclic `$ref`), not the
@@ -2436,10 +2436,14 @@ The transformer (`schemaSpecFromParserDepth` in `pkg/transformer/from_parser.go`
 expands a cyclic ref a bounded number of levels before cutting it, rather than
 treating the first entry as an opaque boundary. `cycleDepth` counts how many
 cyclic (Opaque) `$ref` edges have been descended on the current path; a cyclic
-ref is expanded up to `maxCyclicDepth` (2) levels — preserving the first-entry
-properties of the circular schema so the generated attribute is a concrete
-object, not `DynamicAttribute` — and deeper re-entry is cut to an opaque
-(scalar-only) boundary. This keeps the IR finite and shallow: a dense cyclic
+ref is expanded up to `max_recursion_depth` levels (generator.yaml; default
+`maxCyclicDepth`, 2) — preserving the first-entry properties of the circular
+schema so the generated attribute is a concrete object, not
+`DynamicAttribute`. At the cut the recursing property (or the array/map of
+it) is left out of the schema, reported once with an `Info` diagnostic
+("recursive schema truncated"). An empty placeholder would render as Dynamic,
+which the plugin framework rejects inside a collection, so it degraded the
+whole enclosing list. This keeps the IR finite and shallow: a dense cyclic
 component graph is expanded a fixed number of levels per operation instead of
 re-expanding the whole graph, so generation terminates on specs that previously
 hung. Because cyclic refs are not added to the path-local `visited` set,
@@ -3265,10 +3269,14 @@ upstream constraint changes or a product decision is made.
   scope. An acceptance-test update step never varies an attribute whose
   constraints (const, one-member enum, degenerate numeric range, or a pattern
   admitting no second candidate) pin a single valid value.
-- **Nested `oneOf`/`anyOf`** (inside properties, collection elements) render as
-  Dynamic attributes with a fail-loud `warnCompositionNotModeled` warning. The
-  flat Terraform attribute model cannot represent alternatives, so the fallback
-  is lossy but honest. Top-level `oneOf`/`anyOf` do reach the IR as unions.
+- **Nested `oneOf`/`anyOf`** (inside properties, collection elements) that are
+  not mergeable discriminated unions render as a typed variant object: one
+  optional attribute per alternative (named for its `$ref`, or its kind:
+  `string`, `integer`, `number`, `boolean`, `list`, `map`, `object`), with a
+  `UnionVariantValidator` requiring exactly one. On the wire the object is the
+  set alternative's value; responses decode into the first alternative (in
+  spec order) whose type accepts the value. Top-level `oneOf`/`anyOf` reach the
+  IR as unions for the polymorphism strategies.
 - **OAuth2 `implicit` flow has no interceptor.** The flow is interactive
   (browser redirect) and deprecated in OAuth 2.1; `Configure` emits an
   `AddWarning` for every scheme that exposes config attributes but has no

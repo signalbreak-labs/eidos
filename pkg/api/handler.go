@@ -801,7 +801,11 @@ func buildIRPreview(spec *parser.Spec, version parser.Version, cfg *config.Confi
 	previewDiags := make(diagnostics.Diagnostics, 0, len(spec.Paths))
 	resolvePathItemReferences(spec, &previewDiags)
 	filterDiags := applyOperationFilters(spec, cfg)
-	pathOps, opsDiags := transformer.OperationsFromSpecWithDiagnostics(spec)
+	schemaOpts := transformer.SchemaOptions{}
+	if cfg != nil {
+		schemaOpts.MaxRecursionDepth = cfg.MaxRecursionDepth
+	}
+	pathOps, opsDiags := transformer.OperationsFromSpecWithOptions(spec, schemaOpts)
 	// Surface schema-conversion diagnostics (e.g. unrepresentable allOf/oneOf/
 	// anyOf composition in nested properties) instead of dropping them silently
 	// (L-97 / fail-loud). Warnings do not break Valid; Errors do.

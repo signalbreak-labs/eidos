@@ -33,7 +33,7 @@
     {
       "path": "docs/data-sources/list_animals.md",
       "reason": "documentation for data source list_animals",
-      "body_hash": "acfe928928ff59f1"
+      "body_hash": "330817d2d93b2ab8"
     },
     {
       "path": "docs/index.md",
@@ -58,7 +58,7 @@
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "e148c66337c9d01c"
+      "body_hash": "676f5f9d884427c8"
     },
     {
       "path": "go.mod",
@@ -138,7 +138,7 @@
     {
       "path": "internal/provider/data_source_list_animals.go",
       "reason": "data source complex-polymorphism-api_list_animals",
-      "body_hash": "44b61270c67ddcbd"
+      "body_hash": "6ce8d7ee75fb0790"
     },
     {
       "path": "internal/provider/data_source_list_animals_remote_test.go",
@@ -153,7 +153,7 @@
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "d55741424fc66d24"
+      "body_hash": "31839997622dd376"
     },
     {
       "path": "internal/provider/provider.go",
@@ -173,7 +173,7 @@
     {
       "path": "internal/provider/validators.go",
       "reason": "custom schema validators",
-      "body_hash": "05809b4c121df503"
+      "body_hash": "1fdb8da5a07f3f86"
     },
     {
       "path": "main.go",
@@ -185,11 +185,5 @@
       "reason": "Terraform Registry manifest",
       "body_hash": "76ac85aa7f3a523b"
     }
-  ],
-  "warnings": [
-    "anyOf composition not modeled",
-    "anyOf composition not modeled",
-    "anyOf composition not modeled",
-    "anyOf composition not modeled"
   ]
 }

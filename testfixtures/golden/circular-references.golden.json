@@ -28,7 +28,7 @@
     {
       "path": "docs/data-sources/list_departments.md",
       "reason": "documentation for data source list_departments",
-      "body_hash": "590ab45bf903f4ac"
+      "body_hash": "a001c2e5012189b8"
     },
     {
       "path": "docs/index.md",
@@ -108,7 +108,7 @@
     {
       "path": "internal/provider/data_source_list_departments.go",
       "reason": "data source circular-references-api_list_departments",
-      "body_hash": "8626684bf519b7a7"
+      "body_hash": "51cc4dbd0e3cb276"
     },
     {
       "path": "internal/provider/data_source_list_departments_remote_test.go",
@@ -123,7 +123,7 @@
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "36be31b660ad9238"
+      "body_hash": "48cbe188bac8e3d8"
     },
     {
       "path": "internal/provider/provider.go",
@@ -155,9 +155,5 @@
       "reason": "Terraform Registry manifest",
       "body_hash": "76ac85aa7f3a523b"
     }
-  ],
-  "warnings": [
-    "Circular schema reference",
-    "Circular schema reference"
   ]
 }

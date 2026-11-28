@@ -24,6 +24,7 @@ func JSONConvertFile(provider *ir.ProviderIR) File {
 		"WireNamesBody":   renderWireNames(provider),
 		"IncludeXML":      AnyResourceXMLBody(provider.Resources),
 		"IncludeWirePath": providerHasWirePath(provider.Resources),
+		"IncludeUnion":    strings.Contains(renderWireNames(provider), "#union"),
 	})
 }
 
@@ -128,6 +129,17 @@ func collectSchemaWireNames(s ir.SchemaIR, prefix string, out map[string]string)
 			collectSchemaWireNames(variant, prefix, out)
 		}
 		return
+	}
+	if s.VariantUnion {
+		// A variant object is marked with the reserved "#union" suffix (an
+		// attribute name cannot contain "#"); the value lists the variant
+		// attributes in spec order, the order the conversion tries them when
+		// decoding a response value.
+		names := make([]string, 0, len(s.Attributes))
+		for _, attr := range s.Attributes {
+			names = append(names, attr.Name)
+		}
+		out[strings.TrimSuffix(prefix, ".")+"#union"] = strings.Join(names, ",")
 	}
 	collectObjectWireNames(ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks}, prefix, out)
 }

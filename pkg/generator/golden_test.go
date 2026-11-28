@@ -45,6 +45,7 @@ var goldenCases = []struct {
 	{"constraint-validators", "../../test/specs/constraint-validators.yaml"},
 	{"etag-concurrency", "../../test/specs/etag-concurrency.yaml"},
 	{"multi-file", "../../test/specs/multi-file/openapi.yaml"},
+	{"nested-unions", "../../test/specs/nested-unions.yaml"},
 }
 
 // scaffoldMarkers are the honest, unconditional "not wired" messages that

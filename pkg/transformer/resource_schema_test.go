@@ -1,6 +1,7 @@
 package transformer
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
@@ -1699,5 +1700,54 @@ func TestAddCreateResponseAttributes_SkipsExisting(t *testing.T) {
 	}
 	if diags.HasErrors() {
 		t.Errorf("expected no errors, got %v", *diags)
+	}
+}
+
+// TestTypedUnionSchema pins the nested-union shaping: a non-discriminated
+// oneOf becomes a VariantUnion named by $ref or kind, a single-member oneOf
+// collapses to its member, and a discriminated union whose variants merge
+// keeps its Union for the generator's discriminated rendering.
+func TestTypedUnionSchema(t *testing.T) {
+	rule := SchemaSpec{Type: "object", RefName: "MatchRule", Properties: map[string]SchemaSpec{"field": {Type: "string"}}}
+	got := schemaIRFromSpecRecursive(SchemaSpec{OneOf: []SchemaSpec{{Type: "string"}, rule, {Type: "string"}}})
+	if !got.VariantUnion || got.Union != nil {
+		t.Fatalf("want a VariantUnion, got %+v", got)
+	}
+	var names []string
+	for _, a := range got.Attributes {
+		names = append(names, a.Name)
+	}
+	if strings.Join(names, ",") != "string,match_rule,string_2" {
+		t.Errorf("variant names = %v", names)
+	}
+
+	single := schemaIRFromSpecRecursive(SchemaSpec{OneOf: []SchemaSpec{rule}})
+	if single.VariantUnion || single.Union != nil || len(single.Attributes) != 1 {
+		t.Errorf("single-member oneOf should collapse to the member, got %+v", single)
+	}
+
+	cat := SchemaSpec{Type: "object", RefName: "Cat", Properties: map[string]SchemaSpec{"kind": {Type: "string"}, "meow": {Type: "string"}}}
+	dog := SchemaSpec{Type: "object", RefName: "Dog", Properties: map[string]SchemaSpec{"kind": {Type: "string"}, "bark": {Type: "string"}}}
+	disc := schemaIRFromSpecRecursive(SchemaSpec{OneOf: []SchemaSpec{cat, dog}, Discriminator: &DiscriminatorSpec{PropertyName: "kind"}})
+	if disc.Union == nil || disc.VariantUnion {
+		t.Errorf("mergeable discriminated union should keep its Union, got %+v", disc)
+	}
+}
+
+// TestReconcileNestedRequestFlags_VariantUnion pins that every alternative of
+// a request-side union is an Optional input and its object fields follow the
+// matching request member.
+func TestReconcileNestedRequestFlags_VariantUnion(t *testing.T) {
+	rule := SchemaSpec{Type: "object", Required: []string{"field"}, Properties: map[string]SchemaSpec{"field": {Type: "string"}}}
+	union := SchemaSpec{OneOf: []SchemaSpec{{Type: "string"}, rule}}
+	s := schemaIRFromSpecRecursive(union)
+	reconcileNestedRequestFlags(&s, union, true)
+	for _, a := range s.Attributes {
+		if !a.Optional || a.Required || !a.Computed {
+			t.Errorf("alternative %s flags = %+v, want Optional+Computed", a.Name, a)
+		}
+	}
+	if f := s.Attributes[1].Schema.Attributes[0]; !f.Required {
+		t.Errorf("object alternative's required field = %+v, want Required", f)
 	}
 }

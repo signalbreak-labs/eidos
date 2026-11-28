@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"reflect"
 {{ if .IncludeXML }}	"sort"
+{{ end }}{{ if .IncludeUnion }}	"strings"
 {{ end }}
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -251,6 +252,11 @@ func attrValueToJSON(value attr.Value, wireMap map[string]string, path string) (
 	case types.Map:
 		return mapToJSON(v.Elements(), wireMap, path+".*")
 	case types.Object:
+		{{ if .IncludeUnion -}}
+		if order := wireMap[path+"#union"]; order != "" {
+			return unionToJSON(v, strings.Split(order, ","), wireMap, path)
+		}
+		{{ end -}}
 		return stringMapToJSON(v.Attributes(), wireMap, path)
 	case types.Dynamic:
 		// A dynamic attribute wraps an arbitrary attr.Value; convert the
@@ -393,6 +399,11 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 		return m, nil
 	case types.Object:
 		attrTypes := v.AttributeTypes(context.Background())
+		{{ if .IncludeUnion -}}
+		if order := wireMap[path+"#union"]; order != "" {
+			return jsonToUnion(attrTypes, strings.Split(order, ","), raw, wireMap, path)
+		}
+		{{ end -}}
 		obj, ok := raw.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("expected JSON object, got %T", raw)
@@ -439,8 +450,9 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 // Dynamic attribute can be round-tripped through tftypes' DynamicPseudoType
 // envelope (see dynamicValueFromRaw). Decoded numbers are json.Number when the
 // decoder used UseNumber (the generated CRUD always does); float64 is accepted
-// as a fallback. Arrays of a single element type become a List; arrays whose
-// elements have differing types become a Tuple (the heterogeneous case that a
+// as a fallback. Arrays whose elements all have exactly the same type
+// (compared deeply, including object attribute types) become a List; arrays
+// whose elements have differing types become a Tuple (the heterogeneous case that a
 // Dynamic array legitimately represents). Empty arrays become a List of
 // DynamicPseudoType so the element type is unconstrained.
 func inferTFTypes(raw any) (tftypes.Type, error) {
@@ -479,7 +491,12 @@ func inferTFTypes(raw any) (tftypes.Type, error) {
 		first := elemTypes[0]
 		homogeneous := true
 		for _, et := range elemTypes[1:] {
-			if !et.Is(first) {
+			// Equal, not Is: Is only compares the kind of type (any two
+			// objects, any two lists), so an array of objects with different
+			// keys was typed as a List of the first object's type and failed
+			// to parse. Equal compares attribute and element types deeply, so
+			// such an array becomes a Tuple of its element types.
+			if !et.Equal(first) {
 				homogeneous = false
 				break
 			}
@@ -579,6 +596,134 @@ func jsonToStringMap(elementType attr.Type, raw any, wireMap map[string]string, 
 	}
 	return values, nil
 }
+
+{{ if .IncludeUnion -}}
+// unionToJSON converts a oneOf/anyOf variant object to the JSON value of its
+// one set alternative: the API sees the alternative itself, not an object
+// wrapping it. No alternative set omits the value; more than one is an error
+// (the schema's UnionVariantValidator rejects that configuration at plan time).
+func unionToJSON(v types.Object, order []string, wireMap map[string]string, path string) (any, bool, error) {
+	attrs := v.Attributes()
+	chosen := ""
+	for _, name := range order {
+		value, ok := attrs[name]
+		if !ok || value == nil || value.IsNull() || value.IsUnknown() {
+			continue
+		}
+		if chosen != "" {
+			return nil, false, fmt.Errorf("only one of %s may be set, got %q and %q", strings.Join(order, ", "), chosen, name)
+		}
+		chosen = name
+	}
+	if chosen == "" {
+		return nil, false, nil
+	}
+	return attrValueToJSON(attrs[chosen], wireMap, path+"."+chosen)
+}
+
+// jsonToUnion converts a JSON value into a oneOf/anyOf variant object: the
+// first alternative (in spec order) whose type accepts the value is set and
+// the others are null. Among several object alternatives, the first whose
+// attributes cover every key of the JSON object wins, so the value decodes
+// into the alternative it was written from.
+func jsonToUnion(attrTypes map[string]attr.Type, order []string, raw any, wireMap map[string]string, path string) (attr.Value, error) {
+	chosen := ""
+	for _, name := range order {
+		if unionAlternativeAccepts(attrTypes[name], raw, wireMap, path+"."+name, true) {
+			chosen = name
+			break
+		}
+	}
+	if chosen == "" {
+		for _, name := range order {
+			if unionAlternativeAccepts(attrTypes[name], raw, wireMap, path+"."+name, false) {
+				chosen = name
+				break
+			}
+		}
+	}
+	if chosen == "" {
+		return nil, fmt.Errorf("JSON value of type %T matches none of the alternatives %s", raw, strings.Join(order, ", "))
+	}
+	values := make(map[string]attr.Value, len(attrTypes))
+	for name, attrType := range attrTypes {
+		var (
+			value attr.Value
+			err   error
+		)
+		if name == chosen {
+			value, err = jsonToAttrValueOfType(attrType, raw, wireMap, path+"."+name)
+		} else {
+			value, err = nullAttrValueOfType(attrType)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("alternative %q: %w", name, err)
+		}
+		values[name] = value
+	}
+	object, diags := types.ObjectValue(attrTypes, values)
+	if diags.HasError() {
+		return nil, fmt.Errorf("%s", diags.Errors()[0].Detail())
+	}
+	return object, nil
+}
+
+// unionAlternativeAccepts reports whether a union alternative of type t can
+// hold the decoded JSON value raw. With exact set, an object alternative must
+// declare every key of the JSON object (by wire name); without it any object
+// alternative accepts any JSON object.
+func unionAlternativeAccepts(t attr.Type, raw any, wireMap map[string]string, path string, exact bool) bool {
+	switch tt := t.(type) {
+	case basetypes.StringType:
+		_, ok := raw.(string)
+		return ok
+	case basetypes.BoolType:
+		_, ok := raw.(bool)
+		return ok
+	case basetypes.Int64Type:
+		n, ok := raw.(json.Number)
+		if !ok {
+			return false
+		}
+		_, err := n.Int64()
+		return err == nil
+	case basetypes.Float64Type, basetypes.NumberType:
+		_, ok := raw.(json.Number)
+		return ok
+	case basetypes.ListType, basetypes.SetType:
+		_, ok := raw.([]any)
+		return ok
+	case basetypes.MapType:
+		_, ok := raw.(map[string]any)
+		return ok
+	case basetypes.ObjectType:
+		obj, ok := raw.(map[string]any)
+		if !ok {
+			return false
+		}
+		if !exact {
+			return true
+		}
+		known := make(map[string]bool, len(tt.AttrTypes))
+		for name := range tt.AttrTypes {
+			wire := name
+			if w, ok := wireMap[path+"."+name]; ok {
+				wire = w
+			}
+			known[wire] = true
+		}
+		for key := range obj {
+			if !known[key] {
+				return false
+			}
+		}
+		return true
+	case basetypes.DynamicType:
+		return !exact
+	}
+	return false
+}
+{{ end -}}
 
 // nullAttrValue returns the null value with the same type as current.
 func nullAttrValue(current attr.Value) (attr.Value, error) {

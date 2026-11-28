@@ -114,13 +114,20 @@ type BlockIR struct {
 // shape fields (Type/Collection/Union/Attributes/Blocks/...); producers and
 // consumers never read the flag copies on an embedded SchemaIR (N-49).
 type SchemaIR struct {
-	Name                  string               `json:"name"`
-	Description           string               `json:"description,omitempty"`
-	Type                  PrimitiveType        `json:"type,omitempty"`
-	Collection            *CollectionType      `json:"collection,omitempty"`
-	Union                 *UnionType           `json:"union,omitempty"`
-	Attributes            []AttributeIR        `json:"attributes,omitempty"`
-	Blocks                []BlockIR            `json:"blocks,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Type        PrimitiveType   `json:"type,omitempty"`
+	Collection  *CollectionType `json:"collection,omitempty"`
+	Union       *UnionType      `json:"union,omitempty"`
+	Attributes  []AttributeIR   `json:"attributes,omitempty"`
+	Blocks      []BlockIR       `json:"blocks,omitempty"`
+	// VariantUnion marks an object node whose Attributes are the alternatives
+	// of a nested oneOf/anyOf, one Optional attribute per variant in spec
+	// order. Exactly one is set; on the wire the node is the set variant's
+	// value itself (not an object holding it). This gives a typed shape to a
+	// union that would otherwise render as Dynamic — which the plugin
+	// framework rejects inside a collection.
+	VariantUnion          bool                 `json:"variant_union,omitempty"`
 	Required              bool                 `json:"required,omitempty"`
 	Optional              bool                 `json:"optional,omitempty"`
 	Computed              bool                 `json:"computed,omitempty"`

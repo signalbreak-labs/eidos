@@ -1,0 +1,144 @@
+{
+  "files": [
+    {
+      "path": ".github/workflows/release.yml",
+      "reason": "GitHub Actions release workflow",
+      "body_hash": "0fc821921ff703bc"
+    },
+    {
+      "path": ".goreleaser.yml",
+      "reason": "GoReleaser release configuration",
+      "body_hash": "cf8408555e69e95b"
+    },
+    {
+      "path": "GNUmakefile",
+      "reason": "build and test automation",
+      "body_hash": "771e0e9e2aefba94"
+    },
+    {
+      "path": "README.md",
+      "reason": "provider overview and usage guide",
+      "body_hash": "350cda63529a200d"
+    },
+    {
+      "path": "docs/index.md",
+      "reason": "provider overview and authentication guide",
+      "body_hash": "1a4dd8b8cc6ed00d"
+    },
+    {
+      "path": "docs/resources/group.md",
+      "reason": "documentation for resource group",
+      "body_hash": "6d771ff29f7202b2"
+    },
+    {
+      "path": "examples/resources/group/resource.tf",
+      "reason": "example for resource group",
+      "body_hash": "0b4ca0042b82b4e7"
+    },
+    {
+      "path": "generator.yaml",
+      "reason": "generated generator configuration",
+      "body_hash": "d12d5a3be13f25b2"
+    },
+    {
+      "path": "go.mod",
+      "reason": "Go module definition",
+      "body_hash": "3dba14a7a11ef582"
+    },
+    {
+      "path": "internal/client/client.go",
+      "reason": "generated HTTP client",
+      "body_hash": "5e77864b2f753e4f"
+    },
+    {
+      "path": "internal/client/client_test.go",
+      "reason": "generated HTTP client unit tests",
+      "body_hash": "59f359fa8462be1b"
+    },
+    {
+      "path": "internal/client/errors.go",
+      "reason": "typed API error helpers",
+      "body_hash": "7b69b0dda148a6d5"
+    },
+    {
+      "path": "internal/client/logging.go",
+      "reason": "request/response trace logging",
+      "body_hash": "9defaf534cc08195"
+    },
+    {
+      "path": "internal/client/logging_test.go",
+      "reason": "trace logging unit tests",
+      "body_hash": "3d1b897c8a09d762"
+    },
+    {
+      "path": "internal/client/models.go",
+      "reason": "request/response model structs",
+      "body_hash": "1efd23827e83c14f"
+    },
+    {
+      "path": "internal/client/pagination.go",
+      "reason": "pagination helpers",
+      "body_hash": "6c9d24e71e7e339c"
+    },
+    {
+      "path": "internal/client/retry.go",
+      "reason": "retry logic with exponential backoff",
+      "body_hash": "bf53c919903fb008"
+    },
+    {
+      "path": "internal/provider/json_convert.go",
+      "reason": "JSON/model conversion helpers for wired CRUD bodies",
+      "body_hash": "358db614dfdb2431"
+    },
+    {
+      "path": "internal/provider/provider.go",
+      "reason": "provider schema and registration",
+      "body_hash": "1859ea185fc4ba28"
+    },
+    {
+      "path": "internal/provider/provider_test.go",
+      "reason": "provider-level unit tests",
+      "body_hash": "4d0a384c58851cc5"
+    },
+    {
+      "path": "internal/provider/resource_group.go",
+      "reason": "resource nested-unions_group",
+      "body_hash": "5d64fb4e23794a32"
+    },
+    {
+      "path": "internal/provider/resource_group_acceptance_test.go",
+      "reason": "acceptance tests for resource group",
+      "body_hash": "98cbe48493658cd7"
+    },
+    {
+      "path": "internal/provider/resource_group_remote_test.go",
+      "reason": "coverage tests for resource group remote helpers",
+      "body_hash": "55c13e7f344364b8"
+    },
+    {
+      "path": "internal/provider/resource_group_test.go",
+      "reason": "unit tests for resource group",
+      "body_hash": "4d7a14cdcde968ad"
+    },
+    {
+      "path": "internal/provider/testing_helpers_test.go",
+      "reason": "shared httptest helpers for coverage tests",
+      "body_hash": "7bf536007b37e05e"
+    },
+    {
+      "path": "internal/provider/validators.go",
+      "reason": "custom schema validators",
+      "body_hash": "1dceeddcbbace477"
+    },
+    {
+      "path": "main.go",
+      "reason": "provider server entrypoint",
+      "body_hash": "813e3527d2415dd2"
+    },
+    {
+      "path": "terraform-registry-manifest.json",
+      "reason": "Terraform Registry manifest",
+      "body_hash": "76ac85aa7f3a523b"
+    }
+  ]
+}

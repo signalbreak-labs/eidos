@@ -192,3 +192,18 @@ func schemaHasDiscriminatedUnion(s ir.SchemaIR) bool {
 	}
 	return false
 }
+
+// ExampleBody returns the attributes and blocks an example or test
+// configuration should set for an object-like schema. A VariantUnion object
+// (a nested oneOf/anyOf) sets only its first alternative, because its
+// UnionVariantValidator requires exactly one; the copy is marked Required so
+// writers that emit only required attributes still set it. Any other object
+// sets all of them, subject to the caller's own filtering.
+func ExampleBody(s ir.SchemaIR) ir.ObjectSchemaIR {
+	if s.VariantUnion && len(s.Attributes) > 0 {
+		first := s.Attributes[0]
+		first.Required, first.Optional, first.Computed = true, false, false
+		return ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{first}}
+	}
+	return ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks}
+}

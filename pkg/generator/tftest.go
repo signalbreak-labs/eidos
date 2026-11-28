@@ -168,7 +168,7 @@ func writeTerraformTestProviderAttribute(h *hclBuilder, attr ir.AttributeIR) {
 	if schema.IsObjectLike(s) {
 		h.writeLinef("%s = {", attr.Name)
 		h.indent++
-		writeTerraformTestProviderBody(h, ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks})
+		writeTerraformTestProviderBody(h, schema.ExampleBody(s))
 		h.indent--
 		h.writeLinef("}")
 		return
@@ -242,7 +242,7 @@ func writeTerraformTestResourceAttribute(h *hclBuilder, attr ir.AttributeIR) {
 		h.writeLinef("%s {", attr.Name)
 		h.indent++
 		// Nested object attributes are never wired to variables (M-55).
-		writeTerraformTestResourceBody(h, ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks}, false)
+		writeTerraformTestResourceBody(h, schema.ExampleBody(s), false)
 		h.indent--
 		h.writeLinef("}")
 		return
@@ -274,7 +274,7 @@ func writeTerraformTestCollectionAttribute(h *hclBuilder, attr ir.AttributeIR, _
 			h.writeLinef("%s = [{", attr.Name)
 			h.indent++
 			// Collection elements are nested and never wired to variables (M-55).
-			writeTerraformTestResourceBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks}, false)
+			writeTerraformTestResourceBody(h, schema.ExampleBody(elem), false)
 			h.indent--
 			h.writeLinef("}]")
 			return
@@ -294,7 +294,7 @@ func writeTerraformTestCollectionAttribute(h *hclBuilder, attr ir.AttributeIR, _
 			h.writeLinef("\"key\" = {")
 			h.indent++
 			// Collection elements are nested and never wired to variables (M-55).
-			writeTerraformTestResourceBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks}, false)
+			writeTerraformTestResourceBody(h, schema.ExampleBody(elem), false)
 			h.indent--
 			h.writeLinef("}")
 			h.indent--

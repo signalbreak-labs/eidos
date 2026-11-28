@@ -530,7 +530,7 @@ func writeHCLAcceptanceAttribute(h *hclBuilder, attr ir.AttributeIR, _ string) {
 	if schema.IsObjectLike(s) {
 		h.writeLinef("%s = {", attr.Name)
 		h.indent++
-		writeHCLAcceptanceBody(h, ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks}, "")
+		writeHCLAcceptanceBody(h, schema.ExampleBody(s), "")
 		h.indent--
 		h.writeLinef("}")
 		return
@@ -558,7 +558,7 @@ func writeHCLAcceptanceCollectionAttribute(h *hclBuilder, attr ir.AttributeIR) {
 		if schema.IsObjectLike(elem) {
 			h.writeLinef("%s = [{", attr.Name)
 			h.indent++
-			writeHCLAcceptanceBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks}, "")
+			writeHCLAcceptanceBody(h, schema.ExampleBody(elem), "")
 			h.indent--
 			h.writeLinef("}]")
 			return
@@ -577,7 +577,7 @@ func writeHCLAcceptanceCollectionAttribute(h *hclBuilder, attr ir.AttributeIR) {
 			h.indent++
 			h.writeLinef(`"key" = {`)
 			h.indent++
-			writeHCLAcceptanceBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks}, "")
+			writeHCLAcceptanceBody(h, schema.ExampleBody(elem), "")
 			h.indent--
 			h.writeLinef("}")
 			h.indent--

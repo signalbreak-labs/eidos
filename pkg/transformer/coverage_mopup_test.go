@@ -60,22 +60,8 @@ func TestIsVowel(t *testing.T) {
 // TestWarnHelpersNoOpNil asserts the warning helpers are no-ops on a nil
 // diagnostics sink.
 func TestWarnHelpersNoOpNil(t *testing.T) {
-	warnCompositionNotModeled(nil, "oneOf", parser.SourceLocation{})
 	warnBooleanSchemaDropped(nil, "items", parser.SourceLocation{})
 	warnIntRangeDropped(nil, "maximum", int64(1))
-}
-
-// TestWarnCompositionNotModeled asserts a non-nil sink receives a warning whose
-// summary names the composition kind.
-func TestWarnCompositionNotModeled(t *testing.T) {
-	var diags diagnostics.Diagnostics
-	warnCompositionNotModeled(&diags, "oneOf", parser.SourceLocation{})
-	if len(diags) != 1 || diags[0].Severity != diagnostics.Warning {
-		t.Fatalf("diags = %+v, want one warning", diags)
-	}
-	if !strings.Contains(diags[0].Summary, "oneOf") || !strings.Contains(diags[0].Summary, "not modeled") {
-		t.Errorf("summary = %q, want oneOf composition not modeled", diags[0].Summary)
-	}
 }
 
 // TestWarnBooleanSchemaDropped asserts a non-nil sink receives a warning naming

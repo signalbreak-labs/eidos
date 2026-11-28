@@ -88,7 +88,7 @@
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "2e5c42d5708d0aa8"
+      "body_hash": "e51a6b1847fff3fd"
     },
     {
       "path": "internal/provider/provider.go",

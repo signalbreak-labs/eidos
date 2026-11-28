@@ -32,7 +32,14 @@ type SchemaSpec struct {
 	// to the property forces resource replacement (RequiresReplace). It is
 	// honored at the exact property it is declared on, so a nested property
 	// can be marked without touching a same-named top-level attribute.
-	ForceNew             bool
+	ForceNew bool
+	// RecursionCut marks the point where a recursive schema was cut after
+	// SchemaOptions.MaxRecursionDepth expansions (or an array/map of such a
+	// point). The IR builders leave a property with this flag out of the
+	// schema: an empty placeholder would render as Dynamic, which the plugin
+	// framework rejects inside a collection and so degraded the whole
+	// enclosing list.
+	RecursionCut         bool
 	Required             []string
 	Items                *SchemaSpec
 	Properties           map[string]SchemaSpec

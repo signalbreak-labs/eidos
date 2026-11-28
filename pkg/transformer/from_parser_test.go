@@ -998,12 +998,52 @@ func TestSchemaSpecFromParserCyclicDepthBounded(t *testing.T) {
 	if len(sub.Items.Properties) == 0 {
 		t.Fatalf("expected the expanded level to carry Department's properties, got none")
 	}
-	innerSub, ok := sub.Items.Properties["subDepartments"]
-	if !ok {
-		t.Fatal("expected inner subDepartments at the expanded level")
+	// At the cut the recursing property is left out entirely (an empty
+	// placeholder would render as Dynamic and poison enclosing lists).
+	if _, ok := sub.Items.Properties["subDepartments"]; ok {
+		t.Error("expected the recursing subDepartments dropped at maxCyclicDepth")
 	}
-	if innerSub.Items == nil || len(innerSub.Items.Properties) != 0 {
-		t.Errorf("expected the cycle to be cut at maxCyclicDepth (no nested shape past the boundary), got Properties=%v", innerSub.Items.Properties)
+	if _, ok := sub.Items.Properties["id"]; !ok {
+		t.Error("expected the expanded level to keep its non-recursive id")
+	}
+}
+
+// TestSchemaSpecFromParser_MaxRecursionDepthOption pins the configurable
+// bound: one more level is modeled per extra depth, and the truncation is
+// reported once as Info.
+func TestSchemaSpecFromParser_MaxRecursionDepthOption(t *testing.T) {
+	department := &parser.Schema{Type: "object"}
+	department.Properties = map[string]*parser.Schema{
+		"id":             {Type: "string"},
+		"subDepartments": {Type: "array", Items: &parser.Schema{Ref: "#/components/schemas/Department", Opaque: true}},
+	}
+	spec := &parser.Spec{Components: &parser.Components{Schemas: map[string]*parser.Schema{"Department": department}}}
+	levels := func(depth int) (int, diagnostics.Diagnostics) {
+		var diags diagnostics.Diagnostics
+		got := schemaSpecFromParserWithOptions(spec, &parser.Schema{Ref: "#/components/schemas/Department", Opaque: true}, SchemaOptions{MaxRecursionDepth: depth}, &diags)
+		n := 0
+		for cur := got; cur != nil; n++ {
+			sub, ok := cur.Properties["subDepartments"]
+			if !ok {
+				break
+			}
+			cur = sub.Items
+		}
+		return n, diags
+	}
+	two, diags := levels(0)
+	four, _ := levels(4)
+	if four != two+2 {
+		t.Errorf("levels at depth 4 = %d, at default = %d; want two more", four, two)
+	}
+	infos := 0
+	for _, d := range diags {
+		if d.Summary == "recursive schema truncated" && d.Severity == diagnostics.Info {
+			infos++
+		}
+	}
+	if infos != 1 {
+		t.Errorf("want exactly one truncation Info, got %d: %v", infos, diags)
 	}
 }
 
@@ -1065,12 +1105,8 @@ func TestSchemaSpecFromParserCyclicMemoSound(t *testing.T) {
 	if !ok {
 		t.Fatal("expected through.dept (Department reached via Wrapper)")
 	}
-	throughSub, ok := throughDept.Properties["subDepartments"]
-	if !ok {
-		t.Fatal("expected through.dept.subDepartments")
-	}
-	if throughSub.Items == nil || len(throughSub.Items.Properties) != 0 {
-		t.Errorf("expected through.dept.subDepartments items cut at maxCyclicDepth (no nested shape), got Properties=%v", throughSub.Items.Properties)
+	if _, ok := throughDept.Properties["subDepartments"]; ok {
+		t.Error("expected through.dept.subDepartments dropped at maxCyclicDepth (the cut form)")
 	}
 	// The two Department occurrences have distinct shapes (expanded vs cut);
 	// a sound memo must not conflate them. If the memo were keyed on the schema
@@ -1266,11 +1302,12 @@ func TestSchemaSpecFromParserRefNameNotLeakedAcrossRefs(t *testing.T) {
 	}
 }
 
-// TestSchemaSpecFromParserOneOfAnyOfWarns locks in the fail-loud behavior for
-// oneOf/anyOf composition in nested properties (REMAINING_GAPS §3): the
-// composition is not flattened into a single object (semantically wrong for
-// alternatives), and a Warning diagnostic is emitted instead of a silent drop.
-func TestSchemaSpecFromParserOneOfAnyOfWarns(t *testing.T) {
+// TestSchemaSpecFromParserOneOfAnyOfCaptured locks in oneOf/anyOf composition
+// in nested properties (REMAINING_GAPS §3): the composition is not flattened
+// into a single object (semantically wrong for alternatives) but captured as
+// variants, which the IR models as a typed variant object, so no warning is
+// emitted.
+func TestSchemaSpecFromParserOneOfAnyOfCaptured(t *testing.T) {
 	spec := &parser.Spec{
 		Components: &parser.Components{
 			Schemas: map[string]*parser.Schema{
@@ -1300,24 +1337,13 @@ func TestSchemaSpecFromParserOneOfAnyOfWarns(t *testing.T) {
 	if len(pet.Properties) != 0 {
 		t.Errorf("expected oneOf NOT flattened (no variant properties), got %+v", pet.Properties)
 	}
-	// A warning must be emitted for each composition kind.
-	var oneOfWarn, anyOfWarn bool
+	if len(pet.OneOf) != 2 || len(got.Properties["obj"].AnyOf) != 2 {
+		t.Errorf("expected the oneOf/anyOf variants captured, got oneOf=%d anyOf=%d", len(pet.OneOf), len(got.Properties["obj"].AnyOf))
+	}
 	for _, d := range diags {
-		if d.Severity != diagnostics.Warning {
-			continue
+		if strings.Contains(d.Summary, "oneOf") || strings.Contains(d.Summary, "anyOf") {
+			t.Errorf("nested oneOf/anyOf is modeled and must not warn, got %+v", d)
 		}
-		if strings.Contains(d.Summary, "oneOf") {
-			oneOfWarn = true
-		}
-		if strings.Contains(d.Summary, "anyOf") {
-			anyOfWarn = true
-		}
-	}
-	if !oneOfWarn {
-		t.Errorf("expected a oneOf composition-not-modeled warning, got diags: %v", diags)
-	}
-	if !anyOfWarn {
-		t.Errorf("expected an anyOf composition-not-modeled warning, got diags: %v", diags)
 	}
 }
 

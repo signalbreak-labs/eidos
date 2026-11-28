@@ -160,8 +160,11 @@ func (d *circularDetector) checkRef(value, goal Node, bare bool) {
 	}
 	d.circular[ref] = struct{}{}
 	loc := nodeLoc(goal)
+	// Info, not Warning: a recursive schema is valid OpenAPI. The schema
+	// conversion bounds the recursion (generator.yaml max_recursion_depth)
+	// and reports where it truncates.
 	d.diags = append(d.diags, Diagnostic{
-		Severity:       SeverityWarning,
+		Severity:       SeverityInfo,
 		Summary:        "Circular schema reference",
 		Detail:         fmt.Sprintf("Schema $ref %q resolves back to itself or an ancestor schema, forming a cycle.", ref),
 		SourceLocation: &loc,

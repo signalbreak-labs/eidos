@@ -412,7 +412,7 @@ func writeHCLAttributeLiteral(h *hclBuilder, attr ir.AttributeIR) {
 	// Single nested attribute: assignment syntax (SingleNestedAttribute).
 	h.writeLinef("%s = {", attr.Name)
 	h.indent++
-	writeHCLBody(h, ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks})
+	writeHCLBody(h, schema.ExampleBody(s))
 	h.indent--
 	h.writeLinef("}")
 }
@@ -485,7 +485,7 @@ func writeHCLCollectionLiteral(h *hclBuilder, attr ir.AttributeIR) {
 		// list-of-objects assignment literal.
 		h.writeLinef("%s = [{", attr.Name)
 		h.indent++
-		writeHCLBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks})
+		writeHCLBody(h, schema.ExampleBody(elem))
 		h.indent--
 		h.writeLinef("}]")
 	case ir.Map:
@@ -504,7 +504,7 @@ func writeHCLCollectionLiteral(h *hclBuilder, attr ir.AttributeIR) {
 		h.indent++
 		h.writeLinef("%q = {", key)
 		h.indent++
-		writeHCLBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks})
+		writeHCLBody(h, schema.ExampleBody(elem))
 		h.indent--
 		h.writeLinef("}")
 		h.indent--

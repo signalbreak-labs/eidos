@@ -24,13 +24,14 @@ type validatorNeeds struct {
 	discriminator       bool
 	conditional         bool
 	patternProperties   bool
+	variantUnion        bool
 }
 
 // isEmpty reports whether no custom validators are required.
 func (v validatorNeeds) isEmpty() bool {
 	return !v.float64ExclusiveMin && !v.float64ExclusiveMax && !v.float64MultipleOf &&
 		!v.int64ExclusiveMin && !v.int64ExclusiveMax && !v.int64MultipleOf &&
-		!v.discriminator && !v.conditional && !v.patternProperties
+		!v.discriminator && !v.conditional && !v.patternProperties && !v.variantUnion
 }
 
 // GenerateValidatorsFile builds the *ast.File for internal/provider/validators.go.
@@ -69,6 +70,9 @@ func GenerateValidatorsFile(pir ir.ProviderIR) *ast.File {
 	}
 	if needs.patternProperties {
 		generatePatternPropertiesValidator(f)
+	}
+	if needs.variantUnion {
+		generateUnionVariantValidator(f)
 	}
 
 	return f.AST()
@@ -140,6 +144,9 @@ func collectSchemaValidatorNeeds(s ir.SchemaIR, needs *validatorNeeds) {
 	}
 	if len(s.PatternProperties) > 0 {
 		needs.patternProperties = true
+	}
+	if s.VariantUnion {
+		needs.variantUnion = true
 	}
 
 	switch s.Type {
@@ -697,6 +704,83 @@ func generateInt64MultipleOfValidator(f *astgen.File) {
 
 // generateDiscriminatorValidator emits a custom object validator that checks
 // the discriminator property value against a set of allowed variant keys.
+// generateUnionVariantValidator emits UnionVariantValidator, attached to a
+// VariantUnion object (a nested oneOf/anyOf rendered as one attribute per
+// alternative): exactly one alternative must be set. Unknown alternatives
+// defer the check to apply time, when every value is known.
+func generateUnionVariantValidator(f *astgen.File) {
+	f.AddImport("context", "")
+	f.AddImport("fmt", "")
+	f.AddImport("github.com/hashicorp/terraform-plugin-framework/schema/validator", "validator")
+
+	recv := astgen.Ident("unionVariantValidator")
+	f.AddComment("unionVariantValidator validates that exactly one alternative of a oneOf/anyOf value is set.")
+	f.AddDecl(astgen.TypeDecl("unionVariantValidator", astgen.StructType()))
+
+	f.AddComment("UnionVariantValidator returns a validator requiring exactly one alternative of a oneOf/anyOf value to be set.")
+	f.AddDecl(astgen.FuncDeclFull("UnionVariantValidator",
+		astgen.Params(),
+		astgen.Params(astgen.Field("", astgen.QualExpr("validator", "Object"), "")),
+		astgen.Block(astgen.Return(astgen.CompositeLit(astgen.Ident("unionVariantValidator")))),
+	))
+
+	f.AddDecl(astgen.MethodDecl("Description", "v", recv,
+		astgen.Params(astgen.Field("_", astgen.QualExpr("context", "Context"), "")),
+		astgen.Params(astgen.Field("", astgen.Ident("string"), "")),
+		astgen.Block(astgen.Return(astgen.Lit("exactly one alternative must be set"))),
+	))
+
+	f.AddDecl(astgen.MethodDecl("MarkdownDescription", "v", recv,
+		astgen.Params(astgen.Field("ctx", astgen.QualExpr("context", "Context"), "")),
+		astgen.Params(astgen.Field("", astgen.Ident("string"), "")),
+		astgen.Block(astgen.Return(astgen.Call(astgen.Selector(astgen.Ident("v"), "Description"), astgen.Ident("ctx")))),
+	))
+
+	configValue := astgen.Selector(astgen.Ident("req"), "ConfigValue")
+	f.AddDecl(astgen.MethodDecl("ValidateObject", "v", recv,
+		astgen.Params(
+			astgen.Field("_", astgen.QualExpr("context", "Context"), ""),
+			astgen.Field("req", astgen.QualExpr("validator", "ObjectRequest"), ""),
+			astgen.Field("resp", astgen.StarExpr(astgen.QualExpr("validator", "ObjectResponse")), ""),
+		),
+		astgen.Params(),
+		astgen.Block(
+			astgen.If(
+				astgen.Binary(
+					astgen.Call(astgen.Selector(configValue, "IsNull")),
+					token.LOR,
+					astgen.Call(astgen.Selector(configValue, "IsUnknown")),
+				),
+				astgen.Return(),
+			),
+			astgen.AssignSingle(astgen.Ident("set"), astgen.IntLit(0)),
+			astgen.RangeStmt(astgen.Ident("_"), astgen.Ident("value"), token.DEFINE,
+				astgen.Call(astgen.Selector(configValue, "Attributes")),
+				astgen.Block(
+					astgen.If(astgen.Call(astgen.Selector(astgen.Ident("value"), "IsUnknown")), astgen.Return()),
+					astgen.If(
+						astgen.Unary(token.NOT, astgen.Call(astgen.Selector(astgen.Ident("value"), "IsNull"))),
+						astgen.Inc(astgen.Ident("set")),
+					),
+				),
+			),
+			astgen.If(
+				astgen.NotEqual(astgen.Ident("set"), astgen.IntLit(1)),
+				astgen.ExprStmt(astgen.Call(
+					astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "AddAttributeError"),
+					astgen.Selector(astgen.Ident("req"), "Path"),
+					astgen.Lit("Invalid Union Value"),
+					astgen.Call(
+						astgen.QualExpr("fmt", "Sprintf"),
+						astgen.Lit("Exactly one alternative must be set; %d are set."),
+						astgen.Ident("set"),
+					),
+				)),
+			),
+		),
+	))
+}
+
 func generateDiscriminatorValidator(f *astgen.File) {
 	f.AddImport("context", "")
 	f.AddImport("fmt", "")
@@ -1181,6 +1265,9 @@ func Int64ValidatorExprs(s ir.SchemaIR) []ast.Expr {
 // attribute's name (transformer.ApplyDynamicUnion snake_cases it, D2).
 func ObjectValidatorExprs(s ir.SchemaIR) []ast.Expr {
 	var exprs []ast.Expr
+	if s.VariantUnion {
+		exprs = append(exprs, astgen.Call(astgen.Ident("UnionVariantValidator")))
+	}
 	if s.Union != nil && s.Union.Discriminator != nil {
 		keys := make([]string, 0, len(s.Union.Discriminator.Mapping))
 		for k := range s.Union.Discriminator.Mapping {
