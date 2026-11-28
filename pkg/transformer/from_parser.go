@@ -998,36 +998,7 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 		}
 	}
 	if len(s.Properties) > 0 {
-		out.Properties = make(map[string]SchemaSpec, len(s.Properties))
-		// A property that is both required and readOnly is valid OpenAPI: it is
-		// always present in responses and never sent in requests. The schema
-		// builders already treat readOnly properties as Computed, so no
-		// diagnostic is needed (and one would fire on correct specs).
-		for name, prop := range s.Properties {
-			if prop == nil {
-				continue
-			}
-			child := schemaSpecFromParserDepth(spec, prop, depth+1, cycleDepth, visited, memo, diags)
-			if child == nil {
-				continue
-			}
-			// A property that recurses past max_recursion_depth is left out
-			// (reported once by infoRecursionTruncated) rather than kept as
-			// an empty placeholder that would render as Dynamic.
-			if child.RecursionCut {
-				// Copy before filtering: out.Required aliases the parser
-				// schema's slice.
-				kept := make([]string, 0, len(out.Required))
-				for _, r := range out.Required {
-					if r != name {
-						kept = append(kept, r)
-					}
-				}
-				out.Required = kept
-				continue
-			}
-			out.Properties[name] = *child
-		}
+		convertPropertiesInto(out, spec, s, depth, cycleDepth, visited, memo, diags)
 	}
 	switch v := s.AdditionalProperties.(type) {
 	case *parser.Schema:
@@ -1067,6 +1038,43 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 	// separate pass so the main conversion stays readable (REMAINING_GAPS §3).
 	flattenCompositionInto(out, spec, s, depth, cycleDepth, visited, memo, diags)
 	return out
+}
+
+// convertPropertiesInto converts s's object properties onto out. A property
+// that recurses past max_recursion_depth is left out (reported once by
+// infoRecursionTruncated) rather than kept as an empty placeholder that would
+// render as Dynamic, and it is removed from out.Required.
+func convertPropertiesInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) {
+	out.Properties = make(map[string]SchemaSpec, len(s.Properties))
+	// A property that is both required and readOnly is valid OpenAPI: it is
+	// always present in responses and never sent in requests. The schema
+	// builders already treat readOnly properties as Computed, so no
+	// diagnostic is needed (and one would fire on correct specs).
+	for name, prop := range s.Properties {
+		if prop == nil {
+			continue
+		}
+		child := schemaSpecFromParserDepth(spec, prop, depth+1, cycleDepth, visited, memo, diags)
+		if child == nil {
+			continue
+		}
+		// A property that recurses past max_recursion_depth is left out
+		// (reported once by infoRecursionTruncated) rather than kept as
+		// an empty placeholder that would render as Dynamic.
+		if child.RecursionCut {
+			// Copy before filtering: out.Required aliases the parser
+			// schema's slice.
+			kept := make([]string, 0, len(out.Required))
+			for _, r := range out.Required {
+				if r != name {
+					kept = append(kept, r)
+				}
+			}
+			out.Required = kept
+			continue
+		}
+		out.Properties[name] = *child
+	}
 }
 
 // flattenCompositionInto folds allOf/oneOf/anyOf composition on s into the

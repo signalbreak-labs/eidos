@@ -1713,7 +1713,7 @@ func TestTypedUnionSchema(t *testing.T) {
 	if !got.VariantUnion || got.Union != nil {
 		t.Fatalf("want a VariantUnion, got %+v", got)
 	}
-	var names []string
+	names := make([]string, 0, len(got.Attributes))
 	for _, a := range got.Attributes {
 		names = append(names, a.Name)
 	}

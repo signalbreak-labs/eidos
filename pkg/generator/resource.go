@@ -771,7 +771,8 @@ func resourceWithStableIDUseStateForUnknown(r ir.ResourceIR) ir.ResourceIR {
 		copy(attrs, r.Schema.Attributes)
 		modifiers := make([]ir.PlanModifierIR, 0, len(attr.PlanModifiers)+1)
 		modifiers = append(modifiers, attr.PlanModifiers...)
-		attrs[i].PlanModifiers = append(modifiers, ir.PlanModifierIR{Type: ir.PlanModifierTypeUseStateForUnknown})
+		modifiers = append(modifiers, ir.PlanModifierIR{Type: ir.PlanModifierTypeUseStateForUnknown})
+		attrs[i].PlanModifiers = modifiers
 		r.Schema.Attributes = attrs
 		return r
 	}

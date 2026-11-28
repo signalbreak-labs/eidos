@@ -109,9 +109,9 @@ type GoModuleConfig struct {
 }
 
 var (
-	goDirectiveRe   = regexp.MustCompile(`^1\.[0-9]+(\.[0-9]+)?$`)
-	goToolchainRe   = regexp.MustCompile(`^go1\.[0-9]+(\.[0-9]+)?$`)
-	moduleVersionRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+incompatible)?$`)
+	goDirectiveRe   = regexp.MustCompile(`^1\.\d+(\.\d+)?$`)
+	goToolchainRe   = regexp.MustCompile(`^go1\.\d+(\.\d+)?$`)
+	moduleVersionRe = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+incompatible)?$`)
 	modulePathRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~/-]*$`)
 )
 

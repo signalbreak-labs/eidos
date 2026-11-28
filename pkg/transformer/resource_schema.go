@@ -273,22 +273,7 @@ func reconcileNestedRequestFlags(s *ir.SchemaIR, requestProp SchemaSpec, respons
 	// generated validator requires exactly one to be set) and its nested
 	// shape follows that member's request schema.
 	if s.VariantUnion {
-		members := requestProp.OneOf
-		if len(members) == 0 {
-			members = requestProp.AnyOf
-		}
-		if len(members) == 0 {
-			return
-		}
-		for i := range s.Attributes {
-			a := &s.Attributes[i]
-			a.Required = false
-			a.Optional = true
-			a.Computed = responseEchoes
-			if i < len(members) {
-				reconcileNestedRequestFlags(&a.Schema, members[i], responseEchoes)
-			}
-		}
+		reconcileVariantUnionFlags(s, requestProp, responseEchoes)
 		return
 	}
 	if s.Collection != nil {
@@ -344,6 +329,28 @@ func reconcileNestedRequestFlags(s *ir.SchemaIR, requestProp SchemaSpec, respons
 		if child, ok := requestProp.Properties[a.WireName]; ok {
 			a.ForceNew = a.ForceNew || child.ForceNew
 			reconcileNestedRequestFlags(&a.Schema, child, responseEchoes)
+		}
+	}
+}
+
+// reconcileVariantUnionFlags is reconcileNestedRequestFlags for a variant
+// object: each alternative is matched to the request's oneOf/anyOf member at
+// the same position.
+func reconcileVariantUnionFlags(s *ir.SchemaIR, requestProp SchemaSpec, responseEchoes bool) {
+	members := requestProp.OneOf
+	if len(members) == 0 {
+		members = requestProp.AnyOf
+	}
+	if len(members) == 0 {
+		return
+	}
+	for i := range s.Attributes {
+		a := &s.Attributes[i]
+		a.Required = false
+		a.Optional = true
+		a.Computed = responseEchoes
+		if i < len(members) {
+			reconcileNestedRequestFlags(&a.Schema, members[i], responseEchoes)
 		}
 	}
 }
@@ -532,10 +539,7 @@ func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Dia
 			WirePath:    wirePaths[name],
 			Schema:      schemaIRFromSpecRecursive(prop),
 			Description: prop.Description,
-			ForceNew:    prop.ForceNew,
-		}
-		if requestSpec != nil && requestSpec.Properties[name].ForceNew {
-			attr.ForceNew = true
+			ForceNew:    propertyForceNew(prop, requestSpec, name),
 		}
 		if attr.Description == "" && requestSpec != nil {
 			// A common split: the create request body carries the prose and the
@@ -621,6 +625,49 @@ func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Dia
 
 	sort.Slice(attrs, func(i, j int) bool { return attrs[i].Name < attrs[j].Name })
 	return ir.ObjectSchemaIR{Attributes: attrs}, resolvedID
+}
+
+// propertyForceNew reports whether x-terraform-force-new is declared on the
+// state property or on the request body's copy of it.
+func propertyForceNew(prop SchemaSpec, requestSpec *SchemaSpec, name string) bool {
+	return prop.ForceNew || (requestSpec != nil && requestSpec.Properties[name].ForceNew)
+}
+
+// markRenamedPathParam records the placeholder a renamed parent path
+// parameter attribute supplies. The attribute is never in the response, so
+// its wire name is cleared and response mapping does not target it.
+func markRenamedPathParam(a *ir.AttributeIR, renamed bool, placeholder string) {
+	if !renamed {
+		return
+	}
+	a.WireName = ""
+	a.PathPlaceholder = placeholder
+}
+
+// responseHasServerAssigned reports whether response carries a property
+// whose attribute name is snake and that the server assigns (readOnly, or the
+// conventional id).
+func responseHasServerAssigned(response *SchemaSpec, snake string) bool {
+	if response == nil {
+		return false
+	}
+	for propName, prop := range response.Properties {
+		if SanitizeAttributeName(propName) == snake && (snake == "id" || prop.ReadOnly) {
+			return true
+		}
+	}
+	return false
+}
+
+// dataSourceParamAttributeName returns the attribute name a data source
+// parameter maps to and whether it is a renamed parent path parameter.
+func dataSourceParamAttributeName(p Parameter, renames map[string]string) (string, bool) {
+	if strings.EqualFold(p.In, "path") {
+		if renamed, ok := renames[p.Name]; ok {
+			return renamed, true
+		}
+	}
+	return SanitizeAttributeName(p.Name), false
 }
 
 // appendRenamedParentPathParams gives each parent path parameter whose name
@@ -1732,15 +1779,7 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 	// project_id for /projects/{id}/members/{userId}) instead of merging with
 	// the output.
 	renames := parentPathParamRenames([]string{op.Path}, func(snake string) bool {
-		if op.ResponseSchema == nil {
-			return false
-		}
-		for propName, prop := range op.ResponseSchema.Properties {
-			if SanitizeAttributeName(propName) == snake && (snake == "id" || prop.ReadOnly) {
-				return true
-			}
-		}
-		return false
+		return responseHasServerAssigned(op.ResponseSchema, snake)
 	})
 	upsert := func(name string, mutate func(*ir.AttributeIR)) {
 		a := attrs[name]
@@ -1767,24 +1806,12 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 		// diverged from the response-property path (which already sanitized),
 		// so a param and response prop of the same name became two attributes
 		// instead of one (L-102).
-		snake := SanitizeAttributeName(p.Name)
-		renamed, isRenamed := "", false
-		if strings.EqualFold(p.In, "path") {
-			renamed, isRenamed = renames[p.Name]
-		}
-		if isRenamed {
-			snake = renamed
-		}
+		snake, isRenamed := dataSourceParamAttributeName(p, renames)
 		upsert(snake, func(a *ir.AttributeIR) {
 			priorDescription := a.Description
 			a.Schema = paramSchemaIR(p.In, p.Type, p.ItemsType, p.Style, diags, p.Name)
 			a.WireName = p.Name
-			if isRenamed {
-				// The renamed attribute is never in the response; keep its wire
-				// name its own so response mapping does not target it.
-				a.WireName = ""
-				a.PathPlaceholder = p.Name
-			}
+			markRenamedPathParam(a, isRenamed, p.Name)
 			a.Description = preferDescription(a.Description, p.Description)
 			// A deprecated parameter surfaces as a deprecated input attribute so
 			// the flag reaches the generated schema (M-10). OpenAPI carries no
