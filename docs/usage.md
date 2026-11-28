@@ -445,6 +445,7 @@ resource_overrides:
     import_format: "{id}"
     force_new: [species]
     computed_attributes: [created_at]
+    use_state_for_unknown: [created_at]
     sensitive_attributes: [api_secret]
     exclude_attributes: [rules]
     include_create_response_attributes: [activation_id]
@@ -494,6 +495,7 @@ resource_overrides:
 | `timeouts` | TimeoutConfig | Per-resource CRUD timeouts. |
 | `force_new` | []string | Attributes that trigger replacement on change. A bare name matches a **top-level** attribute only; address a nested attribute with a dotted path, optionally marking list/set/map element steps with `[]` (`items[].name` or `items.name`). An entry that matches no attribute is surfaced as a `Warning`. Schema properties can also declare `x-terraform-force-new: true`, which applies at exactly the property it is declared on. |
 | `computed_attributes` | []string | Attributes forced to `Computed`. |
+| `use_state_for_unknown` | []string | `Computed` attributes whose value does not change on an in-place update (e.g. `created_at`). They get `UseStateForUnknown()`, so updates plan the prior value instead of `(known after apply)`. Scoped like `force_new`: a bare name is top-level only, a nested attribute takes a path (`items[].id`). Do not list attributes the server changes on update (`version`, `updated_at`). A `Computed`-only resource identifier gets the modifier automatically. Entries that match nothing or name a non-`Computed` attribute are surfaced as a `Warning`. |
 | `exclude_attributes` | []string | Attributes (and matching blocks) removed from the resource schema entirely, at any nesting depth; names match case-insensitively and ignoring underscores. Used when a child resource manages a nested collection separately (e.g. `port_filter_rule` owning `port_filter`'s `rules`). |
 | `sensitive_attributes` | []string | Attributes forced to `Sensitive`. |
 | `write_only_attributes` | []WriteOnlyAttribute | Write-only arguments. |

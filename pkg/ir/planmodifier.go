@@ -35,4 +35,10 @@ const (
 	// modifier constructor, emitted for forceNew / x-terraform-force-new
 	// attributes and consumed by the generator to derive force_new entries.
 	PlanModifierTypeRequiresReplace = "planmodifier.RequiresReplace"
+	// PlanModifierTypeUseStateForUnknown is the generic UseStateForUnknown plan
+	// modifier constructor, emitted for Computed attributes whose value is
+	// stable across in-place updates (a use_state_for_unknown override or the
+	// Computed-only resource identifier). Like RequiresReplace it is resolved
+	// to the attribute kind's typed constructor at emission.
+	PlanModifierTypeUseStateForUnknown = "planmodifier.UseStateForUnknown"
 )

@@ -884,6 +884,11 @@ func applyResourceAttributeOverrides(r *ir.ResourceIR, override config.ResourceO
 			return err
 		}
 	}
+	// After computed_attributes so an attribute that override makes Computed
+	// can also be listed here.
+	if len(override.UseStateForUnknown) > 0 {
+		applyUseStateForUnknownOverride(&r.Schema, override.UseStateForUnknown, r.Name, diags)
+	}
 	if len(override.SensitiveAttributes) > 0 {
 		if err := setAttributeFlag(&r.Schema, override.SensitiveAttributes, "sensitive"); err != nil {
 			return err
@@ -927,6 +932,48 @@ func applyForceNewOverride(obj *ir.ObjectSchemaIR, entries []string, resourceNam
 			})
 		}
 	}
+}
+
+// applyUseStateForUnknownOverride adds a UseStateForUnknown plan modifier to
+// each attribute a use_state_for_unknown override names (scoped like
+// force_new). The modifier only affects Computed attributes — it copies the
+// prior state value into the plan when the value would otherwise be unknown —
+// so an entry naming a non-Computed attribute, or matching nothing, is
+// surfaced as a Warning instead of silently doing nothing.
+func applyUseStateForUnknownOverride(obj *ir.ObjectSchemaIR, entries []string, resourceName string, diags *diagnostics.Diagnostics) {
+	warn := func(summary, detail string) {
+		if diags != nil {
+			*diags = append(*diags, diagnostics.Diagnostic{Severity: diagnostics.Warning, Summary: summary, Detail: detail})
+		}
+	}
+	for _, entry := range entries {
+		attr, reason := resolveAttributePath(obj, entry)
+		if attr == nil {
+			warn("use_state_for_unknown entry matched no attribute", fmt.Sprintf(
+				"The use_state_for_unknown entry %q on resource %q %s. A bare name matches a top-level attribute only; address a nested attribute with a path such as \"items[].id\".",
+				entry, resourceName, reason))
+			continue
+		}
+		if !attr.Computed {
+			warn("use_state_for_unknown entry names a non-computed attribute", fmt.Sprintf(
+				"The use_state_for_unknown entry %q on resource %q names an attribute that is not Computed; UseStateForUnknown only affects values the provider computes, so the entry is ignored.",
+				entry, resourceName))
+			continue
+		}
+		if !hasPlanModifier(attr.PlanModifiers, ir.PlanModifierTypeUseStateForUnknown) {
+			attr.PlanModifiers = append(attr.PlanModifiers, ir.PlanModifierIR{Type: ir.PlanModifierTypeUseStateForUnknown})
+		}
+	}
+}
+
+// hasPlanModifier reports whether pms already carries a modifier of type typ.
+func hasPlanModifier(pms []ir.PlanModifierIR, typ string) bool {
+	for _, pm := range pms {
+		if pm.Type == typ {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveAttributePath returns the attribute a scoped override entry addresses.

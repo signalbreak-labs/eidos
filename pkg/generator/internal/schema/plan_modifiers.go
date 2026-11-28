@@ -75,6 +75,8 @@ func planModifierExprs(attr ir.AttributeIR, typedPkg string) []ast.Expr {
 		switch {
 		case pm.Type == ir.PlanModifierTypeRequiresReplace:
 			exprs = append(exprs, requiresReplaceExpr(typedPkg))
+		case pm.Type == ir.PlanModifierTypeUseStateForUnknown:
+			exprs = append(exprs, astgen.Call(astgen.QualExpr(typedPkg, "UseStateForUnknown")))
 		case len(pm.Args) > 0:
 			panic(fmt.Sprintf("plan modifier %q carries arguments; argument-bearing modifiers (static defaults) have no emission path", pm.Type))
 		default:

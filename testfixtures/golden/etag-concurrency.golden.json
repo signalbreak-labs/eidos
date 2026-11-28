@@ -123,7 +123,7 @@
     {
       "path": "internal/provider/resource_gadget.go",
       "reason": "resource inventory-api_gadget",
-      "body_hash": "66fb3a29c6e35541"
+      "body_hash": "a559ffe90f6ee6ac"
     },
     {
       "path": "internal/provider/resource_gadget_acceptance_test.go",
@@ -143,7 +143,7 @@
     {
       "path": "internal/provider/resource_widget.go",
       "reason": "resource inventory-api_widget",
-      "body_hash": "6dee18307c7881e8"
+      "body_hash": "f3a73ef8214d973f"
     },
     {
       "path": "internal/provider/resource_widget_acceptance_test.go",

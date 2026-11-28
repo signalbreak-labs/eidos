@@ -225,6 +225,7 @@ func convertResources(provider ir.ProviderIR) []config.ResourceOverride {
 		writeOnly := extractWriteOnlyAttributes(r.Schema)
 		computed := extractComputedAttributes(r.Schema)
 		forceNew := extractForceNewAttributes(r.Schema)
+		useStateForUnknown := extractUseStateForUnknownAttributes(r.Schema)
 		sensitive := mergeSensitiveAttrs(r.SensitiveAttrs, extractSensitiveAttributes(r.Schema))
 
 		ro := config.ResourceOverride{
@@ -235,6 +236,7 @@ func convertResources(provider ir.ProviderIR) []config.ResourceOverride {
 			Timeouts:            timeouts,
 			ForceNew:            forceNew,
 			ComputedAttributes:  computed,
+			UseStateForUnknown:  useStateForUnknown,
 			SensitiveAttributes: sensitive,
 			WriteOnlyAttributes: writeOnly,
 			// Excluded attributes are gone from the schema, so unlike the other
@@ -840,6 +842,28 @@ func extractForceNewAttributes(schema ir.ObjectSchemaIR) []string {
 	walkObjectSchemaWithPath(schema, func(attr ir.AttributeIR, path string) {
 		// AttributeIR is the single source of truth for attribute flags (N-49).
 		if attr.ForceNew || hasRequiresReplace(attr.PlanModifiers) {
+			if _, ok := seen[path]; !ok {
+				attrs = append(attrs, path)
+				seen[path] = struct{}{}
+			}
+		}
+	})
+	return attrs
+}
+
+// extractUseStateForUnknownAttributes returns the attributes carrying a
+// UseStateForUnknown plan modifier as use_state_for_unknown entries (bare name
+// at the top level, dotted path when nested — the override is scoped like
+// force_new). The automatic modifier on a Computed-only identifier is added at
+// render time, not in the IR, so it is not re-emitted.
+func extractUseStateForUnknownAttributes(schema ir.ObjectSchemaIR) []string {
+	var attrs []string
+	seen := make(map[string]struct{})
+	walkObjectSchemaWithPath(schema, func(attr ir.AttributeIR, path string) {
+		for _, pm := range attr.PlanModifiers {
+			if pm.Type != ir.PlanModifierTypeUseStateForUnknown {
+				continue
+			}
 			if _, ok := seen[path]; !ok {
 				attrs = append(attrs, path)
 				seen[path] = struct{}{}

@@ -158,7 +158,7 @@
     {
       "path": "internal/provider/resource_pet.go",
       "reason": "resource mycloud-pets_pet",
-      "body_hash": "e3f72c1aeae5640c"
+      "body_hash": "7c11737cfc005c18"
     },
     {
       "path": "internal/provider/resource_pet_acceptance_test.go",

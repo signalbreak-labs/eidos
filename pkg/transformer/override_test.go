@@ -3232,3 +3232,46 @@ func TestApplyOverrides_ForceNewScopedToTopLevel(t *testing.T) {
 		}
 	}
 }
+
+// TestApplyOverrides_UseStateForUnknown covers the scoped
+// use_state_for_unknown override: it adds the generic modifier once to the
+// named Computed attributes (top-level and by path), and warns for an entry
+// naming a non-Computed attribute or nothing at all.
+func TestApplyOverrides_UseStateForUnknown(t *testing.T) {
+	p := &ir.ProviderIR{Resources: []ir.ResourceIR{{
+		Name: "group", TypeName: "group", SourceOperation: "createGroup",
+		Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+			{Name: "created_at", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+			{Name: "version", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
+			{Name: "title", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+			{Name: "items", Optional: true, Schema: ir.SchemaIR{Collection: &ir.CollectionType{
+				Kind: ir.List,
+				ElementType: ir.SchemaIR{Attributes: []ir.AttributeIR{
+					{Name: "id", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+				}},
+			}}},
+		}},
+	}}}
+	var diags diagnostics.Diagnostics
+	cfg := &config.Config{ResourceOverrides: []config.ResourceOverride{{
+		Operation:          "createGroup",
+		UseStateForUnknown: []string{"created_at", "created_at", "items[].id", "title", "nope"},
+	}}}
+	if err := ApplyOverridesWithDiagnostics(p, cfg, &diags); err != nil {
+		t.Fatal(err)
+	}
+	attrs := p.Resources[0].Schema.Attributes
+	want := []ir.PlanModifierIR{{Type: ir.PlanModifierTypeUseStateForUnknown}}
+	if !reflect.DeepEqual(attrs[0].PlanModifiers, want) {
+		t.Errorf("created_at modifiers = %+v, want one UseStateForUnknown", attrs[0].PlanModifiers)
+	}
+	if len(attrs[1].PlanModifiers) != 0 || len(attrs[2].PlanModifiers) != 0 {
+		t.Errorf("unlisted/non-computed attributes must not get modifiers: %+v %+v", attrs[1].PlanModifiers, attrs[2].PlanModifiers)
+	}
+	if got := attrs[3].Schema.Collection.ElementType.Attributes[0].PlanModifiers; !reflect.DeepEqual(got, want) {
+		t.Errorf("items[].id modifiers = %+v, want one UseStateForUnknown", got)
+	}
+	if len(diags) != 2 {
+		t.Fatalf("want 2 warnings (non-computed title, unmatched nope), got %v", diags)
+	}
+}

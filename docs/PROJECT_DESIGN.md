@@ -1600,7 +1600,12 @@ named constructor. The plugin framework has no generic planmodifiers package —
 modifiers are typed per attribute kind — so the emission site resolves the IR's
 generic `planmodifier.RequiresReplace` marker to the constructor matching the
 attribute being rendered, and a modifier whose typed package does not match the
-attribute kind is a render error rather than a silently inert modifier. Two
+attribute kind is a render error rather than a silently inert modifier. The
+generic `PlanModifierTypeUseStateForUnknown` marker resolves the same way; it
+is added by the scoped `use_state_for_unknown` override and, at render time,
+to a resource's Computed-only identifier (a server-assigned id never changes
+across an in-place update). Other Computed attributes are not given it
+automatically, because values such as `version` or `updated_at` do change. Two
 gaps remain: argument-bearing (static-default) modifiers such as
 `stringdefault.StaticString` have no emission path and fail loud, and attribute
 default values are carried on the IR but are not rendered as `Default` schema

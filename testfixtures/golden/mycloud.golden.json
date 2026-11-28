@@ -868,7 +868,7 @@
     {
       "path": "internal/provider/resource_config.go",
       "reason": "resource mycloud_config",
-      "body_hash": "5dc4765b46d8955d"
+      "body_hash": "dd238c89c3dcbdfe"
     },
     {
       "path": "internal/provider/resource_config_acceptance_test.go",
@@ -888,7 +888,7 @@
     {
       "path": "internal/provider/resource_instance.go",
       "reason": "resource mycloud_instance",
-      "body_hash": "bb807afa693787c3"
+      "body_hash": "c566891de5f118e2"
     },
     {
       "path": "internal/provider/resource_instance_acceptance_test.go",
@@ -908,7 +908,7 @@
     {
       "path": "internal/provider/resource_network.go",
       "reason": "resource mycloud_network",
-      "body_hash": "322926d22cc34972"
+      "body_hash": "54ab8cda82a3d549"
     },
     {
       "path": "internal/provider/resource_network_acceptance_test.go",
@@ -948,7 +948,7 @@
     {
       "path": "internal/provider/resource_secret.go",
       "reason": "resource mycloud_secret",
-      "body_hash": "5f280041c998a2b5"
+      "body_hash": "ee28ca6e269fa9d8"
     },
     {
       "path": "internal/provider/resource_secret_acceptance_test.go",
@@ -968,7 +968,7 @@
     {
       "path": "internal/provider/resource_stack.go",
       "reason": "resource mycloud_stack",
-      "body_hash": "805f22120fef2a65"
+      "body_hash": "16ab7442aeae893c"
     },
     {
       "path": "internal/provider/resource_stack_acceptance_test.go",

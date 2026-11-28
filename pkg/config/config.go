@@ -225,6 +225,14 @@ type ResourceOverride struct {
 	Timeouts           *TimeoutConfig `yaml:"timeouts,omitempty" json:"timeouts,omitempty"`
 	ForceNew           []string       `yaml:"force_new,omitempty" json:"force_new,omitempty"`
 	ComputedAttributes []string       `yaml:"computed_attributes,omitempty" json:"computed_attributes,omitempty"`
+	// UseStateForUnknown names Computed attributes whose value does not change
+	// on an in-place update (e.g. created_at), so the plan reuses the prior
+	// state value instead of showing "(known after apply)". Like force_new it
+	// is scoped: a bare name matches a top-level attribute and a nested
+	// attribute is addressed by path ("items[].id"). A Computed-only resource
+	// identifier gets UseStateForUnknown automatically. Attributes the server
+	// changes on update (version, updated_at) must not be listed.
+	UseStateForUnknown []string `yaml:"use_state_for_unknown,omitempty" json:"use_state_for_unknown,omitempty"`
 	// ExcludeAttributes names attributes to remove from the resource schema
 	// entirely. A child resource that manages a nested collection separately
 	// (e.g. port_filter_rule) needs the parent to stop exposing the collection

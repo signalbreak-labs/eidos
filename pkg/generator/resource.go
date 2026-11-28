@@ -71,6 +71,10 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 	// Terraform proposes replacement — the only plan the resource can
 	// actually execute — instead of an update that always errors.
 	r = resourceWithUnwiredUpdateRequiresReplace(r, wiring)
+	// A server-assigned identifier never changes across an in-place update
+	// (the update addresses the instance by it), so plan it from prior state
+	// rather than as "(known after apply)" on every update.
+	r = resourceWithStableIDUseStateForUnknown(r)
 
 	f.AddComment("Compile-time interface assertions.")
 	f.AddDecl(astgen.VarDeclGen(resourceAssertSpecs(r, wiring, structName)...))
@@ -735,6 +739,42 @@ func resourceWithUnwiredUpdateRequiresReplace(r ir.ResourceIR, wiring resourceWi
 		return r
 	}
 	r.Schema = objectSchemaWithRequiresReplace(r.Schema)
+	return r
+}
+
+// resourceWithStableIDUseStateForUnknown returns a copy of r whose identifier
+// attribute carries a UseStateForUnknown plan modifier when the identifier is
+// Computed-only (server-assigned). Without it every in-place update plans the
+// id as "(known after apply)" even though the API keeps it. Practitioner-set
+// identifiers (Required or Optional) are left alone, as is an identifier that
+// already carries the modifier (a use_state_for_unknown override). The
+// top-level attribute slice is copied so the shared provider IR (docs,
+// generate-config) is not mutated.
+func resourceWithStableIDUseStateForUnknown(r ir.ResourceIR) ir.ResourceIR {
+	id := strings.TrimSpace(r.IDAttribute)
+	if id == "" {
+		id = "id"
+	}
+	for i, attr := range r.Schema.Attributes {
+		if attr.Name != id {
+			continue
+		}
+		if !attr.Computed || attr.Required || attr.Optional {
+			return r
+		}
+		for _, pm := range attr.PlanModifiers {
+			if pm.Type == ir.PlanModifierTypeUseStateForUnknown {
+				return r
+			}
+		}
+		attrs := make([]ir.AttributeIR, len(r.Schema.Attributes))
+		copy(attrs, r.Schema.Attributes)
+		modifiers := make([]ir.PlanModifierIR, 0, len(attr.PlanModifiers)+1)
+		modifiers = append(modifiers, attr.PlanModifiers...)
+		attrs[i].PlanModifiers = append(modifiers, ir.PlanModifierIR{Type: ir.PlanModifierTypeUseStateForUnknown})
+		r.Schema.Attributes = attrs
+		return r
+	}
 	return r
 }
 

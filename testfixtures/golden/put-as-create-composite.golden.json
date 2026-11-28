@@ -103,7 +103,7 @@
     {
       "path": "internal/provider/resource_notif_meta_config.go",
       "reason": "resource composite-upsert-api_notif_meta_config",
-      "body_hash": "3d69e6be0425096d"
+      "body_hash": "4c22c9cde88c9a12"
     },
     {
       "path": "internal/provider/resource_notif_meta_config_acceptance_test.go",

@@ -1240,14 +1240,45 @@ func renderResourceFile(t *testing.T, r ir.ResourceIR) string {
 // imports.
 func TestResourceFile_WiredUpdateEmitsNoPlanModifiers(t *testing.T) {
 	got := renderResourceFile(t, sampleResourceIR())
-	for _, unwanted := range []string{
-		"RequiresReplace",
-		`resource/schema/planmodifier"`,
-		"planmodifier.",
-	} {
-		if strings.Contains(got, unwanted) {
-			t.Errorf("wired-update resource should not emit %q\ncontent:\n%s", unwanted, got)
-		}
+	if strings.Contains(got, "RequiresReplace") {
+		t.Errorf("wired-update resource should not emit RequiresReplace\ncontent:\n%s", got)
+	}
+	// The only modifier is the automatic UseStateForUnknown on the
+	// server-assigned (Computed-only) id.
+	if n := strings.Count(got, "UseStateForUnknown()"); n != 1 {
+		t.Errorf("want exactly one UseStateForUnknown (the computed id), got %d\ncontent:\n%s", n, got)
+	}
+	if !strings.Contains(got, "PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}") {
+		t.Errorf("computed id should carry UseStateForUnknown\ncontent:\n%s", got)
+	}
+}
+
+// TestResourceWithStableIDUseStateForUnknown pins the automatic id modifier:
+// a Computed-only identifier gets UseStateForUnknown, a practitioner-set one
+// does not, and the shared IR is not mutated.
+func TestResourceWithStableIDUseStateForUnknown(t *testing.T) {
+	r := ir.ResourceIR{IDAttribute: "name", Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+		{Name: "name", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+		{Name: "version", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
+	}}}
+	got := resourceWithStableIDUseStateForUnknown(r)
+	if len(got.Schema.Attributes[0].PlanModifiers) != 1 || got.Schema.Attributes[0].PlanModifiers[0].Type != ir.PlanModifierTypeUseStateForUnknown {
+		t.Errorf("computed id modifiers = %+v, want UseStateForUnknown", got.Schema.Attributes[0].PlanModifiers)
+	}
+	if len(got.Schema.Attributes[1].PlanModifiers) != 0 {
+		t.Errorf("non-id computed attribute must not get UseStateForUnknown automatically")
+	}
+	if len(r.Schema.Attributes[0].PlanModifiers) != 0 {
+		t.Errorf("input IR was mutated")
+	}
+	again := resourceWithStableIDUseStateForUnknown(got)
+	if len(again.Schema.Attributes[0].PlanModifiers) != 1 {
+		t.Errorf("modifier must not be added twice")
+	}
+
+	r.Schema.Attributes[0].Computed, r.Schema.Attributes[0].Required = false, true
+	if got := resourceWithStableIDUseStateForUnknown(r); len(got.Schema.Attributes[0].PlanModifiers) != 0 {
+		t.Errorf("practitioner-set id must not get UseStateForUnknown")
 	}
 }
 
