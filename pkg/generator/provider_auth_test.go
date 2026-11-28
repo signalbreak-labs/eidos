@@ -361,12 +361,14 @@ func TestProviderAuthWiring_Compiles(t *testing.T) {
 
 	pir := sampleProviderWithResourceIR()
 	schemes := []ir.SecuritySchemeIR{
-		{Name: "api_key", Type: ir.SecuritySchemeAPIKey, In: "header", NameField: "X-API-Key"},
-		{Name: "bearer", Type: ir.SecuritySchemeHTTP, Scheme: "bearer"},
+		// EnvVar/ClientIDEnv exercise the generated os.Getenv fallbacks.
+		{Name: "api_key", Type: ir.SecuritySchemeAPIKey, In: "header", NameField: "X-API-Key", EnvVar: "EXAMPLE_API_KEY"},
+		{Name: "bearer", Type: ir.SecuritySchemeHTTP, Scheme: "bearer", EnvVar: "EXAMPLE_TOKEN"},
 		{Name: "basic", Type: ir.SecuritySchemeHTTP, Scheme: "basic"},
 		{
-			Name: "oauth2",
-			Type: ir.SecuritySchemeOAuth2,
+			Name:        "oauth2",
+			Type:        ir.SecuritySchemeOAuth2,
+			ClientIDEnv: "EXAMPLE_CLIENT_ID",
 			Flows: &ir.OAuthFlowsIR{
 				ClientCredentials: &ir.OAuthFlowIR{
 					TokenURL: "https://api.example.com/oauth/token",
@@ -419,6 +421,58 @@ func TestProviderAuthWiring_Compiles(t *testing.T) {
 	buildCmd.Dir = tmp
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build ./... failed for auth-wired provider: %v\n%s", err, out)
+	}
+}
+
+// TestAuthEnvFallbackStmts verifies generator.yaml `auth:` env-var hints are
+// wired into Configure as fallbacks for unset credential attributes, and that
+// schemes without hints emit nothing.
+func TestAuthEnvFallbackStmts(t *testing.T) {
+	schemes := []ir.SecuritySchemeIR{
+		{Name: "bearerAuth", Type: ir.SecuritySchemeHTTP, Scheme: "bearer", EnvVar: "MY_API_KEY"},
+		{Name: "basicAuth", Type: ir.SecuritySchemeHTTP, Scheme: "basic"},
+		{
+			Name: "oidc", Type: ir.SecuritySchemeOpenIDConnect,
+			ClientIDEnv: "MY_CLIENT_ID", ClientSecretEnv: "MY_CLIENT_SECRET",
+		},
+	}
+	stmts, err := authEnvFallbackStmts(schemes)
+	if err != nil {
+		t.Fatalf("authEnvFallbackStmts() error = %v", err)
+	}
+	f := astgen.NewFile("provider")
+	f.AddDecl(astgen.FuncDecl("Configure", astgen.Block(stmts...)))
+	b, err := f.Render()
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	got := string(b)
+	for _, want := range []string{
+		`if config.BearerToken.IsNull() {`,
+		`if v := os.Getenv("MY_API_KEY"); v != "" {`,
+		`config.BearerToken = types.StringValue(v)`,
+		`os.Getenv("MY_CLIENT_ID")`,
+		`config.ClientSecret = types.StringValue(v)`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "config.Password") {
+		t.Errorf("basic scheme without env_var must not emit a fallback:\n%s", got)
+	}
+
+	none, err := authEnvFallbackStmts([]ir.SecuritySchemeIR{{Name: "b", Type: ir.SecuritySchemeHTTP, Scheme: "bearer"}})
+	if err != nil || len(none) != 0 {
+		t.Fatalf("expected no fallback statements without env hints, got %d (err %v)", len(none), err)
+	}
+
+	attrs, err := transformer.MapSecuritySchemeToProviderConfig(schemes[0], schemes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(attrs[0].Description, "`MY_API_KEY` environment variable") {
+		t.Errorf("bearer_token description should document the env var, got %q", attrs[0].Description)
 	}
 }
 

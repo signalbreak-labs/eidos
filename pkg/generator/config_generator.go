@@ -544,6 +544,9 @@ func convertSecurityScheme(providerName string, scheme ir.SecuritySchemeIR) conf
 		if ac.ClientIDEnv == "" {
 			ac.ClientIDEnv = fmt.Sprintf("%s_CLIENT_ID", envPrefix(providerName))
 		}
+		// A user-configured client_secret_env is preserved through the
+		// round-trip (it feeds the generated Configure env fallback).
+		ac.ClientSecretEnv = scheme.ClientSecretEnv
 		return ac
 	default:
 		return config.AuthConfig{

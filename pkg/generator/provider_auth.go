@@ -72,6 +72,64 @@ func authConfigureStmts(schemes []ir.SecuritySchemeIR) ([]ast.Stmt, error) {
 	return stmts, nil
 }
 
+// authEnvFallbackStmts builds the Configure statements that fall back to the
+// environment variables named by generator.yaml `auth:` entries (env_var,
+// client_id_env, client_secret_env) when the practitioner leaves the matching
+// provider-config attribute unset:
+//
+//	if config.BearerToken.IsNull() {
+//		if v := os.Getenv("MY_API_KEY"); v != "" {
+//			config.BearerToken = types.StringValue(v)
+//		}
+//	}
+//
+// The fallbacks run before the interceptor guards so an env-sourced credential
+// authenticates exactly like a configured one. A config value (even an empty
+// string) always wins over the environment. The binding table is
+// transformer.AuthEnvVarBindings, which also documents the variable on the
+// attribute's description. Attributes the scheme mapping does not expose (or
+// that an earlier scheme already claimed) are skipped, and each attribute is
+// bound at most once — the first scheme in declaration order wins.
+func authEnvFallbackStmts(schemes []ir.SecuritySchemeIR) ([]ast.Stmt, error) {
+	var stmts []ast.Stmt
+	bound := map[string]bool{}
+	for _, scheme := range schemes {
+		attrs, err := transformer.MapSecuritySchemeToProviderConfig(scheme, schemes)
+		if err != nil {
+			return nil, err
+		}
+		byName := make(map[string]ir.AttributeIR, len(attrs))
+		for _, a := range attrs {
+			byName[a.Name] = a
+		}
+		for _, b := range transformer.AuthEnvVarBindings(scheme, schemes) {
+			field, ok := authFieldName(byName, b.Attribute)
+			if !ok || bound[field] {
+				continue
+			}
+			bound[field] = true
+			stmts = append(stmts, envFallbackStmt(field, b.EnvVar))
+		}
+	}
+	return stmts, nil
+}
+
+// envFallbackStmt returns the guarded assignment of an environment variable's
+// value to config.<field> when the field is null.
+func envFallbackStmt(field, envVar string) ast.Stmt {
+	v := astgen.Ident("v")
+	inner := &ast.IfStmt{
+		Init: astgen.AssignSingle(v, astgen.Call(astgen.QualExpr("os", "Getenv"), astgen.Lit(envVar))),
+		Cond: astgen.Binary(astgen.Ident("v"), token.NEQ, astgen.Lit("")),
+		Body: astgen.Block(astgen.AssignStmt(
+			[]ast.Expr{configField(field)},
+			[]ast.Expr{astgen.Call(astgen.QualExpr("types", "StringValue"), astgen.Ident("v"))},
+			token.ASSIGN,
+		)),
+	}
+	return astgen.If(astgen.Call(astgen.Selector(configField(field), "IsNull")), inner)
+}
+
 // unsupportedAuthSchemeWarning returns the runtime Configure warning emitted
 // for a security scheme that contributes no interceptor. The detail is baked in
 // as a string literal at generation time (no runtime fmt dependency).

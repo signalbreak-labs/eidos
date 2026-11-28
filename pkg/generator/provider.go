@@ -263,6 +263,16 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 		// OAuth2 client_credentials) contribute here; each interceptor is
 		// guarded on its credential being set so an Optional auth attribute left
 		// unset does not send an empty credential.
+		// generator.yaml `auth:` env-var hints become fallbacks for unset
+		// credential attributes, read before the interceptor guards below.
+		envStmts, err := authEnvFallbackStmts(pir.SecurityIR.Schemes)
+		if err != nil {
+			return nil, err
+		}
+		if len(envStmts) > 0 {
+			f.AddImport("os", "")
+			configureBody = append(configureBody, envStmts...)
+		}
 		authStmts, err := authConfigureStmts(pir.SecurityIR.Schemes)
 		if err != nil {
 			return nil, err

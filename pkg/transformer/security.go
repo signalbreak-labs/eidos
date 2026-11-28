@@ -26,17 +26,99 @@ import (
 // (ir.SecuritySchemeIR, ir.AttributeIR, ir.SchemaIR) rather than package-local
 // shadow types, consistent with the rest of the transformer package.
 func MapSecuritySchemeToProviderConfig(scheme ir.SecuritySchemeIR, allSchemes []ir.SecuritySchemeIR) ([]ir.AttributeIR, error) {
+	var (
+		attrs []ir.AttributeIR
+		err   error
+	)
 	switch scheme.Type {
 	case ir.SecuritySchemeAPIKey:
-		return mapAPIKey(scheme, allSchemes), nil
+		attrs = mapAPIKey(scheme, allSchemes)
 	case ir.SecuritySchemeHTTP:
-		return mapHTTP(scheme, allSchemes)
+		attrs, err = mapHTTP(scheme, allSchemes)
 	case ir.SecuritySchemeOAuth2:
-		return mapOAuth2(scheme)
+		attrs, err = mapOAuth2(scheme)
 	case ir.SecuritySchemeOpenIDConnect:
-		return mapOpenIDConnect(scheme), nil
+		attrs = mapOpenIDConnect(scheme)
 	default:
 		return nil, fmt.Errorf("unsupported security scheme type %q", scheme.Type)
+	}
+	if err != nil {
+		return nil, err
+	}
+	documentEnvVarFallbacks(attrs, AuthEnvVarBindings(scheme, allSchemes))
+	return attrs, nil
+}
+
+// AuthEnvVarBinding names an environment variable the generated provider's
+// Configure reads as the fallback value of a provider-config auth attribute
+// when the practitioner leaves the attribute unset.
+type AuthEnvVarBinding struct {
+	Attribute string
+	EnvVar    string
+}
+
+// AuthEnvVarBindings returns the environment-variable fallbacks a security
+// scheme declares through its generator.yaml `auth:` entry (carried on the
+// scheme by ApplyAuthOverrides), keyed by the provider-config attribute each
+// one feeds. It is the single source of truth shared by the attribute
+// descriptions (MapSecuritySchemeToProviderConfig) and the generated Configure
+// wiring, so the documented variable is always the one the provider reads:
+//
+//   - apiKey: env_var -> the API key attribute (api_key or the qualified name)
+//   - HTTP bearer: env_var -> the bearer token attribute
+//   - HTTP basic: env_var -> password
+//   - OAuth2: client_id_env -> client_id, client_secret_env -> client_secret,
+//     and env_var -> refresh_token for the authorization_code flow
+//   - OpenID Connect: client_id_env -> client_id, client_secret_env ->
+//     client_secret
+//
+// Bindings are returned in a fixed order so generation stays deterministic.
+func AuthEnvVarBindings(scheme ir.SecuritySchemeIR, allSchemes []ir.SecuritySchemeIR) []AuthEnvVarBinding {
+	var out []AuthEnvVarBinding
+	add := func(attr, env string) {
+		if env = strings.TrimSpace(env); env != "" {
+			out = append(out, AuthEnvVarBinding{Attribute: attr, EnvVar: env})
+		}
+	}
+	switch scheme.Type {
+	case ir.SecuritySchemeAPIKey:
+		add(APIKeyAttributeName(scheme, allSchemes), scheme.EnvVar)
+	case ir.SecuritySchemeHTTP:
+		switch strings.ToLower(scheme.Scheme) {
+		case "bearer":
+			add(BearerTokenAttributeName(scheme, allSchemes), scheme.EnvVar)
+		case "basic":
+			add("password", scheme.EnvVar)
+		}
+	case ir.SecuritySchemeOAuth2:
+		add("client_id", scheme.ClientIDEnv)
+		add("client_secret", scheme.ClientSecretEnv)
+		if scheme.Flows != nil && scheme.Flows.AuthorizationCode != nil {
+			add("refresh_token", scheme.EnvVar)
+		}
+	case ir.SecuritySchemeOpenIDConnect:
+		add("client_id", scheme.ClientIDEnv)
+		add("client_secret", scheme.ClientSecretEnv)
+	}
+	return out
+}
+
+// documentEnvVarFallbacks appends the environment-variable fallback to the
+// description of each attribute a binding feeds, so the provider docs and the
+// schema's MarkdownDescription tell the practitioner which variable is read.
+func documentEnvVarFallbacks(attrs []ir.AttributeIR, bindings []AuthEnvVarBinding) {
+	for _, b := range bindings {
+		for i := range attrs {
+			if attrs[i].Name != b.Attribute {
+				continue
+			}
+			note := fmt.Sprintf("May also be set with the `%s` environment variable.", b.EnvVar)
+			if attrs[i].Description == "" {
+				attrs[i].Description = note
+			} else {
+				attrs[i].Description += " " + note
+			}
+		}
 	}
 }
 
@@ -395,6 +477,9 @@ func applyAuthOverride(scheme *ir.SecuritySchemeIR, ac config.AuthConfig) {
 		}
 		if ac.ClientIDEnv != "" {
 			scheme.ClientIDEnv = ac.ClientIDEnv
+		}
+		if ac.ClientSecretEnv != "" {
+			scheme.ClientSecretEnv = ac.ClientSecretEnv
 		}
 		if ac.EnvVar != "" {
 			scheme.EnvVar = ac.EnvVar
