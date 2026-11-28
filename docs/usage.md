@@ -492,7 +492,7 @@ resource_overrides:
 | `id_attribute` | string | Name of the ID attribute. |
 | `import_format` | string | Import ID format. Brace-enclosed attributes with a delimiter for composite IDs, e.g. `{alias}` or `{project_id}:{resource_id}`. Required read query parameters that map to a user-settable attribute and are not already in the format are appended automatically (e.g. `{alias}` → `{alias}/{cluster_id}` when the read requires `clusterId`), with an Info diagnostic. |
 | `timeouts` | TimeoutConfig | Per-resource CRUD timeouts. |
-| `force_new` | []string | Attributes that trigger replacement on change. |
+| `force_new` | []string | Attributes that trigger replacement on change. A bare name matches a **top-level** attribute only; address a nested attribute with a dotted path, optionally marking list/set/map element steps with `[]` (`items[].name` or `items.name`). An entry that matches no attribute is surfaced as a `Warning`. Schema properties can also declare `x-terraform-force-new: true`, which applies at exactly the property it is declared on. |
 | `computed_attributes` | []string | Attributes forced to `Computed`. |
 | `exclude_attributes` | []string | Attributes (and matching blocks) removed from the resource schema entirely, at any nesting depth; names match case-insensitively and ignoring underscores. Used when a child resource manages a nested collection separately (e.g. `port_filter_rule` owning `port_filter`'s `rules`). |
 | `sensitive_attributes` | []string | Attributes forced to `Sensitive`. |

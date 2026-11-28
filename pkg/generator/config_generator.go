@@ -829,18 +829,20 @@ func hasRequiresReplace(pms []ir.PlanModifierIR) bool {
 	return false
 }
 
-// extractForceNewAttributes returns the leaf names of attributes that force
-// replacement. See extractComputedAttributes for why dedup is by bare leaf
-// name.
+// extractForceNewAttributes returns the attributes that force replacement, as
+// force_new entries: a top-level attribute by its bare name and a nested one by
+// its dotted path (e.g. "items.name"), because force_new is scoped — a bare
+// name matches only the top level — so a nested entry must carry its path to
+// round-trip.
 func extractForceNewAttributes(schema ir.ObjectSchemaIR) []string {
 	var attrs []string
 	seen := make(map[string]struct{})
-	walkObjectSchema(schema, func(attr ir.AttributeIR) {
+	walkObjectSchemaWithPath(schema, func(attr ir.AttributeIR, path string) {
 		// AttributeIR is the single source of truth for attribute flags (N-49).
-		if hasRequiresReplace(attr.PlanModifiers) {
-			if _, ok := seen[attr.Name]; !ok {
-				attrs = append(attrs, attr.Name)
-				seen[attr.Name] = struct{}{}
+		if attr.ForceNew || hasRequiresReplace(attr.PlanModifiers) {
+			if _, ok := seen[path]; !ok {
+				attrs = append(attrs, path)
+				seen[path] = struct{}{}
 			}
 		}
 	})

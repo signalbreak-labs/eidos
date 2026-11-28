@@ -1032,10 +1032,11 @@ func TestApplyOverrides_ComputedAttributesClearsRequired(t *testing.T) {
 }
 
 // TestApplyOverrides_ComputedAttributesNested locks in the N-20 fix: a
-// computed_attributes (or force_new/sensitive) override targeting an attribute
+// computed_attributes (or sensitive) override targeting an attribute
 // nested under an object attribute, inside a list element, or under a union
 // variant is applied instead of matching nothing silently. The nested walk
-// mirrors the write-only recursion.
+// mirrors the write-only recursion. force_new is scoped, so the nested list
+// attribute is addressed by its path.
 func TestApplyOverrides_ComputedAttributesNested(t *testing.T) {
 	provider := &ir.ProviderIR{
 		Resources: []ir.ResourceIR{{
@@ -1090,7 +1091,7 @@ func TestApplyOverrides_ComputedAttributesNested(t *testing.T) {
 		ResourceOverrides: []config.ResourceOverride{{
 			Schema:              "profile",
 			ComputedAttributes:  []string{"nested_field"},
-			ForceNew:            []string{"list_nested"},
+			ForceNew:            []string{"tags[].list_nested"},
 			SensitiveAttributes: []string{"union_nested"},
 		}},
 	}
@@ -3157,5 +3158,77 @@ func TestApplyOverrides_PathParamTransformsValidation(t *testing.T) {
 	}
 	if warnings != 2 {
 		t.Errorf("expected 2 warnings, got %d: %v", warnings, *diags)
+	}
+}
+
+// TestApplyOverrides_ForceNewScopedToTopLevel covers the scoped force_new
+// override: a bare name marks only the top-level attribute (a same-named
+// attribute inside a nested list is untouched, so adding or renaming a list
+// item does not replace the resource), a path reaches the nested attribute,
+// and an entry that resolves to nothing is surfaced as a warning.
+func TestApplyOverrides_ForceNewScopedToTopLevel(t *testing.T) {
+	newProvider := func() *ir.ProviderIR {
+		return &ir.ProviderIR{Resources: []ir.ResourceIR{{
+			Name: "group", TypeName: "group", SourceOperation: "createGroup",
+			Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+				{Name: "name", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+				{Name: "items", Optional: true, Schema: ir.SchemaIR{Collection: &ir.CollectionType{
+					Kind: ir.List,
+					ElementType: ir.SchemaIR{Attributes: []ir.AttributeIR{
+						{Name: "name", Optional: true, Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+						{Name: "id", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+					}},
+				}}},
+			}},
+		}}}
+	}
+	nestedName := func(p *ir.ProviderIR) ir.AttributeIR {
+		return p.Resources[0].Schema.Attributes[1].Schema.Collection.ElementType.Attributes[0]
+	}
+
+	p := newProvider()
+	var diags diagnostics.Diagnostics
+	cfg := &config.Config{ResourceOverrides: []config.ResourceOverride{{
+		Operation: "createGroup", ForceNew: []string{"name"},
+	}}}
+	if err := ApplyOverridesWithDiagnostics(p, cfg, &diags); err != nil {
+		t.Fatal(err)
+	}
+	if !p.Resources[0].Schema.Attributes[0].ForceNew {
+		t.Error("top-level name ForceNew = false, want true")
+	}
+	if nestedName(p).ForceNew {
+		t.Error("items[].name ForceNew = true, want false: a bare force_new entry must not match nested attributes")
+	}
+	if len(diags) != 0 {
+		t.Errorf("unexpected diagnostics: %v", diags)
+	}
+
+	for _, entry := range []string{"items[].name", "items.name"} {
+		p = newProvider()
+		diags = nil
+		cfg.ResourceOverrides[0].ForceNew = []string{entry}
+		if err := ApplyOverridesWithDiagnostics(p, cfg, &diags); err != nil {
+			t.Fatal(err)
+		}
+		if !nestedName(p).ForceNew || p.Resources[0].Schema.Attributes[0].ForceNew {
+			t.Errorf("%s: want only the nested name forced, got top=%v nested=%v", entry,
+				p.Resources[0].Schema.Attributes[0].ForceNew, nestedName(p).ForceNew)
+		}
+	}
+
+	p = newProvider()
+	diags = nil
+	cfg.ResourceOverrides[0].ForceNew = []string{"missing", "items[].nope"}
+	if err := ApplyOverridesWithDiagnostics(p, cfg, &diags); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(diags); got != 2 {
+		t.Fatalf("want 2 unmatched force_new warnings, got %d: %v", got, diags)
+	}
+	for _, d := range diags {
+		if d.Severity != diagnostics.Warning || d.Summary != "force_new entry matched no attribute" {
+			t.Errorf("unexpected diagnostic %+v", d)
+		}
 	}
 }

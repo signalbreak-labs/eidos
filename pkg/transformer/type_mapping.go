@@ -27,7 +27,12 @@ type SchemaSpec struct {
 	// ReadOnly is the OpenAPI `readOnly` flag. A readOnly property may appear
 	// in responses but is not a practitioner input, even when the spec also
 	// lists it on the request body (issue #40).
-	ReadOnly             bool
+	ReadOnly bool
+	// ForceNew is the `x-terraform-force-new: true` schema extension: a change
+	// to the property forces resource replacement (RequiresReplace). It is
+	// honored at the exact property it is declared on, so a nested property
+	// can be marked without touching a same-named top-level attribute.
+	ForceNew             bool
 	Required             []string
 	Items                *SchemaSpec
 	Properties           map[string]SchemaSpec

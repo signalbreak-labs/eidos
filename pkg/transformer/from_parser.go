@@ -927,6 +927,7 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 		UniqueItems: s.UniqueItems,
 		WriteOnly:   s.WriteOnly,
 		ReadOnly:    s.ReadOnly,
+		ForceNew:    extensionTruthy(s.Extensions, "x-terraform-force-new"),
 		Required:    s.Required,
 	}
 	applyConstraintsFromParser(out, s)
@@ -1470,4 +1471,16 @@ func shallowCopyExtensions(ext map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// extensionTruthy reports whether the named x-* extension is set to a truthy
+// value (boolean true or the string "true", case-insensitive).
+func extensionTruthy(ext map[string]any, key string) bool {
+	switch v := ext[key].(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	return false
 }

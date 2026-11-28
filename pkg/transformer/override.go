@@ -877,9 +877,7 @@ func applyResourceStateUpgradeOverride(r *ir.ResourceIR, override config.Resourc
 
 func applyResourceAttributeOverrides(r *ir.ResourceIR, override config.ResourceOverride, diags *diagnostics.Diagnostics) error {
 	if len(override.ForceNew) > 0 {
-		if err := setAttributeFlag(&r.Schema, override.ForceNew, "force_new"); err != nil {
-			return err
-		}
+		applyForceNewOverride(&r.Schema, override.ForceNew, r.Name, diags)
 	}
 	if len(override.ComputedAttributes) > 0 {
 		if err := setAttributeFlagWithDiagnostics(&r.Schema, override.ComputedAttributes, "computed", r.Name, diags); err != nil {
@@ -901,6 +899,124 @@ func applyResourceAttributeOverrides(r *ir.ResourceIR, override config.ResourceO
 		r.ExcludedAttributes = append([]string(nil), override.ExcludeAttributes...)
 	}
 	return nil
+}
+
+// applyForceNewOverride marks the attributes named by a force_new override as
+// requiring replacement. Unlike the computed/sensitive overrides, force_new is
+// scoped: a bare name ("name") matches a top-level attribute only, and a nested
+// attribute is addressed with a path ("items[].name" or "items.name"). Matching
+// a bare name at every depth made a nested, optional `items[].name` force the
+// whole resource to be replaced whenever a list item was added, renamed or
+// reordered. An entry that resolves to no attribute is surfaced as a Warning
+// rather than silently ignored.
+func applyForceNewOverride(obj *ir.ObjectSchemaIR, entries []string, resourceName string, diags *diagnostics.Diagnostics) {
+	for _, entry := range entries {
+		attr, reason := resolveAttributePath(obj, entry)
+		if attr != nil {
+			attr.ForceNew = true
+			continue
+		}
+		if diags != nil {
+			*diags = append(*diags, diagnostics.Diagnostic{
+				Severity: diagnostics.Warning,
+				Summary:  "force_new entry matched no attribute",
+				Detail: fmt.Sprintf(
+					"The force_new entry %q on resource %q %s. A bare name matches a top-level attribute only; address a nested attribute with a path such as \"items[].name\".",
+					entry, resourceName, reason,
+				),
+			})
+		}
+	}
+}
+
+// resolveAttributePath returns the attribute a scoped override entry addresses.
+// The entry is a dot-separated path of attribute (or block) names; a segment
+// may carry a "[]" suffix to mark that it steps into a list/set/map element,
+// which is accepted for readability but not required ("items[].name" and
+// "items.name" are equivalent). Each segment is matched like the other
+// attribute overrides (case- and underscore-insensitive, an exact name winning
+// over a fuzzy one) against the current nesting level only. When no attribute
+// matches, the returned reason explains why for the diagnostic.
+func resolveAttributePath(obj *ir.ObjectSchemaIR, entry string) (*ir.AttributeIR, string) {
+	segments := splitAttributePath(entry)
+	if obj == nil || len(segments) == 0 {
+		return nil, "is empty"
+	}
+	attrs, blocks := &obj.Attributes, &obj.Blocks
+	for i, seg := range segments {
+		last := i == len(segments)-1
+		if idx := matchAttributeIndex(*attrs, seg); idx >= 0 {
+			attr := &(*attrs)[idx]
+			if last {
+				return attr, ""
+			}
+			nested := &attr.Schema
+			for nested.Collection != nil {
+				nested = &nested.Collection.ElementType
+			}
+			attrs, blocks = &nested.Attributes, &nested.Blocks
+			continue
+		}
+		if idx := matchBlockIndex(*blocks, seg); idx >= 0 {
+			if last {
+				return nil, fmt.Sprintf("names the block %q, not an attribute", seg)
+			}
+			block := &(*blocks)[idx]
+			attrs, blocks = &block.Schema.Attributes, &block.Schema.Blocks
+			continue
+		}
+		if i == 0 {
+			return nil, fmt.Sprintf("has no top-level attribute %q", seg)
+		}
+		return nil, fmt.Sprintf("has no attribute %q under %q", seg, strings.Join(segments[:i], "."))
+	}
+	return nil, "is empty"
+}
+
+// splitAttributePath splits a scoped override entry into its segments,
+// dropping "[]" element markers and empty segments.
+func splitAttributePath(entry string) []string {
+	parts := strings.Split(strings.TrimSpace(entry), ".")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(p), "[]"))
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// matchAttributeIndex returns the index of the attribute at this level that
+// name addresses: an exact (case-insensitive) match first, then the first
+// underscore-insensitive match. It returns -1 when none matches.
+func matchAttributeIndex(attrs []ir.AttributeIR, name string) int {
+	for i := range attrs {
+		if exactAttributeName(attrs[i].Name, name) {
+			return i
+		}
+	}
+	for i := range attrs {
+		if attributeNameMatches(attrs[i].Name, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// matchBlockIndex is matchAttributeIndex for blocks.
+func matchBlockIndex(blocks []ir.BlockIR, name string) int {
+	for i := range blocks {
+		if exactAttributeName(blocks[i].Name, name) {
+			return i
+		}
+	}
+	for i := range blocks {
+		if attributeNameMatches(blocks[i].Name, name) {
+			return i
+		}
+	}
+	return -1
 }
 
 // excludeAttributesAtPath removes every attribute whose name matches one of the

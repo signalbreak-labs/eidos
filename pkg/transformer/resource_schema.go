@@ -134,6 +134,7 @@ func nestedAttributesFromSpec(spec SchemaSpec) []ir.AttributeIR {
 			Schema:      schemaIRFromSpecRecursive(prop),
 			Description: prop.Description,
 			Computed:    true,
+			ForceNew:    prop.ForceNew,
 		})
 	}
 	return attrs
@@ -219,8 +220,10 @@ func reconcileNestedRequestFlags(s *ir.SchemaIR, requestProp SchemaSpec, respons
 			a.Required = false
 		}
 		// Recurse into the child's nested schema against the request's child,
-		// propagating the response-echo status.
+		// propagating the response-echo status. An x-terraform-force-new marker
+		// declared on the request's copy of the property counts too.
 		if child, ok := requestProp.Properties[a.WireName]; ok {
+			a.ForceNew = a.ForceNew || child.ForceNew
 			reconcileNestedRequestFlags(&a.Schema, child, responseEchoes)
 		}
 	}
@@ -410,6 +413,10 @@ func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Dia
 			WirePath:    wirePaths[name],
 			Schema:      schemaIRFromSpecRecursive(prop),
 			Description: prop.Description,
+			ForceNew:    prop.ForceNew,
+		}
+		if requestSpec != nil && requestSpec.Properties[name].ForceNew {
+			attr.ForceNew = true
 		}
 		if attr.Description == "" && requestSpec != nil {
 			// A common split: the create request body carries the prose and the
@@ -535,6 +542,7 @@ func AddCreateResponseAttributes(schema *ir.ObjectSchemaIR, createResponse *Sche
 			Schema:      schemaIRFromSpecRecursive(prop),
 			Description: prop.Description,
 			Computed:    true,
+			ForceNew:    prop.ForceNew,
 		})
 	}
 }
@@ -1149,6 +1157,7 @@ func appendRequestOnlyAttributes(attrs []ir.AttributeIR, requestSpec *SchemaSpec
 			WireName:    name,
 			Schema:      schemaIRFromSpecRecursive(requestSpec.Properties[name]),
 			Description: requestSpec.Properties[name].Description,
+			ForceNew:    requestSpec.Properties[name].ForceNew,
 			// A request-body input the response does not echo is still sent
 			// by the generated CRUD body, so it is a request input the
 			// computed_attributes override must not silence (G39).
