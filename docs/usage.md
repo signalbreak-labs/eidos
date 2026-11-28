@@ -515,6 +515,7 @@ resource_overrides:
 | `schema_version` | int | Schema version for state upgrades. |
 | `state_upgrades` | []StateUpgradeConfig | State migrations. |
 | `description` | string | Override the resource's description (replaces the spec-derived description). |
+| `datasource_description` | string | Override the description of the data source `generate_datasource` emits. Defaults to the read operation's `description` (or `summary`). |
 
 Either `schema` or `operation` is required. The per-CRUD operation fields
 (`create_operation`/`read_operation`/`update_operation`/`delete_operation`) let
@@ -555,6 +556,7 @@ datasource_overrides:
 | `operation` | string | OpenAPI operationId, or a `"METHOD /path"` form (e.g. `GET /snmp/throttle`) matched against the data source's read method and path. The method+path form disambiguates operations that share an operationId. |
 | `name` | string | Data source name/type name to match (alternative to `operation`). |
 | `datasource_name` | string | Generated data source name. |
+| `description` | string | Override the data source's description. Defaults to the read operation's `description` (or `summary`). |
 
 Either `operation` or `name` is required to match a data source.
 

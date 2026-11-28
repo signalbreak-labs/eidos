@@ -294,6 +294,7 @@ func convertResources(provider ir.ProviderIR) []config.ResourceOverride {
 			if ds.SourceOperation != "" && ds.SourceOperation == r.SourceOperation {
 				ro.GenerateDatasource = boolPtr(true)
 				ro.DatasourceName = ds.Name
+				ro.DatasourceDescription = ds.Description
 				break
 			}
 		}
@@ -332,6 +333,7 @@ func convertDatasources(provider ir.ProviderIR) []config.DatasourceOverride {
 		out = append(out, config.DatasourceOverride{
 			Operation:      op,
 			DatasourceName: d.Name,
+			Description:    d.Description,
 		})
 	}
 	return out

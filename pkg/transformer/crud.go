@@ -32,9 +32,15 @@ const (
 // CRUD and ID inference are retained; richer request/response metadata is left
 // to later transformation stages.
 type Operation struct {
-	Method        HTTPMethod
-	Path          string
-	OperationID   string
+	Method      HTTPMethod
+	Path        string
+	OperationID string
+	// Summary and Description are the operation's OpenAPI summary and
+	// description, carried so constructs derived from the operation after
+	// grouping (e.g. a generate_datasource data source built from a resource's
+	// read) can document themselves from it.
+	Summary       string
+	Description   string
 	Parameters    []Parameter
 	RequestBody   bool
 	ResponseBody  bool

@@ -1547,6 +1547,9 @@ func applyDatasourceOverrides(provider *ir.ProviderIR, overrides []config.Dataso
 				ds.TypeName = prefix + override.DatasourceName
 				ds.FullName = toHumanName(override.DatasourceName)
 			}
+			if strings.TrimSpace(override.Description) != "" {
+				ds.Description = override.Description
+			}
 		}
 	}
 }

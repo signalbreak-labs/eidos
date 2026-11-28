@@ -69,6 +69,8 @@ func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *
 		Method:      method,
 		Path:        path,
 		OperationID: op.OperationID,
+		Summary:     op.Summary,
+		Description: op.Description,
 		Parameters:  parametersFromParser(spec, pi, op, diags),
 		Extensions:  shallowCopyExtensions(op.Extensions),
 	}

@@ -48,7 +48,7 @@
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "a964c5755e5bdaff"
+      "body_hash": "a6f8e2b7868731f0"
     },
     {
       "path": "go.mod",

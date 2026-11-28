@@ -3275,3 +3275,18 @@ func TestApplyOverrides_UseStateForUnknown(t *testing.T) {
 		t.Fatalf("want 2 warnings (non-computed title, unmatched nope), got %v", diags)
 	}
 }
+
+func TestApplyOverrides_DatasourceDescription(t *testing.T) {
+	p := &ir.ProviderIR{DataSources: []ir.DataSourceIR{{
+		Name: "group", TypeName: "x_group", SourceOperation: "getGroup", Description: "Reads the group data source.",
+	}}}
+	cfg := &config.Config{DatasourceOverrides: []config.DatasourceOverride{{
+		Operation: "getGroup", Description: "Needs groups:read.",
+	}}}
+	if err := ApplyOverrides(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.DataSources[0].Description; got != "Needs groups:read." {
+		t.Errorf("Description = %q, want the override", got)
+	}
+}

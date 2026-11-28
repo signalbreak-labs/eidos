@@ -1,7 +1,11 @@
 package api
 
 import (
+	"strings"
 	"testing"
+
+	"github.com/signalbreak-labs/eidos/pkg/config"
+	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
 // groupsSpec models a resource with a top-level identity `name` and a nested
@@ -99,5 +103,40 @@ func TestForceNewExtension_HonoredAtDeclaredDepth(t *testing.T) {
 	}
 	if name, _ := attrByName(elem, "name"); name.ForceNew {
 		t.Error("items[].name ForceNew = true, want false")
+	}
+}
+
+// TestDatasourceDescription_FromReadAndOverrides covers the data source
+// description: a generate_datasource data source takes its read operation's
+// description, datasource_description replaces it, and datasource_overrides
+// can set the description of an inferred data source.
+func TestDatasourceDescription_FromReadAndOverrides(t *testing.T) {
+	spec := strings.Replace(groupsSpec, "      operationId: getGroup\n",
+		"      operationId: getGroup\n      description: Reads a group. Requires the groups:read permission.\n", 1)
+	build := func(ro config.ResourceOverride) ir.DataSourceIR {
+		t.Helper()
+		ro.Operation = "createGroup"
+		ro.GenerateDatasource = boolPtr(true)
+		cfg := &config.Config{
+			Provider:          config.ProviderConfig{Name: "groups", Version: "0.1.0"},
+			ResourceOverrides: []config.ResourceOverride{ro},
+		}
+		p, _, diags, err := BuildProviderIR([]byte(spec), cfg)
+		if err != nil || diags.HasErrors() {
+			t.Fatalf("BuildProviderIR: %v %v", err, diags)
+		}
+		for _, ds := range p.DataSources {
+			if ds.Name == "group" {
+				return ds
+			}
+		}
+		t.Fatalf("no group data source among %+v", p.DataSources)
+		return ir.DataSourceIR{}
+	}
+	if got := build(config.ResourceOverride{}).Description; got != "Reads a group. Requires the groups:read permission." {
+		t.Errorf("description = %q, want the read operation's description", got)
+	}
+	if got := build(config.ResourceOverride{DatasourceDescription: "Custom."}).Description; got != "Custom." {
+		t.Errorf("description = %q, want the datasource_description override", got)
 	}
 }

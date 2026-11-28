@@ -1217,7 +1217,7 @@ func datasourceFromResource(providerName string, r ir.ResourceIR, override confi
 		Name:            name,
 		FullName:        providerName + "_" + name,
 		TypeName:        providerName + "_" + name,
-		Description:     fmt.Sprintf("Reads the %s data source.", humanizeConstructName(name)),
+		Description:     datasourceDescriptionFromRead(*top, override, name),
 		Schema:          transformer.DataSourceSchema(*top, diags),
 		ReadMapping:     read,
 		SourceOperation: r.SourceOperation,
@@ -1226,6 +1226,18 @@ func datasourceFromResource(providerName string, r ir.ResourceIR, override confi
 		DeprecationMessage: r.DeprecationMessage,
 	}
 	return &ds
+}
+
+// datasourceDescriptionFromRead returns the description of a generate_datasource
+// data source: the override's datasource_description when set, else the read
+// operation's description or summary (the same rule inferred data sources
+// follow via operationDescription), else the generic fallback.
+func datasourceDescriptionFromRead(read transformer.Operation, override config.ResourceOverride, name string) string {
+	if desc := strings.TrimSpace(override.DatasourceDescription); desc != "" {
+		return desc
+	}
+	return operationDescription(&parser.Operation{Summary: read.Summary, Description: read.Description},
+		fmt.Sprintf("Reads the %s data source.", humanizeConstructName(name)))
 }
 
 // dataSourceAlreadyExists reports whether a data source with the same name, or

@@ -364,6 +364,11 @@ type ResourceOverride struct {
 	SchemaVersion      int                  `yaml:"schema_version,omitempty" json:"schema_version,omitempty"`
 	StateUpgrades      []StateUpgradeConfig `yaml:"state_upgrades,omitempty" json:"state_upgrades,omitempty"`
 	Description        string               `yaml:"description,omitempty" json:"description,omitempty"`
+	// DatasourceDescription replaces the description of the data source the
+	// generate_datasource opt-in emits for this resource (which otherwise comes
+	// from the read operation's description or summary), e.g. to document the
+	// permissions the read needs.
+	DatasourceDescription string `yaml:"datasource_description,omitempty" json:"datasource_description,omitempty"`
 }
 
 // StateUpgradeConfig describes a single state migration from a prior schema
@@ -419,6 +424,9 @@ type DatasourceOverride struct {
 	Operation      string `yaml:"operation,omitempty" json:"operation,omitempty"`
 	Name           string `yaml:"name,omitempty" json:"name,omitempty"`
 	DatasourceName string `yaml:"datasource_name,omitempty" json:"datasource_name,omitempty"`
+	// Description replaces the data source's description (which otherwise
+	// comes from the read operation's description or summary).
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 }
 
 // ActionOverride customizes an action mapping.
