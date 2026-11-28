@@ -2272,7 +2272,7 @@ Each OpenAPI security scheme maps to provider-level configuration attributes and
 | `oauth2/password` | `username`, `password` (Sensitive), `client_id`, `client_secret` (Sensitive), `token_url`, `scopes` | Password-grant token exchange at `token_url`, cache token, inject Bearer |
 | `openIdConnect` | `oidc_token_url`, `client_id`, `client_secret` (Sensitive) | Token endpoint from `oidc_token_url` override, else OIDC discovery (cached); client-credentials token fetch, inject Bearer |
 
-Multiple security schemes on a single operation are resolved with **AND semantics**, not OR: an operation declaring exactly one security requirement authenticates with exactly that requirement's schemes via `client.WithSchemes(...)` (per-operation AND). An operation declaring no `security` inherits the global default (every configured scheme interceptor applies); an operation declaring a single empty requirement (`security: [{}]`) is unauthenticated. An operation (or global `security`) declaring **more than one requirement** — OR, where any one suffices — is ambiguous for a non-interactive provider: eidos applies every declared scheme (AND of all, which is stricter than OR) and emits a fail-loud Warning diagnostic (`warnPerOpORSecurity` for per-operation OR; the global case warns via `buildSecurityIR`). This is fail-loud, not silent — a non-interactive Terraform provider cannot reliably try/fallback across OR alternatives.
+Security requirements follow OpenAPI semantics: the schemes inside one requirement are AND'd, and several requirements are OR'd alternatives (any one suffices). An operation declaring exactly one requirement authenticates with exactly that requirement's schemes via `client.WithSchemes(...)`. An operation declaring **more than one requirement** passes them to `client.WithSecurityAlternatives(...)`: the generated client applies the first alternative whose schemes all have a configured credential (a scheme interceptor is registered only when its credential is set), and only that alternative's schemes; an empty alternative (`{}`) allows unauthenticated access and is used only when no other alternative is configured; when none is satisfied, the first alternative's configured schemes are applied so the API reports the missing credential. An operation declaring no `security` inherits the global default: several global requirements are handed to the client via `client.WithDefaultSecurity(...)` and resolved the same way, while a single global requirement applies every configured scheme interceptor. An operation declaring a single empty requirement (`security: [{}]`) is unauthenticated.
 
 A spec declaring **more than one bearer scheme** qualifies each scheme's provider attribute with the scheme name (`account_token`, `agent_token`, …) via `transformer.BearerTokenAttributeName`, so each interceptor reads its own token and per-operation `WithSchemes(...)` selection is meaningful. A single bearer scheme keeps the canonical `bearer_token`. Both the config-schema mapping (`applySecurityConfigAttributes`) and the generated Configure wiring (`pkg/generator/provider_auth.go`) resolve the same helper, so the attribute a practitioner sets is the attribute the interceptor reads.
 
@@ -3268,11 +3268,6 @@ upstream constraint changes or a product decision is made.
   Dynamic attributes with a fail-loud `warnCompositionNotModeled` warning. The
   flat Terraform attribute model cannot represent alternatives, so the fallback
   is lossy but honest. Top-level `oneOf`/`anyOf` do reach the IR as unions.
-- **OR security semantics are resolved as AND.** When an operation declares
-  more than one security requirement (any one suffices), eidos applies AND of
-  all declared schemes and emits a warning; a non-interactive Terraform provider
-  cannot reliably try/fallback across OR alternatives. The warn-and-AND choice
-  is stricter than OR and fail-loud.
 - **OAuth2 `implicit` flow has no interceptor.** The flow is interactive
   (browser redirect) and deprecated in OAuth 2.1; `Configure` emits an
   `AddWarning` for every scheme that exposes config attributes but has no

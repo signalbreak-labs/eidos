@@ -387,19 +387,6 @@ func TestNewValidateHandler_RequestBodyTooLarge(t *testing.T) {
 	}
 }
 
-// TestOperationLabel covers the nil, operationId, and summary branches.
-func TestOperationLabel(t *testing.T) {
-	if got := operationLabel(nil); got != "<unknown>" {
-		t.Errorf("nil op = %q, want <unknown>", got)
-	}
-	if got := operationLabel(&parser.Operation{OperationID: "getPet"}); got != "getPet" {
-		t.Errorf("operationId = %q, want getPet", got)
-	}
-	if got := operationLabel(&parser.Operation{Summary: "Get a pet"}); got != "Get a pet" {
-		t.Errorf("summary = %q, want Get a pet", got)
-	}
-}
-
 // TestMediaTypeOfAndEnvelopeOf covers the nil-safe accessors.
 func TestMediaTypeOfAndEnvelopeOf(t *testing.T) {
 	if got := mediaTypeOf(nil); got != "" {

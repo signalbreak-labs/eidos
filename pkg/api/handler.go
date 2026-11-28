@@ -877,7 +877,6 @@ func buildIRPreview(spec *parser.Spec, version parser.Version, cfg *config.Confi
 	}
 
 	preview.SecurityIR = buildSecurityIR(spec, cfg, &previewDiags)
-	warnPerOpORSecurity(spec, &previewDiags)
 	// Map each declared security scheme to the provider-config attributes a
 	// practitioner sets to authenticate, and merge them into the config schema.
 	// This is the IR-assembly half of the auth wiring: the generated Configure
@@ -1582,14 +1581,11 @@ func loggingIRFromConfig(cfg *config.Config) *ir.LoggingIR {
 //
 // OpenAPI security semantics: the `security` field is a list of requirement
 // objects; multiple objects in the list mean OR (any one suffices), while
-// multiple schemes in a single object mean AND (all required). eidos does not
-// model either at request time: it applies every declared scheme (AND of all
-// schemes), which matches the single-requirement AND case but is stricter than
-// the OR case (it demands every alternative be satisfied rather than one). When
-// the spec declares more than one global requirement (OR semantics), this emits
-// a Warning diagnostic so the gap is surfaced rather than silently
-// mis-resolving — the fail-loud principle applied where exact resolution is out
-// of scope.
+// multiple schemes in a single object mean AND (all required). Both are
+// modeled at request time: the generated client applies the first
+// alternative whose schemes are all configured (client.WithDefaultSecurity for
+// the global list, client.WithSecurityAlternatives per operation), and only
+// that alternative's schemes.
 func buildSecurityIR(spec *parser.Spec, cfg *config.Config, diags *diagnostics.Diagnostics) ir.SecurityIR {
 	var security ir.SecurityIR
 	selectedScheme := ""
@@ -1598,29 +1594,6 @@ func buildSecurityIR(spec *parser.Spec, cfg *config.Config, diags *diagnostics.D
 	}
 
 	security.DefaultRequirements = copySecurityRequirements(spec.Security)
-
-	if len(spec.Security) > 1 && selectedScheme == "" {
-		// OR semantics: more than one global security requirement means any one
-		// suffices. eidos applies all declared schemes (AND of all), which is
-		// stricter — a practitioner would have to set every alternative's
-		// credentials. Surface this as a Warning rather than silently
-		// mis-resolving. Setting generator.yaml `security.scheme` selects one
-		// alternative and suppresses the warning (G6).
-		*diags = append(*diags, diagnostics.Diagnostic{
-			Severity: diagnostics.Warning,
-			Summary:  "OR security-requirement resolution not modeled",
-			Detail: fmt.Sprintf(
-				"The spec declares %d global security requirements, which OpenAPI "+
-					"interprets as OR (any one suffices). eidos applies every declared "+
-					"security scheme as AND (all required), so the generated provider "+
-					"will require credentials for every alternative rather than one. "+
-					"Set generator.yaml `security.scheme` to a declared scheme to "+
-					"select one alternative, or review the generated provider's auth "+
-					"behavior before relying on it.",
-				len(spec.Security),
-			),
-		})
-	}
 
 	warnUndeclaredSecuritySchemes(spec, selectedScheme, diags)
 
@@ -1741,54 +1714,6 @@ func buildSecuritySchemes(spec *parser.Spec, selectedScheme string, diags *diagn
 		return schemes[i].Name < schemes[j].Name
 	})
 	return schemes
-}
-
-// warnPerOpORSecurity emits a Warning for each operation that declares more than
-// one security requirement (OR semantics: any one suffices). eidos applies every
-// configured scheme on such an operation (AND of all), which is stricter than OR
-// and may require credentials for every alternative; the warning surfaces this
-// so the mis-resolution is not silent. Global OR is warned separately by
-// buildSecurityIR; this covers operation-level OR (REMAINING_GAPS §1).
-func warnPerOpORSecurity(spec *parser.Spec, diags *diagnostics.Diagnostics) {
-	if diags == nil || spec == nil || spec.Paths == nil {
-		return
-	}
-	for _, pathItem := range spec.Paths {
-		if pathItem == nil {
-			continue
-		}
-		for _, op := range []*parser.Operation{pathItem.Get, pathItem.Post, pathItem.Put, pathItem.Patch, pathItem.Delete} {
-			if op == nil || len(op.Security) <= 1 {
-				continue
-			}
-			*diags = append(*diags, diagnostics.Diagnostic{
-				Severity: diagnostics.Warning,
-				Summary:  "OR security-requirement resolution not modeled",
-				Detail: fmt.Sprintf(
-					"Operation %q declares %d security requirements, which OpenAPI "+
-						"interprets as OR (any one suffices). eidos applies every configured "+
-						"security scheme as AND (all required) on this operation, so the "+
-						"generated provider will require credentials for every alternative "+
-						"rather than one. Restrict the operation's `security` to a single "+
-						"requirement, or review the generated provider's auth behavior before "+
-						"relying on it.",
-					operationLabel(op), len(op.Security),
-				),
-			})
-		}
-	}
-}
-
-// operationLabel returns a human-readable label for an operation for use in
-// diagnostics, preferring OperationID and falling back to the summary.
-func operationLabel(op *parser.Operation) string {
-	if op == nil {
-		return "<unknown>"
-	}
-	if op.OperationID != "" {
-		return op.OperationID
-	}
-	return op.Summary
 }
 
 // applySecurityConfigAttributes maps each declared security scheme to the
@@ -3310,9 +3235,8 @@ func operationMapping(method, path string, op *parser.Operation, responseEnvelop
 // declares no security returns nil, which the generator interprets as
 // "inherit the global default" (apply all configured interceptors). An
 // operation declaring exactly one requirement gets per-operation AND resolution
-// (only that requirement's scheme interceptors apply); more than one (OR) is
-// warned by warnPerOpORSecurity and applies all configured interceptors
-// (REMAINING_GAPS §1).
+// (only that requirement's scheme interceptors apply); more than one is a list
+// of OR'd alternatives resolved by the generated client (REMAINING_GAPS §1).
 func securityRequirementsFromOp(op *parser.Operation) []map[string][]string {
 	if op == nil || len(op.Security) == 0 {
 		return nil

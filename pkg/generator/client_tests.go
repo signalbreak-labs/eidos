@@ -272,6 +272,64 @@ func TestNewRequest_SchemeInterceptors(t *testing.T) {
 	}
 }
 
+func TestNewRequest_SecurityAlternatives(t *testing.T) {
+	called := map[string]bool{}
+	mk := func(name string) RequestInterceptor {
+		return func(*http.Request) error {
+			called[name] = true
+			return nil
+		}
+	}
+	c := New(
+		WithBaseURL("https://example.test"),
+		WithSchemeInterceptor("bearer", mk("bearer")),
+		WithSchemeInterceptor("apiKey", mk("apiKey")),
+	)
+	run := func(opts ...RequestOption) map[string]bool {
+		t.Helper()
+		called = map[string]bool{}
+		if _, err := c.NewRequest(context.Background(), http.MethodGet, "/x", nil, opts...); err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		return called
+	}
+
+	// OR: the first fully configured alternative applies, and only it.
+	if got := run(WithSecurityAlternatives([]string{"bearer"}, []string{"apiKey"})); !got["bearer"] || got["apiKey"] {
+		t.Fatalf("want only bearer, got %v", got)
+	}
+	// An alternative naming an unconfigured scheme is skipped.
+	if got := run(WithSecurityAlternatives([]string{"bearer", "oauth"}, []string{"apiKey"})); got["bearer"] || !got["apiKey"] {
+		t.Fatalf("want only apiKey, got %v", got)
+	}
+	// An empty alternative (anonymous allowed) is used only when nothing else is configured.
+	if got := run(WithSecurityAlternatives([]string{}, []string{"apiKey"})); !got["apiKey"] {
+		t.Fatalf("want apiKey preferred over anonymous, got %v", got)
+	}
+	if got := run(WithSecurityAlternatives([]string{"oauth"}, []string{})); len(got) != 0 {
+		t.Fatalf("want anonymous, got %v", got)
+	}
+	// Nothing satisfied: the first alternative's configured schemes apply.
+	if got := run(WithSecurityAlternatives([]string{"bearer", "oauth"}, []string{"other"})); !got["bearer"] || got["apiKey"] {
+		t.Fatalf("want first alternative's bearer, got %v", got)
+	}
+
+	// The global default resolves the same way for requests without a selection.
+	d := New(
+		WithBaseURL("https://example.test"),
+		WithSchemeInterceptor("bearer", mk("bearer")),
+		WithSchemeInterceptor("apiKey", mk("apiKey")),
+		WithDefaultSecurity([]string{"apiKey"}, []string{"bearer"}),
+	)
+	called = map[string]bool{}
+	if _, err := d.NewRequest(context.Background(), http.MethodGet, "/x", nil); err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if !called["apiKey"] || called["bearer"] {
+		t.Fatalf("default security: want only apiKey, got %v", called)
+	}
+}
+
 func TestNewRequest_UnknownSchemeNoOp(t *testing.T) {
 	c := New(
 		WithBaseURL("https://example.test"),

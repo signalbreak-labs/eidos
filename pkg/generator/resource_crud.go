@@ -117,12 +117,16 @@ type crudOperationPlan struct {
 	// applies only those scheme interceptors (an empty set marks the operation
 	// unauthenticated and applies none). When securitySchemesSet is false the
 	// operation declared no security (inherit the global default) or more than
-	// one requirement (OR — ambiguous for a non-interactive provider, warned by
-	// the transformer); the wired body applies no WithSchemes and NewRequest
-	// applies every configured scheme interceptor. The names are sorted at
-	// generation time so the emitted call is deterministic.
+	// one requirement; the wired body applies no WithSchemes. The names are
+	// sorted at generation time so the emitted call is deterministic.
 	securitySchemes    []string
 	securitySchemesSet bool
+	// securityAlternatives carries an operation's OR'd security requirements
+	// (more than one), each the sorted scheme names of one requirement in
+	// spec order. The wired body passes them as
+	// client.WithSecurityAlternatives(...) so the first fully configured
+	// alternative — and only it — authenticates the request.
+	securityAlternatives [][]string
 	// responseEnvelope is the {data: ...} response envelope key the transformer
 	// flattened out of the response schema. When non-empty, the wired body
 	// unwraps the decoded response by this key before applying it to the model,
@@ -557,25 +561,61 @@ func planOperation(r ir.ResourceIR, op ir.OperationMappingIR, pathOverrides map[
 // applies only that requirement's scheme interceptors: the scheme names are
 // baked into the wired body as a client.WithSchemes(...) request option (AND
 // resolution). An operation declaring no security (nil) inherits the global
-// default — securitySchemesSet stays false, no WithSchemes is emitted, and
-// NewRequest applies every configured scheme interceptor. An operation
-// declaring more than one requirement (OR) is ambiguous for a non-interactive
-// provider; the transformer warns (warnPerOpORSecurity) and the body inherits
-// the global default (securitySchemesSet false). A single empty requirement
-// ({}) marks the operation unauthenticated: securitySchemesSet true with no
-// names, so WithSchemes() applies no scheme interceptors. Names are sorted so
-// the emitted call is deterministic for a spec that lists schemes in map order.
+// default — securitySchemesSet stays false and no WithSchemes is emitted. An
+// operation declaring more than one requirement lists OR'd alternatives (any
+// one suffices): they are recorded as securityAlternatives and emitted as
+// client.WithSecurityAlternatives(...), so the generated client applies the
+// first alternative whose schemes are all configured instead of every scheme.
+// A single empty requirement ({}) marks the operation unauthenticated:
+// securitySchemesSet true with no names, so WithSchemes() applies no scheme
+// interceptors. Names are sorted so the emitted call is deterministic for a
+// spec that lists schemes in map order.
 func applySecurityRequirements(planned *crudOperationPlan, reqs []map[string][]string) {
 	switch len(reqs) {
+	case 0:
+		// Inherit the global default; no WithSchemes.
 	case 1:
 		planned.securitySchemesSet = true
-		for name := range reqs[0] {
-			planned.securitySchemes = append(planned.securitySchemes, name)
-		}
-		sort.Strings(planned.securitySchemes)
+		planned.securitySchemes = sortedSchemeNames(reqs[0])
 	default:
-		// 0 (nil) or >1 (OR): inherit the global default; no WithSchemes.
+		planned.securityAlternatives = securityAlternatives(reqs)
 	}
+}
+
+// sortedSchemeNames returns the scheme names of one security requirement,
+// sorted.
+func sortedSchemeNames(req map[string][]string) []string {
+	names := make([]string, 0, len(req))
+	for name := range req {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// securityAlternatives converts OR'd security requirements into the
+// generated client's alternatives form: one sorted scheme-name list per
+// requirement, in spec order (which is the resolution preference order).
+func securityAlternatives(reqs []map[string][]string) [][]string {
+	out := make([][]string, 0, len(reqs))
+	for _, req := range reqs {
+		out = append(out, sortedSchemeNames(req))
+	}
+	return out
+}
+
+// securityAlternativesArgs renders alternatives as []string{...} literals for
+// a client.WithSecurityAlternatives / client.WithDefaultSecurity call.
+func securityAlternativesArgs(alternatives [][]string) []ast.Expr {
+	args := make([]ast.Expr, 0, len(alternatives))
+	for _, alt := range alternatives {
+		names := make([]ast.Expr, len(alt))
+		for i, name := range alt {
+			names[i] = astgen.Lit(name)
+		}
+		args = append(args, astgen.CompositeLit(astgen.SliceType(astgen.Ident("string")), names...))
+	}
+	return args
 }
 
 // errorMappingDescriptions flattens an ErrorMappings map into a code→description
@@ -1349,10 +1389,10 @@ func sendRequestStmts(op crudOperationPlan, receiver, summary, modelVar string, 
 // newRequestCall returns the <receiver>.client.NewRequest(...) call expression
 // for a wired operation, passing client.WithSchemes(...) as a variadic request
 // option when the operation declares a single security requirement (per-
-// operation AND resolution, REMAINING_GAPS §1). When securitySchemesSet is
-// false (no security → inherit the global default, or OR → ambiguous) no
-// WithSchemes is passed and NewRequest applies every configured scheme
-// interceptor. The scheme names are baked as string literals, sorted at
+// operation AND resolution, REMAINING_GAPS §1), or
+// client.WithSecurityAlternatives(...) when it declares several OR'd
+// requirements. With neither (no security) the request inherits the client's
+// global default. The scheme names are baked as string literals, sorted at
 // generation time so the emitted call is deterministic.
 func newRequestCall(receiver string, op crudOperationPlan, bodyArg ast.Expr) *ast.CallExpr {
 	args := []ast.Expr{
@@ -1367,6 +1407,11 @@ func newRequestCall(receiver string, op crudOperationPlan, bodyArg ast.Expr) *as
 			schemeArgs[i] = astgen.Lit(name)
 		}
 		args = append(args, astgen.Call(astgen.QualExpr("client", "WithSchemes"), schemeArgs...))
+	} else if len(op.securityAlternatives) > 0 {
+		args = append(args, astgen.Call(
+			astgen.QualExpr("client", "WithSecurityAlternatives"),
+			securityAlternativesArgs(op.securityAlternatives)...,
+		))
 	}
 	return astgen.Call(
 		astgen.Selector(astgen.Selector(astgen.Ident(receiver), "client"), "NewRequest"),

@@ -219,6 +219,7 @@ type Client struct {
 	interceptors       []RequestInterceptor
 	schemeInterceptors map[string]RequestInterceptor
 	schemeOrder       []string
+	defaultSecurity   [][]string
 	retryPolicy       RetryPolicy
 	maxRetries        int
 	backoff           BackoffFunc
@@ -280,6 +281,11 @@ type requestOptions struct {
 	// operation as unauthenticated and applies no scheme interceptors.
 	schemes    []string
 	schemesSet bool
+	// alternatives is the operation's list of OR'd security requirements,
+	// each the AND'd scheme names of one requirement (see
+	// WithSecurityAlternatives).
+	alternatives    [][]string
+	alternativesSet bool
 }
 
 // WithSchemes restricts the request to the named security scheme interceptors
@@ -291,6 +297,28 @@ func WithSchemes(names ...string) RequestOption {
 		ro.schemes = names
 		ro.schemesSet = true
 	}
+}
+
+// WithSecurityAlternatives selects the request's security from OR'd
+// alternatives: OpenAPI lists an operation's security requirements as
+// alternatives (any one suffices), each requirement naming the schemes that
+// must all be applied together. The first alternative whose schemes are all
+// configured is applied — and only its schemes. An empty alternative allows
+// unauthenticated access and is used only when no other alternative is
+// configured. When none is satisfied the configured schemes of the first
+// alternative are applied, so the API reports the missing credential.
+func WithSecurityAlternatives(alternatives ...[]string) RequestOption {
+	return func(ro *requestOptions) {
+		ro.alternatives = alternatives
+		ro.alternativesSet = true
+	}
+}
+
+// WithDefaultSecurity sets the global OR'd security alternatives applied to
+// requests that pass no per-operation selection (see WithSecurityAlternatives
+// for the resolution rule). Without it every configured scheme applies.
+func WithDefaultSecurity(alternatives ...[]string) ClientOption {
+	return func(c *Client) { c.defaultSecurity = alternatives }
 }
 
 // WithRetry sets the retry policy and backoff for idempotent requests.
@@ -444,6 +472,12 @@ func (c *Client) resolveInterceptors(opts []RequestOption) []RequestInterceptor 
 // interceptor applies in schemeOrder; with a selection only the named
 // interceptors apply, iterated in schemeOrder so the result is deterministic.
 func (c *Client) schemeInterceptorsFor(ro requestOptions) []RequestInterceptor {
+	if !ro.schemesSet && ro.alternativesSet {
+		ro.schemes, ro.schemesSet = c.selectAlternative(ro.alternatives), true
+	}
+	if !ro.schemesSet && len(c.defaultSecurity) > 0 {
+		ro.schemes, ro.schemesSet = c.selectAlternative(c.defaultSecurity), true
+	}
 	if !ro.schemesSet {
 		out := make([]RequestInterceptor, 0, len(c.schemeOrder))
 		for _, name := range c.schemeOrder {
@@ -466,6 +500,35 @@ func (c *Client) schemeInterceptorsFor(ro requestOptions) []RequestInterceptor {
 		}
 	}
 	return out
+}
+
+// selectAlternative resolves OR'd security alternatives to the scheme names
+// to apply: the first non-empty alternative whose schemes all have a
+// registered interceptor (a scheme is registered only when its credential is
+// configured), else an empty alternative (unauthenticated access allowed),
+// else the first alternative, whose configured schemes are then applied.
+func (c *Client) selectAlternative(alternatives [][]string) []string {
+	allowAnonymous := false
+	for _, alt := range alternatives {
+		if len(alt) == 0 {
+			allowAnonymous = true
+			continue
+		}
+		satisfied := true
+		for _, name := range alt {
+			if _, ok := c.schemeInterceptors[name]; !ok {
+				satisfied = false
+				break
+			}
+		}
+		if satisfied {
+			return alt
+		}
+	}
+	if allowAnonymous || len(alternatives) == 0 {
+		return nil
+	}
+	return alternatives[0]
 }
 
 // Do sends the request. If a retry policy is configured, it is applied.

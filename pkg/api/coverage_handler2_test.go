@@ -404,31 +404,6 @@ func TestBuildSecurityIR_OAuthFlows(t *testing.T) {
 	}
 }
 
-// TestWarnPerOpORSecurity drives the nil-diags guard and the nil-pathItem skip.
-func TestWarnPerOpORSecurity(t *testing.T) {
-	// nil diags → no-op.
-	warnPerOpORSecurity(&parser.Spec{Paths: map[string]*parser.PathItem{"/x": {}}}, nil)
-	// A nil path item is skipped; a real OR-security operation warns.
-	spec := &parser.Spec{Paths: map[string]*parser.PathItem{
-		"/nil": nil,
-		"/pets": {Get: &parser.Operation{
-			OperationID: "listPets",
-			Security: []parser.SecurityRequirement{
-				{Requirements: map[string][]string{"a": nil}},
-				{Requirements: map[string][]string{"b": nil}},
-			},
-		}},
-	}}
-	var diags diagnostics.Diagnostics
-	warnPerOpORSecurity(spec, &diags)
-	if len(diags) != 1 {
-		t.Fatalf("expected 1 OR-security warning, got %+v", diags)
-	}
-	if !strings.Contains(diags[0].Detail, "listPets") {
-		t.Errorf("warning must name the operation, got %q", diags[0].Detail)
-	}
-}
-
 // TestApplySecurityConfigAttributes_NilPreview drives the nil-preview guard.
 func TestApplySecurityConfigAttributes_NilPreview(t *testing.T) {
 	var diags diagnostics.Diagnostics

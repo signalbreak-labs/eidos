@@ -1751,13 +1751,12 @@ func TestValidate_SuggestedConfigNoAuthWhenMissing(t *testing.T) {
 	}
 }
 
-// TestValidate_ORSecurityRequirementsWarns asserts that a spec declaring more
-// than one global security requirement (OR semantics — any one suffices) surfaces
-// a Warning diagnostic rather than silently mis-resolving, and that the global
-// requirements are carried into SecurityIR.DefaultRequirements instead of being
-// dropped. eidos applies every declared scheme (AND of all), which is stricter
-// than OR; the warning is the fail-loud surface for that gap (REMAINING_GAPS §1.2).
-func TestValidate_ORSecurityRequirementsWarns(t *testing.T) {
+// TestValidate_ORSecurityRequirementsModeled asserts that a spec declaring more
+// than one global security requirement (OR semantics — any one suffices) is
+// carried into SecurityIR.DefaultRequirements as alternatives and no longer
+// warns: the generated client resolves the alternatives at request time
+// (client.WithDefaultSecurity) instead of applying every scheme.
+func TestValidate_ORSecurityRequirementsModeled(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "OR Auth API", "version": "1.0.0"},
@@ -1787,17 +1786,10 @@ func TestValidate_ORSecurityRequirementsWarns(t *testing.T) {
 		t.Fatalf("expected valid response (warning, not error), got diagnostics: %+v", resp.Diagnostics)
 	}
 
-	var sawORWarning bool
 	for _, d := range resp.Diagnostics {
-		if d.Severity == diagnostics.Warning.String() && strings.Contains(d.Summary, "OR security-requirement resolution not modeled") {
-			sawORWarning = true
-			if !strings.Contains(d.Detail, "OR") {
-				t.Errorf("expected warning detail to explain OR semantics, got: %s", d.Detail)
-			}
+		if strings.Contains(d.Summary, "security-requirement") {
+			t.Errorf("OR security requirements are modeled and must not warn, got: %+v", d)
 		}
-	}
-	if !sawORWarning {
-		t.Errorf("expected an OR security-requirement warning, got diagnostics: %+v", resp.Diagnostics)
 	}
 
 	// The two global requirements must be carried into the IR, not dropped.
@@ -2027,13 +2019,12 @@ func TestValidate_EmptySecurityRequirementPreserved(t *testing.T) {
 	}
 }
 
-// TestValidate_PerOpORSecurityRequirementsWarns_OperationLevel declares a spec
+// TestValidate_PerOpORSecurityRequirements_OperationLevel declares a spec
 // whose operation carries two security requirements (operation-level OR) and
-// asserts the per-operation OR warning names that operation. The generated
-// provider applies every configured scheme (AND) on such an operation rather
-// than choosing one alternative, so the warning is the fail-loud surface
-// (REMAINING_GAPS §1).
-func TestValidate_PerOpORSecurityRequirementsWarns_OperationLevel(t *testing.T) {
+// asserts no warning is emitted: the generated body passes them to
+// client.WithSecurityAlternatives, which applies one alternative (REMAINING_GAPS
+// §1).
+func TestValidate_PerOpORSecurityRequirements_OperationLevel(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Per-Op OR API", "version": "1.0.0"},
@@ -2061,16 +2052,10 @@ func TestValidate_PerOpORSecurityRequirementsWarns_OperationLevel(t *testing.T) 
 	if !resp.Valid {
 		t.Fatalf("expected valid response (warning, not error), got diagnostics: %+v", resp.Diagnostics)
 	}
-	var sawPerOpOR bool
 	for _, d := range resp.Diagnostics {
-		if d.Severity == diagnostics.Warning.String() && strings.Contains(d.Summary, "OR security-requirement resolution not modeled") {
-			if strings.Contains(d.Detail, "deleteItem") && strings.Contains(d.Detail, "2 security requirements") {
-				sawPerOpOR = true
-			}
+		if strings.Contains(d.Summary, "security-requirement") {
+			t.Errorf("per-operation OR security is modeled and must not warn, got: %+v", d)
 		}
-	}
-	if !sawPerOpOR {
-		t.Errorf("expected a per-operation OR warning naming deleteItem, got diagnostics: %+v", resp.Diagnostics)
 	}
 }
 

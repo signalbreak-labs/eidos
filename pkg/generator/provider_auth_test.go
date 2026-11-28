@@ -378,6 +378,8 @@ func TestProviderAuthWiring_Compiles(t *testing.T) {
 		},
 	}
 	pir.SecurityIR.Schemes = schemes
+	// Global OR alternatives exercise the generated client.WithDefaultSecurity.
+	pir.SecurityIR.DefaultRequirements = []map[string][]string{{"bearer": nil}, {"api_key": nil}}
 
 	// Mirror buildIRPreview: merge the auth config attributes the transformer
 	// maps each scheme to, plus the endpoint attribute providers with managed

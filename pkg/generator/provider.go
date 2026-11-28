@@ -278,6 +278,24 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 			return nil, err
 		}
 		configureBody = append(configureBody, authStmts...)
+		// Several global security requirements are OR'd alternatives (any one
+		// suffices). Hand them to the client so requests without a
+		// per-operation selection apply the first fully configured
+		// alternative rather than every configured scheme.
+		if len(pir.SecurityIR.DefaultRequirements) > 1 && len(authStmts) > 0 {
+			configureBody = append(configureBody, astgen.AssignStmt(
+				[]ast.Expr{astgen.Ident("opts")},
+				[]ast.Expr{astgen.Call(
+					astgen.Ident("append"),
+					astgen.Ident("opts"),
+					astgen.Call(
+						astgen.QualExpr("client", "WithDefaultSecurity"),
+						securityAlternativesArgs(securityAlternatives(pir.SecurityIR.DefaultRequirements))...,
+					),
+				)},
+				token.ASSIGN,
+			))
+		}
 		// Wire HTTP trace logging: build a client.LoggingConfig from the
 		// generator-owned log_* attributes (over generator.yaml defaults baked
 		// from ClientIR.Logging) and attach it when a log file is configured.

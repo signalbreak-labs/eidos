@@ -78,12 +78,12 @@
     {
       "path": "internal/client/client.go",
       "reason": "generated HTTP client",
-      "body_hash": "16370ff97f9c8e51"
+      "body_hash": "80700c09e56d74f9"
     },
     {
       "path": "internal/client/client_test.go",
       "reason": "generated HTTP client unit tests",
-      "body_hash": "ebe27b68a924716d"
+      "body_hash": "280a30177d7634d1"
     },
     {
       "path": "internal/client/errors.go",
