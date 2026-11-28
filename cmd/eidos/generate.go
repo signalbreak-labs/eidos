@@ -347,6 +347,7 @@ func collectOptionsFor(cfg *config.Config, flags *generateFlags) generator.Colle
 	// BuildConfigFromIR default of signed releases.
 	if cfg != nil {
 		opts.SignRelease = cfg.SignRelease
+		opts.GoModule = cfg.GoModule
 		// provider.namespace — or the repository owner it resolves from —
 		// overrides the provider-name default so the README advertises the
 		// real registry address (§3.9).

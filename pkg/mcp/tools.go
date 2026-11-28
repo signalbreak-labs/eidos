@@ -974,6 +974,7 @@ func generateCollectOptions(configYAML string) generator.CollectOptions {
 			if cfg.SignRelease != nil {
 				opts.SignRelease = cfg.SignRelease
 			}
+			opts.GoModule = cfg.GoModule
 			// provider.namespace — or the repository owner it resolves from —
 			// overrides the provider-name default (§3.9), mirrored from the
 			// CLI's collectOptionsFor.

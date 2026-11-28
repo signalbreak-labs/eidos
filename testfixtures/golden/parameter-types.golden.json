@@ -18,7 +18,7 @@
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "d0b5157703cd4887"
+      "body_hash": "edd722e6f83b6bed"
     },
     {
       "path": "docs/actions/delete_item.md",
@@ -63,7 +63,7 @@
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "96d9a2076eb67d8e"
+      "body_hash": "33ee98fe62b34082"
     },
     {
       "path": "internal/client/client.go",

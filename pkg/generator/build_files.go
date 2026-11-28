@@ -6,6 +6,8 @@ import (
 	"io"
 	"regexp"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -13,9 +15,15 @@ import (
 )
 
 // DefaultGoVersion is the Go directive written to generated go.mod files when
-// BuildConfig.GoVersion is empty. It is derived from the running Go toolchain's
-// version so generated providers use the same language floor as the generator.
-var DefaultGoVersion = defaultGoVersionFromRuntime()
+// BuildConfig.GoVersion is empty: the running Go toolchain's language version,
+// raised to MinimumGoVersion when the generator was built with an older Go, so
+// the directive is never below what the pinned dependency floors require.
+var DefaultGoVersion = maxGoVersion(defaultGoVersionFromRuntime()+".0", MinimumGoVersion)
+
+// MinimumGoVersion is the lowest go directive a generated go.mod carries. It
+// is the floor the pinned indirect dependencies need (golang.org/x/net
+// v0.62.0 declares go 1.26.0).
+const MinimumGoVersion = "1.26.0"
 
 // DefaultTerraformVersion is the minimum Terraform CLI version stated in a
 // generated README when BuildConfig.TerraformVersion is empty. Protocol 6.0
@@ -60,6 +68,21 @@ const (
 	TerraformPluginFrameworkValidatorsVersion = "v0.19.0"
 )
 
+// IndirectRequirementFloors are minimum versions of indirect dependencies
+// written to generated go.mod files. Without them `go mod tidy` resolves these
+// modules to whatever the terraform-plugin-* modules happen to require, which
+// lags behind security releases: the floors below are the first releases that
+// fix every advisory govulncheck reports against those versions. They are
+// written as `// indirect` requirements, so tidy keeps them (it never
+// downgrades) and drops none of them while the provider still needs the
+// module. A go_module.require entry in generator.yaml overrides a floor.
+var IndirectRequirementFloors = map[string]string{
+	"golang.org/x/net":       "v0.62.0",
+	"golang.org/x/sys":       "v0.44.0",
+	"golang.org/x/text":      "v0.41.0",
+	"google.golang.org/grpc": "v1.83.2",
+}
+
 // BuildVersions holds optional overrides for the pinned Terraform plugin
 // dependency versions. A zero value or empty fields fall back to the package
 // constants so that callers only need to specify the versions they want to
@@ -102,6 +125,14 @@ type BuildConfig struct {
 	// GoVersion is the Go directive written to go.mod. If empty, it defaults
 	// to DefaultGoVersion.
 	GoVersion string
+
+	// Toolchain, when set, adds a toolchain line (e.g. "go1.26.10") to go.mod.
+	Toolchain string
+
+	// Requires maps module paths to versions that override eidos's pins in
+	// go.mod: a direct terraform-plugin-* module or an indirect floor takes the
+	// given version, and any other module is added as an indirect requirement.
+	Requires map[string]string
 
 	// ProtocolVersions lists the Terraform protocol versions supported by
 	// the generated provider. If empty, it defaults to ["6.0"].
@@ -227,7 +258,84 @@ func (cfg BuildConfig) versions() BuildVersions {
 	if strings.TrimSpace(v.TestingVersion) == "" {
 		v.TestingVersion = defaults.TestingVersion
 	}
+	if strings.TrimSpace(v.ValidatorsVersion) == "" {
+		v.ValidatorsVersion = defaults.ValidatorsVersion
+	}
 	return v
+}
+
+// goModRequirement is one require line in a generated go.mod.
+type goModRequirement struct {
+	Path     string
+	Version  string
+	Indirect bool
+}
+
+// requirements returns the go.mod require lines for the build, sorted by
+// module path: the pinned terraform-plugin-* modules (direct), then the
+// IndirectRequirementFloors, with Requires overriding either and adding new
+// indirect modules.
+func (cfg BuildConfig) requirements() (direct, indirect []goModRequirement) {
+	versions := cfg.versions()
+	directPins := map[string]string{
+		"github.com/hashicorp/terraform-plugin-framework":            versions.FrameworkVersion,
+		"github.com/hashicorp/terraform-plugin-framework-validators": versions.ValidatorsVersion,
+		"github.com/hashicorp/terraform-plugin-go":                   versions.PluginGoVersion,
+		"github.com/hashicorp/terraform-plugin-log":                  versions.PluginLogVersion,
+		"github.com/hashicorp/terraform-plugin-testing":              versions.TestingVersion,
+	}
+	indirectPins := make(map[string]string, len(IndirectRequirementFloors)+len(cfg.Requires))
+	for path, v := range IndirectRequirementFloors {
+		indirectPins[path] = v
+	}
+	for path, v := range cfg.Requires {
+		path, v = strings.TrimSpace(path), strings.TrimSpace(v)
+		if path == "" || v == "" {
+			continue
+		}
+		if _, ok := directPins[path]; ok {
+			directPins[path] = v
+			continue
+		}
+		indirectPins[path] = v
+	}
+	collect := func(pins map[string]string, isIndirect bool) []goModRequirement {
+		out := make([]goModRequirement, 0, len(pins))
+		for path, v := range pins {
+			out = append(out, goModRequirement{Path: path, Version: v, Indirect: isIndirect})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+		return out
+	}
+	return collect(directPins, false), collect(indirectPins, true)
+}
+
+// maxGoVersion returns the higher of two go directive versions ("1.26",
+// "1.26.0"), comparing numerically component by component; a missing patch
+// component counts as lower than ".0" so "1.26" < "1.26.0", matching the go
+// command's ordering of language versions and releases.
+func maxGoVersion(a, b string) string {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		if i >= len(pa) {
+			return b
+		}
+		if i >= len(pb) {
+			return a
+		}
+		na, errA := strconv.Atoi(pa[i])
+		nb, errB := strconv.Atoi(pb[i])
+		if errA != nil || errB != nil {
+			return b
+		}
+		if na != nb {
+			if na > nb {
+				return a
+			}
+			return b
+		}
+	}
+	return a
 }
 
 // Validate reports missing, whitespace-only, or malformed required fields.
@@ -293,29 +401,37 @@ func isValidRegistrySegment(s string) bool {
 
 // GoMod returns the generated go.mod file for the provider.
 func GoMod(cfg BuildConfig) File {
-	versions := cfg.versions()
+	direct, indirect := cfg.requirements()
 	return Template("go.mod", goModTemplate, map[string]any{
-		"ModulePath":        cfg.modulePath(),
-		"GoVersion":         cfg.goVersion(),
-		"FrameworkVersion":  versions.FrameworkVersion,
-		"ValidatorsVersion": versions.ValidatorsVersion,
-		"PluginGoVersion":   versions.PluginGoVersion,
-		"PluginLogVersion":  versions.PluginLogVersion,
-		"TestingVersion":    versions.TestingVersion,
+		"ModulePath": cfg.modulePath(),
+		"GoVersion":  cfg.goVersion(),
+		"Toolchain":  strings.TrimSpace(cfg.Toolchain),
+		"Direct":     direct,
+		"Indirect":   indirect,
 	})
 }
 
 const goModTemplate = `module {{.ModulePath}}
 
 go {{.GoVersion}}
+{{- if .Toolchain}}
+
+toolchain {{.Toolchain}}
+{{- end}}
 
 require (
-	github.com/hashicorp/terraform-plugin-framework {{.FrameworkVersion}}
-	github.com/hashicorp/terraform-plugin-framework-validators {{.ValidatorsVersion}}
-	github.com/hashicorp/terraform-plugin-go {{.PluginGoVersion}}
-	github.com/hashicorp/terraform-plugin-log {{.PluginLogVersion}}
-	github.com/hashicorp/terraform-plugin-testing {{.TestingVersion}}
+{{- range .Direct}}
+	{{.Path}} {{.Version}}
+{{- end}}
 )
+{{- if .Indirect}}
+
+require (
+{{- range .Indirect}}
+	{{.Path}} {{.Version}} // indirect
+{{- end}}
+)
+{{- end}}
 `
 
 // GNUmakefile returns the generated GNUmakefile for the provider.
@@ -752,6 +868,25 @@ func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOp
 	// short-circuit so scaffolding-only runs honor the override too.
 	if opts.SignRelease != nil {
 		cfg.SignRelease = *opts.SignRelease
+	}
+	// The go_module generator.yaml section tunes the generated go.mod.
+	if gm := opts.GoModule; gm != nil {
+		if v := strings.TrimSpace(gm.GoVersion); v != "" {
+			cfg.GoVersion = v
+		}
+		if v := strings.TrimSpace(gm.Toolchain); v != "" {
+			cfg.Toolchain = v
+		}
+		if len(gm.Require) > 0 {
+			merged := make(map[string]string, len(cfg.Requires)+len(gm.Require))
+			for path, v := range cfg.Requires {
+				merged[path] = v
+			}
+			for path, v := range gm.Require {
+				merged[path] = v
+			}
+			cfg.Requires = merged
+		}
 	}
 
 	// OnlyBuild short-circuits to exactly the build/CI/release scaffolding,

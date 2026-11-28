@@ -18,7 +18,7 @@
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "fe2d18d7c2cc85e3"
+      "body_hash": "5da3e0889116bed1"
     },
     {
       "path": "docs/actions/create_shipment.md",
@@ -53,7 +53,7 @@
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "95e7b0519ffbda5a"
+      "body_hash": "99f4760ed89492e6"
     },
     {
       "path": "internal/client/client.go",

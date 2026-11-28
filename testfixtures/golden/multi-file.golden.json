@@ -18,7 +18,7 @@
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "06d210a8c76bda61"
+      "body_hash": "a76269d49a0eb813"
     },
     {
       "path": "docs/index.md",
@@ -43,7 +43,7 @@
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "9d200f89dc34616c"
+      "body_hash": "7b493593a8417770"
     },
     {
       "path": "internal/client/client.go",

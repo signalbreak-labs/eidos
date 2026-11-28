@@ -18,7 +18,7 @@
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "f9400bac05b6f023"
+      "body_hash": "87848b6da5e7f451"
     },
     {
       "path": "docs/data-sources/list_pets.md",
@@ -43,7 +43,7 @@
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "9c31d9312193e45a"
+      "body_hash": "e23252f563e70ce6"
     },
     {
       "path": "internal/client/client.go",

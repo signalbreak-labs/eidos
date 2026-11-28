@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -72,6 +73,11 @@ type Config struct {
 	SignRelease *bool            `yaml:"sign_release,omitempty" json:"sign_release,omitempty"`
 	Generation  GenerationConfig `yaml:"generation,omitempty" json:"generation,omitempty"`
 	Spec        SpecConfig       `yaml:"spec,omitempty" json:"spec,omitempty"`
+	// GoModule tunes the generated provider's go.mod: the go directive, an
+	// optional toolchain line, and minimum module versions (e.g. to pick up a
+	// security fix in an indirect dependency before eidos raises its floors).
+	// Nil uses the built-in defaults.
+	GoModule *GoModuleConfig `yaml:"go_module,omitempty" json:"go_module,omitempty"`
 	// Limits caps generated output sizes against Terraform platform limits
 	// (provider schema, docs files, descriptions). Nil uses the built-in
 	// defaults; see LimitsConfig.
@@ -81,6 +87,57 @@ type Config struct {
 	// are not serialized back to generator.yaml; they are runtime metadata for
 	// callers that want to surface guidance without failing validation.
 	Warnings []string `yaml:"-" json:"-"`
+}
+
+// GoModuleConfig customizes the generated provider's go.mod.
+//
+// GoVersion is the go directive ("1.26.0"); it replaces eidos's default (the
+// higher of the running toolchain's language version and the floor the pinned
+// dependencies need). Toolchain adds a toolchain line ("go1.26.10") so
+// builds use a patched toolchain. Require maps a module path to the version to
+// require; it overrides eidos's pin for the same module (direct or indirect)
+// and adds any other module as an indirect requirement.
+type GoModuleConfig struct {
+	GoVersion string            `yaml:"go_version,omitempty" json:"go_version,omitempty"`
+	Toolchain string            `yaml:"toolchain,omitempty" json:"toolchain,omitempty"`
+	Require   map[string]string `yaml:"require,omitempty" json:"require,omitempty"`
+}
+
+var (
+	goDirectiveRe   = regexp.MustCompile(`^1\.[0-9]+(\.[0-9]+)?$`)
+	goToolchainRe   = regexp.MustCompile(`^go1\.[0-9]+(\.[0-9]+)?$`)
+	moduleVersionRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+incompatible)?$`)
+	modulePathRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~/-]*$`)
+)
+
+// validateGoModuleConfig rejects malformed go_module values fail-loud: each
+// value is written verbatim into go.mod, so a typo would otherwise produce a
+// module that does not parse.
+func validateGoModuleConfig(gm *GoModuleConfig) []error {
+	if gm == nil {
+		return nil
+	}
+	var errs []error
+	if v := strings.TrimSpace(gm.GoVersion); v != "" && !goDirectiveRe.MatchString(v) {
+		errs = append(errs, fmt.Errorf("go_module.go_version %q must look like 1.26 or 1.26.0", gm.GoVersion))
+	}
+	if v := strings.TrimSpace(gm.Toolchain); v != "" && !goToolchainRe.MatchString(v) {
+		errs = append(errs, fmt.Errorf("go_module.toolchain %q must look like go1.26.10", gm.Toolchain))
+	}
+	paths := make([]string, 0, len(gm.Require))
+	for path := range gm.Require {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		if !modulePathRe.MatchString(path) || !strings.Contains(path, ".") {
+			errs = append(errs, fmt.Errorf("go_module.require: %q is not a module path", path))
+		}
+		if v := gm.Require[path]; !moduleVersionRe.MatchString(v) {
+			errs = append(errs, fmt.Errorf("go_module.require[%q]: %q is not a semantic version such as v1.2.3", path, v))
+		}
+	}
+	return errs
 }
 
 // SpecConfig captures the source OpenAPI spec referenced by a starter
@@ -874,6 +931,8 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("include_operations[%d] is empty", i))
 		}
 	}
+
+	errs = append(errs, validateGoModuleConfig(cfg.GoModule)...)
 
 	if err := validatePaginationConfig(cfg.Pagination, "pagination"); err != nil {
 		errs = append(errs, err)

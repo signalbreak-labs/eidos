@@ -18,7 +18,7 @@
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "c2098388f87451d7"
+      "body_hash": "70e708188822c6dd"
     },
     {
       "path": "docs/actions/create_polymorphic_pet.md",
@@ -63,7 +63,7 @@
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "9c78c1810eb24fde"
+      "body_hash": "27c4fad2cc9c49b2"
     },
     {
       "path": "internal/client/auth.go",

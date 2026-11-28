@@ -2138,3 +2138,33 @@ func TestLoad_ClientConfigAbsent(t *testing.T) {
 		t.Fatalf("client config should be nil when absent, got %+v", cfg.Client)
 	}
 }
+
+func TestValidate_GoModule(t *testing.T) {
+	base := func() *Config {
+		return &Config{Provider: ProviderConfig{Name: "p", Version: "0.1.0"}}
+	}
+	ok := base()
+	ok.GoModule = &GoModuleConfig{
+		GoVersion: "1.26.0",
+		Toolchain: "go1.26.10",
+		Require:   map[string]string{"golang.org/x/net": "v0.62.0", "google.golang.org/grpc": "v1.83.1"},
+	}
+	if err := Validate(ok); err != nil {
+		t.Fatalf("valid go_module rejected: %v", err)
+	}
+	bad := base()
+	bad.GoModule = &GoModuleConfig{
+		GoVersion: "go1.26",
+		Toolchain: "1.26.10",
+		Require:   map[string]string{"golang.org/x/net": "0.62.0", "not a path": "v1.0.0"},
+	}
+	err := Validate(bad)
+	if err == nil {
+		t.Fatal("malformed go_module accepted")
+	}
+	for _, want := range []string{"go_module.go_version", "go_module.toolchain", `go_module.require["golang.org/x/net"]`, `"not a path" is not a module path`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q missing %q", err, want)
+		}
+	}
+}

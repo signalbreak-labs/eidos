@@ -910,6 +910,32 @@ Each `ResourceGenerationConfig`:
 | `package` | string | Default sub-package for included constructs. *(Currently has no effect on generation output.)* |
 | `packages` | []PackageRuleConfig | Per-pattern package overrides. *(Currently has no effect on generation output.)* |
 
+### `go_module`
+
+```yaml
+go_module:
+  go_version: "1.26.0"
+  toolchain: go1.26.11
+  require:
+    google.golang.org/grpc: v1.85.0
+    golang.org/x/crypto: v0.59.0
+```
+
+Tunes the generated `go.mod`. By default eidos writes the `go` directive as
+the higher of the generator's own Go language version and `1.26.0`, pins the
+`terraform-plugin-*` modules, and adds `// indirect` floors for modules whose
+transitively resolved versions trail their security releases
+(`golang.org/x/net`, `golang.org/x/sys`, `golang.org/x/text`,
+`google.golang.org/grpc`). `go mod tidy` never lowers a requirement, so the
+floors hold. Because `generate --force` rewrites `go.mod`, set versions here
+instead of patching the file after each generation.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `go_version` | string | The `go` directive (`1.26` or `1.26.0`). |
+| `toolchain` | string | Adds a `toolchain` line (`go1.26.11`), so the `go` command builds with at least that toolchain. Use it to pick up standard-library fixes. |
+| `require` | map | Module path → version. Overrides eidos's pin for that module (direct or indirect); other modules are added as `// indirect` requirements. |
+
 ### `spec`
 
 ```yaml

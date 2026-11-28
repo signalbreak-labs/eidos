@@ -106,6 +106,7 @@ func overlayBaseConfig(cfg, base *config.Config) {
 	cfg.Limits = base.Limits
 	cfg.UsePutAsCreate = base.UsePutAsCreate
 	cfg.SignRelease = base.SignRelease
+	cfg.GoModule = base.GoModule
 }
 
 // MarshalConfig serializes a ProviderIR into generator.yaml bytes.

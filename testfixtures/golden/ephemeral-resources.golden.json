@@ -18,7 +18,7 @@
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "87fccd3612cf2143"
+      "body_hash": "0219bd484b5128c1"
     },
     {
       "path": "docs/ephemeral-resources/create_token.md",
@@ -53,7 +53,7 @@
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "885a7a9b120e8e62"
+      "body_hash": "9045a4eccb8d5cde"
     },
     {
       "path": "internal/client/auth.go",

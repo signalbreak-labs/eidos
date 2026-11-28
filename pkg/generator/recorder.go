@@ -288,6 +288,10 @@ type CollectOptions struct {
 	// false opts out. Applied in FilesForProviderIR before releaseFiles and the
 	// dynamic-release workflow are emitted.
 	SignRelease *bool
+	// GoModule mirrors the go_module generator.yaml section: the go directive,
+	// toolchain line and minimum module versions written to the generated
+	// go.mod. Nil keeps the built-in defaults.
+	GoModule *config.GoModuleConfig
 	// BaseConfig is the generator.yaml the current run consumed, if any. When
 	// IncludeConfig emits a canonical generator.yaml into the output, its
 	// input-only sections (spec:, generation:, provider metadata, client/

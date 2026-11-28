@@ -677,8 +677,9 @@ func sliceContains(haystack []string, needle string) bool {
 
 func TestDefaultGoVersionMatchesRuntime(t *testing.T) {
 	// runtime.Version returns strings like "go1.26.5" or "devel ...".
-	// For released toolchains, the major.minor prefix must match DefaultGoVersion
-	// so generated providers do not drift from the generator's own Go version.
+	// DefaultGoVersion is the runtime's major.minor (as a .0 release) raised
+	// to MinimumGoVersion, so generated providers track the generator's Go
+	// without dropping below what the pinned dependency floors need.
 	ver := runtime.Version()
 	if !strings.HasPrefix(ver, "go") {
 		t.Skipf("non-release Go runtime %q; cannot verify version drift", ver)
@@ -687,9 +688,69 @@ func TestDefaultGoVersionMatchesRuntime(t *testing.T) {
 	if len(parts) < 2 {
 		t.Fatalf("unexpected runtime version %q", ver)
 	}
-	want := parts[0] + "." + parts[1]
+	want := maxGoVersion(parts[0]+"."+parts[1]+".0", MinimumGoVersion)
 	if DefaultGoVersion != want {
-		t.Errorf("DefaultGoVersion = %q, want %q (from runtime %s); update DefaultGoVersion or the CI toolchain", DefaultGoVersion, want, ver)
+		t.Errorf("DefaultGoVersion = %q, want %q (from runtime %s)", DefaultGoVersion, want, ver)
+	}
+}
+
+func TestMaxGoVersion(t *testing.T) {
+	for _, tc := range []struct{ a, b, want string }{
+		{"1.24.0", "1.26.0", "1.26.0"},
+		{"1.27.0", "1.26.0", "1.27.0"},
+		{"1.26", "1.26.0", "1.26.0"},
+		{"1.26.3", "1.26.0", "1.26.3"},
+		{"1.30.0", "1.4.0", "1.30.0"},
+	} {
+		if got := maxGoVersion(tc.a, tc.b); got != tc.want {
+			t.Errorf("maxGoVersion(%q, %q) = %q, want %q", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+// TestGoMod_FloorsAndOverrides pins the indirect security floors and the
+// go_module overrides: toolchain line, a direct pin replaced, a floor raised,
+// and a new module added as indirect.
+func TestGoMod_FloorsAndOverrides(t *testing.T) {
+	render := func(cfg BuildConfig) string {
+		t.Helper()
+		h := Harness{OutputDir: t.TempDir()}
+		if err := h.Generate([]File{GoMod(cfg)}); err != nil {
+			t.Fatalf("Generate() error = %v", err)
+		}
+		return readFile(t, h.OutputDir, "go.mod")
+	}
+	base := BuildConfig{ProviderName: "mycloud", Namespace: "acme"}
+	got := render(base)
+	for path, v := range IndirectRequirementFloors {
+		if want := "\t" + path + " " + v + " // indirect\n"; !strings.Contains(got, want) {
+			t.Errorf("go.mod missing floor %q\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "toolchain") {
+		t.Errorf("no toolchain line expected by default\n%s", got)
+	}
+
+	base.GoVersion = "1.26.3"
+	base.Toolchain = "go1.26.11"
+	base.Requires = map[string]string{
+		"github.com/hashicorp/terraform-plugin-go": "v0.32.0",
+		"golang.org/x/net":                         "v0.63.0",
+		"golang.org/x/crypto":                      "v0.59.0",
+	}
+	got = render(base)
+	for _, want := range []string{
+		"go 1.26.3\n\ntoolchain go1.26.11\n",
+		"\tgithub.com/hashicorp/terraform-plugin-go v0.32.0\n",
+		"\tgolang.org/x/net v0.63.0 // indirect\n",
+		"\tgolang.org/x/crypto v0.59.0 // indirect\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("go.mod missing %q\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "golang.org/x/net v0.62.0") || strings.Contains(got, "terraform-plugin-go "+TerraformPluginGoVersion) {
+		t.Errorf("overridden pins must replace the defaults\n%s", got)
 	}
 }
 
