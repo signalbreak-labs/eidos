@@ -2210,7 +2210,8 @@ func buildGroupedResources(spec *parser.Spec, providerName string, pathOps map[s
 		if skipUserSettableID {
 			importDiags = nil
 		}
-		if importFmt, ok := groupedImportFormatWithDiagnostics(g, schema, idAttr, importDiags); ok {
+		allowComputed := resourceOverrideAllowsComputedImport(overrides, res)
+		if importFmt, ok := groupedImportFormatWithOptions(g, schema, idAttr, allowComputed, importDiags); ok {
 			res.ImportIDFormat = importFmt
 			res.Importable = true
 		}
@@ -2269,6 +2270,17 @@ func resourceOverrideConfiguresID(overrides []config.ResourceOverride, r ir.Reso
 			continue
 		}
 		if strings.TrimSpace(o.IDAttribute) != "" || strings.TrimSpace(o.ImportFormat) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// resourceOverrideAllowsComputedImport reports whether a resource override
+// matching r sets allow_computed_import.
+func resourceOverrideAllowsComputedImport(overrides []config.ResourceOverride, r ir.ResourceIR) bool {
+	for _, o := range overrides {
+		if o.AllowComputedImport && transformer.ResourceOverrideMatches(r, o) {
 			return true
 		}
 	}
@@ -2415,7 +2427,7 @@ func applyResourceCreationOverride(preview *ir.ProviderIR, spec *parser.Spec, pr
 	// attribute the schema no longer carries (e.g. archive_server's
 	// id_attribute: server_alias).
 	skipUserSettableID := strings.TrimSpace(ro.IDAttribute) != "" || strings.TrimSpace(ro.ImportFormat) != ""
-	res := resourceFromOverrideCRUD(spec, providerName, g, diags, skipUserSettableID, ro.IncludeCreateResponseAttributes, ro.ReadCollectionPath)
+	res := resourceFromOverrideCRUD(spec, providerName, g, diags, skipUserSettableID, ro.IncludeCreateResponseAttributes, ro.ReadCollectionPath, ro.AllowComputedImport)
 	if res == nil {
 		return
 	}
@@ -2470,7 +2482,7 @@ func resourceNameFromOverride(ro config.ResourceOverride, createPath string) str
 //
 // includeCreateResponse lists create-response-only properties to keep as
 // Computed attributes (config ResourceOverride.IncludeCreateResponseAttributes).
-func resourceFromOverrideCRUD(spec *parser.Spec, providerName string, g transformer.ResourceCRUD, diags *diagnostics.Diagnostics, skipUserSettableID bool, includeCreateResponse []string, readCollectionPath string) *ir.ResourceIR {
+func resourceFromOverrideCRUD(spec *parser.Spec, providerName string, g transformer.ResourceCRUD, diags *diagnostics.Diagnostics, skipUserSettableID bool, includeCreateResponse []string, readCollectionPath string, allowComputedImport bool) *ir.ResourceIR {
 	// Validate the read_collection_path once, mirroring
 	// transformer.applyResourceReadCollectionPath: a malformed path (empty
 	// segment, wildcard mid-path) must never reach the generator, whose
@@ -2580,7 +2592,7 @@ func resourceFromOverrideCRUD(spec *parser.Spec, providerName string, g transfor
 	if skipUserSettableID {
 		importDiags = nil
 	}
-	if importFmt, ok := groupedImportFormatWithDiagnostics(g, schema, idAttr, importDiags); ok {
+	if importFmt, ok := groupedImportFormatWithOptions(g, schema, idAttr, allowComputedImport, importDiags); ok {
 		res.ImportIDFormat = importFmt
 		res.Importable = true
 	}
@@ -2692,6 +2704,15 @@ func groupedImportFormat(g transformer.ResourceCRUD, schema ir.ObjectSchemaIR, i
 // target attribute is Computed-only (a value the practitioner cannot know) or
 // because a required read parameter has no schema attribute.
 func groupedImportFormatWithDiagnostics(g transformer.ResourceCRUD, schema ir.ObjectSchemaIR, idAttr string, diags *diagnostics.Diagnostics) (string, bool) {
+	return groupedImportFormatWithOptions(g, schema, idAttr, false, diags)
+}
+
+// groupedImportFormatWithOptions is groupedImportFormatWithDiagnostics with
+// allowComputed (the resource override's allow_computed_import): when true a
+// Computed-only identifier is an acceptable import target — the practitioner
+// looks its value up out of band — so the resource stays importable by it and
+// no "import suppressed" warning fires.
+func groupedImportFormatWithOptions(g transformer.ResourceCRUD, schema ir.ObjectSchemaIR, idAttr string, allowComputed bool, diags *diagnostics.Diagnostics) (string, bool) {
 	findAttr := func(name string) (ir.AttributeIR, bool) {
 		for _, a := range schema.Attributes {
 			if a.Name == name {
@@ -2707,7 +2728,7 @@ func groupedImportFormatWithDiagnostics(g transformer.ResourceCRUD, schema ir.Ob
 	// import that targets it can never succeed (G39).
 	userSettable := func(name string) bool {
 		a, ok := findAttr(name)
-		return ok && !a.ComputedOnly()
+		return ok && (allowComputed || !a.ComputedOnly())
 	}
 
 	// placeholderAttr names the attribute a path placeholder fills: one that

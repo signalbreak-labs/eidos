@@ -234,6 +234,7 @@ func convertResources(provider ir.ProviderIR) []config.ResourceOverride {
 			ResourceName:        r.Name,
 			IDAttribute:         r.IDAttribute,
 			ImportFormat:        r.ImportIDFormat,
+			AllowComputedImport: r.AllowComputedImport,
 			Timeouts:            timeouts,
 			ForceNew:            forceNew,
 			ComputedAttributes:  computed,

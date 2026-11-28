@@ -1539,11 +1539,12 @@ func innerObjectSpec() SchemaSpec {
 	}
 }
 
-// TestOperationsFromSpec_RequiredReadOnlyPropertyWarns locks in issue #40's
-// spec-hygiene diagnostic: a property listed in required that is also
-// readOnly is a contradiction. Fail loud so spec authors see it instead of
-// silently resolving the conflict to Computed or Required.
-func TestOperationsFromSpec_RequiredReadOnlyPropertyWarns(t *testing.T) {
+// TestOperationsFromSpec_RequiredReadOnlyPropertyNoWarning asserts a property
+// listed in required that is also readOnly emits no diagnostic: OpenAPI reads
+// it as "always present in responses, never sent", which the schema builders
+// already model as Computed. (Issue #40 originally warned; that fired on
+// correct specs.)
+func TestOperationsFromSpec_RequiredReadOnlyPropertyNoWarning(t *testing.T) {
 	spec := &parser.Spec{
 		Paths: map[string]*parser.PathItem{
 			"/clients": {
@@ -1570,19 +1571,10 @@ func TestOperationsFromSpec_RequiredReadOnlyPropertyWarns(t *testing.T) {
 	}
 
 	_, diags := OperationsFromSpecWithDiagnostics(spec)
-	var saw bool
 	for _, d := range diags {
-		if d.Severity == diagnostics.Warning &&
-			strings.Contains(d.Summary, "required") &&
-			strings.Contains(strings.ToLower(d.Summary), "readonly") {
-			saw = true
-			if !strings.Contains(d.Detail, "clusterId") {
-				t.Errorf("warning detail should name clusterId, got: %s", d.Detail)
-			}
+		if strings.Contains(d.Summary, "required") && strings.Contains(strings.ToLower(d.Summary), "readonly") {
+			t.Errorf("required+readOnly is valid OpenAPI and must not warn, got: %+v", d)
 		}
-	}
-	if !saw {
-		t.Errorf("expected a required+readOnly warning, got diagnostics: %+v", diags)
 	}
 }
 

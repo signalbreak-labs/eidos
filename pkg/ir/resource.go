@@ -25,14 +25,18 @@ type ResourceIR struct {
 	// in which case the generator emits no IdentitySchema method. Carried as a
 	// pointer so the absence of identity is distinguishable from an empty
 	// (zero-attribute) schema and so omitempty drops it from serialization.
-	IdentitySchema     *ObjectSchemaIR  `json:"identity_schema,omitempty"`
-	ImportIDFormat     string           `json:"import_id_format,omitempty"`
-	Importable         bool             `json:"importable,omitempty"`
-	SensitiveAttrs     []string         `json:"sensitive_attrs,omitempty"`
-	Timeouts           *TimeoutConfigIR `json:"timeouts,omitempty"`
-	Tags               []string         `json:"tags,omitempty"`
-	DeprecationMessage string           `json:"deprecation_message,omitempty"`
-	SourceOperation    string           `json:"source_operation,omitempty"`
+	IdentitySchema *ObjectSchemaIR `json:"identity_schema,omitempty"`
+	ImportIDFormat string          `json:"import_id_format,omitempty"`
+	// AllowComputedImport records the resource_overrides allow_computed_import
+	// acknowledgment (import by a Computed-only, server-assigned identifier)
+	// so generate-config re-emits it.
+	AllowComputedImport bool             `json:"allow_computed_import,omitempty"`
+	Importable          bool             `json:"importable,omitempty"`
+	SensitiveAttrs      []string         `json:"sensitive_attrs,omitempty"`
+	Timeouts            *TimeoutConfigIR `json:"timeouts,omitempty"`
+	Tags                []string         `json:"tags,omitempty"`
+	DeprecationMessage  string           `json:"deprecation_message,omitempty"`
+	SourceOperation     string           `json:"source_operation,omitempty"`
 	// OverrideCreated marks a managed resource that was promoted from a
 	// resource_override with generate_resource/create_operation/... rather than
 	// inferred by the CRUD grouping pass. Such resources are not reproducible

@@ -130,6 +130,9 @@ func applyResourceOverrides(provider *ir.ProviderIR, overrides []config.Resource
 			}
 
 			applyResourceNameOverride(r, override)
+			if override.AllowComputedImport {
+				r.AllowComputedImport = true
+			}
 			applyResourceIDOverride(r, override, diags)
 			applyResourceImportFormatOverride(r, override, diags)
 			applyResourceTimeoutOverride(r, override)
@@ -271,7 +274,13 @@ func applyResourceIDOverride(r *ir.ResourceIR, override config.ResourceOverride,
 	if strings.TrimSpace(override.IDAttribute) != "" {
 		old := r.IDAttribute
 		r.IDAttribute = override.IDAttribute
-		warnComputedOnlyImportTarget(r, "{"+r.IDAttribute+"}", diags)
+		// An explicit import_format supersedes the "{id_attribute}" format and
+		// is checked by applyResourceImportFormatOverride, so warning here too
+		// would report the same target twice. allow_computed_import
+		// acknowledges a Computed-only target.
+		if strings.TrimSpace(override.ImportFormat) == "" && !override.AllowComputedImport {
+			warnComputedOnlyImportTarget(r, "{"+r.IDAttribute+"}", diags)
+		}
 		dropSupersededIDAttribute(r, old, override.IDAttribute, diags)
 		// An explicit id_attribute override wires the import to the named
 		// attribute, mirroring applyResourceImportFormatOverride's "explicit
@@ -634,7 +643,9 @@ func validCollectionPath(path string) bool {
 func applyResourceImportFormatOverride(r *ir.ResourceIR, override config.ResourceOverride, diags *diagnostics.Diagnostics) {
 	if strings.TrimSpace(override.ImportFormat) != "" {
 		r.ImportIDFormat = override.ImportFormat
-		warnComputedOnlyImportTarget(r, r.ImportIDFormat, diags)
+		if !override.AllowComputedImport {
+			warnComputedOnlyImportTarget(r, r.ImportIDFormat, diags)
+		}
 		extendImportFormatWithRequiredReadParams(r, diags)
 		// warnMissingRequiredReadParams runs inside the extension pass: after it,
 		// only parameters that could not be auto-extended still warn.

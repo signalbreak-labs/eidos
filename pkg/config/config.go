@@ -273,15 +273,21 @@ type ServerVariableConfig struct {
 // Providing ResourceName overwrites the resource's Name, TypeName, and
 // FullName with toHumanName(ResourceName).
 type ResourceOverride struct {
-	Schema             string         `yaml:"schema,omitempty" json:"schema,omitempty"`
-	Operation          string         `yaml:"operation,omitempty" json:"operation,omitempty"`
-	ResourceName       string         `yaml:"resource_name,omitempty" json:"resource_name,omitempty"`
-	DatasourceName     string         `yaml:"datasource_name,omitempty" json:"datasource_name,omitempty"`
-	IDAttribute        string         `yaml:"id_attribute,omitempty" json:"id_attribute,omitempty"`
-	ImportFormat       string         `yaml:"import_format,omitempty" json:"import_format,omitempty"`
-	Timeouts           *TimeoutConfig `yaml:"timeouts,omitempty" json:"timeouts,omitempty"`
-	ForceNew           []string       `yaml:"force_new,omitempty" json:"force_new,omitempty"`
-	ComputedAttributes []string       `yaml:"computed_attributes,omitempty" json:"computed_attributes,omitempty"`
+	Schema         string `yaml:"schema,omitempty" json:"schema,omitempty"`
+	Operation      string `yaml:"operation,omitempty" json:"operation,omitempty"`
+	ResourceName   string `yaml:"resource_name,omitempty" json:"resource_name,omitempty"`
+	DatasourceName string `yaml:"datasource_name,omitempty" json:"datasource_name,omitempty"`
+	IDAttribute    string `yaml:"id_attribute,omitempty" json:"id_attribute,omitempty"`
+	ImportFormat   string `yaml:"import_format,omitempty" json:"import_format,omitempty"`
+	// AllowComputedImport acknowledges that the resource is imported by a
+	// Computed-only (server-assigned) identifier whose value the practitioner
+	// looks up in the API or its UI. It silences the "import target is
+	// computed-only" warning and keeps a resource whose only identifier is
+	// server-assigned importable by it instead of suppressing its import.
+	AllowComputedImport bool           `yaml:"allow_computed_import,omitempty" json:"allow_computed_import,omitempty"`
+	Timeouts            *TimeoutConfig `yaml:"timeouts,omitempty" json:"timeouts,omitempty"`
+	ForceNew            []string       `yaml:"force_new,omitempty" json:"force_new,omitempty"`
+	ComputedAttributes  []string       `yaml:"computed_attributes,omitempty" json:"computed_attributes,omitempty"`
 	// UseStateForUnknown names Computed attributes whose value does not change
 	// on an in-place update (e.g. created_at), so the plan reuses the prior
 	// state value instead of showing "(known after apply)". Like force_new it

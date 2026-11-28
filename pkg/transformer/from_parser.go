@@ -957,23 +957,18 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 	}
 	if len(s.Properties) > 0 {
 		out.Properties = make(map[string]SchemaSpec, len(s.Properties))
-		requiredSet := make(map[string]bool, len(s.Required))
-		for _, name := range s.Required {
-			requiredSet[name] = true
-		}
-		var requiredReadOnly []string
+		// A property that is both required and readOnly is valid OpenAPI: it is
+		// always present in responses and never sent in requests. The schema
+		// builders already treat readOnly properties as Computed, so no
+		// diagnostic is needed (and one would fire on correct specs).
 		for name, prop := range s.Properties {
 			if prop == nil {
 				continue
 			}
 			if child := schemaSpecFromParserDepth(spec, prop, depth+1, cycleDepth, visited, memo, diags); child != nil {
 				out.Properties[name] = *child
-				if requiredSet[name] && (prop.ReadOnly || child.ReadOnly) {
-					requiredReadOnly = append(requiredReadOnly, name)
-				}
 			}
 		}
-		warnRequiredReadOnlyProperties(diags, requiredReadOnly, s.SourceLocation)
 	}
 	switch v := s.AdditionalProperties.(type) {
 	case *parser.Schema:
@@ -1252,27 +1247,6 @@ func warnCompositionNotModeled(diags *diagnostics.Diagnostics, kind string, loc 
 		Detail:         fmt.Sprintf("%s describes alternative schemas that the flat Terraform attribute model cannot represent; the attribute falls back to Dynamic. Split the schema or use a generator.yaml override if a concrete type is required.", kind),
 		SourceLocation: locPtrOrNil(loc),
 	})
-}
-
-// warnRequiredReadOnlyProperties records a fail-loud warning for each property
-// that is both required and readOnly — a spec contradiction (issue #40). Names
-// must already be collected; they are sorted here so identical specs produce
-// identical diagnostic order.
-func warnRequiredReadOnlyProperties(diags *diagnostics.Diagnostics, names []string, loc parser.SourceLocation) {
-	if diags == nil || len(names) == 0 {
-		return
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		*diags = diags.Append(diagnostics.Diagnostic{
-			Severity: diagnostics.Warning,
-			Summary:  "required readOnly property cannot be both input and output-only",
-			Detail: fmt.Sprintf(
-				"Property %q is listed in required and declared readOnly. A readOnly property is not a practitioner input, so the required constraint cannot be honored on the request body; the generated schema treats it as Computed unless a required query or header parameter of the same name forces it Required.",
-				name),
-			SourceLocation: locPtrOrNil(loc),
-		})
-	}
 }
 
 // warnBooleanSchemaDropped records a warning that a JSON Schema 2020-12 boolean

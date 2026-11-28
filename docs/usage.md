@@ -492,6 +492,7 @@ resource_overrides:
 | `datasource_name` | string | Generated data source name. |
 | `id_attribute` | string | Name of the ID attribute. |
 | `import_format` | string | Import ID format. Brace-enclosed attributes with a delimiter for composite IDs, e.g. `{alias}` or `{project_id}:{resource_id}`. Required read query parameters that map to a user-settable attribute and are not already in the format are appended automatically (e.g. `{alias}` → `{alias}/{cluster_id}` when the read requires `clusterId`), with an Info diagnostic. |
+| `allow_computed_import` | bool | Acknowledge importing by a `Computed`-only (server-assigned) identifier whose value the practitioner looks up in the API or its UI. Silences the `import target is computed-only` warning, and keeps a resource whose only identifier is server-assigned importable by it (by default its import is suppressed with a warning). With `id_attribute` and `import_format` both set, the warning is reported once, for the `import_format`. |
 | `timeouts` | TimeoutConfig | Per-resource CRUD timeouts. |
 | `force_new` | []string | Attributes that trigger replacement on change. A bare name matches a **top-level** attribute only; address a nested attribute with a dotted path, optionally marking list/set/map element steps with `[]` (`items[].name` or `items.name`). An entry that matches no attribute is surfaced as a `Warning`. Schema properties can also declare `x-terraform-force-new: true`, which applies at exactly the property it is declared on. |
 | `computed_attributes` | []string | Attributes forced to `Computed`. |
@@ -1375,18 +1376,6 @@ keep previews self-contained.
 ### generate-config refuses to overwrite
 
 Pass `--force` to replace an existing `generator.yaml`.
-
-### Warning: required readOnly property cannot be both input and output-only
-
-The spec lists a property in `required` and also marks it `readOnly`. A
-readOnly property is not a practitioner input, so eidos cannot honor the
-required constraint on the request body. The generated schema treats that
-body field as Computed.
-
-If the same name is also a required query or header parameter on create,
-read, update, or delete, the Terraform attribute is Required so the generated
-request can send it. Otherwise, fix the spec: drop the property from
-`required`, or drop `readOnly` if practitioners must supply it.
 
 ### Duplicate operationIds fail generation
 

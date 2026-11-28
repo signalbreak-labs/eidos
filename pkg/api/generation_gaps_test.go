@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/signalbreak-labs/eidos/pkg/config"
+	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
@@ -241,5 +242,108 @@ func TestChildResource_ParentIDPathParamRenamed(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("member data source missing")
+	}
+}
+
+// widgetsSpec has a server-assigned (readOnly) id addressed by {id}, plus a
+// required readOnly created_at — both valid OpenAPI that used to warn.
+const widgetsSpec = `openapi: 3.0.3
+info: {title: Widgets, version: "1.0"}
+servers: [{url: "https://api.example.com"}]
+paths:
+  /widgets:
+    post:
+      operationId: createWidget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Widget'}
+      responses:
+        "201":
+          description: created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Widget'}
+  /widgets/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getWidget
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Widget'}
+    delete:
+      operationId: deleteWidget
+      responses:
+        "204": {description: deleted}
+components:
+  schemas:
+    Widget:
+      type: object
+      required: [id, name, created_at]
+      properties:
+        id: {type: string, readOnly: true}
+        created_at: {type: string, readOnly: true}
+        name: {type: string}
+`
+
+func importWarnings(diags diagnostics.Diagnostics) []diagnostics.Diagnostic {
+	var out []diagnostics.Diagnostic
+	for _, d := range diags {
+		if d.Severity == diagnostics.Warning && strings.Contains(d.Summary, "computed-only") {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// TestImportComputedID_Warnings covers the computed-only import warnings: an
+// id_attribute plus an explicit import_format warns once (not once per
+// format), allow_computed_import silences it, and allow_computed_import alone
+// makes a server-assigned-id resource importable. The required readOnly
+// properties do not warn.
+func TestImportComputedID_Warnings(t *testing.T) {
+	build := func(ro config.ResourceOverride) (ir.ResourceIR, diagnostics.Diagnostics) {
+		t.Helper()
+		ro.Operation = "createWidget"
+		cfg := &config.Config{
+			Provider:          config.ProviderConfig{Name: "widgets", Version: "0.1.0"},
+			ResourceOverrides: []config.ResourceOverride{ro},
+		}
+		p, _, diags, err := BuildProviderIR([]byte(widgetsSpec), cfg)
+		if err != nil || diags.HasErrors() {
+			t.Fatalf("BuildProviderIR: %v %v", err, diags)
+		}
+		for _, d := range diags {
+			if strings.Contains(strings.ToLower(d.Summary), "readonly") {
+				t.Errorf("required readOnly property must not warn: %+v", d)
+			}
+		}
+		return findResource(t, p, "widget"), diags
+	}
+
+	_, diags := build(config.ResourceOverride{IDAttribute: "id", ImportFormat: "{id}"})
+	if got := importWarnings(diags); len(got) != 1 {
+		t.Errorf("id_attribute + import_format: want exactly 1 computed-only warning, got %d: %+v", len(got), got)
+	}
+
+	r, diags := build(config.ResourceOverride{IDAttribute: "id", ImportFormat: "{id}", AllowComputedImport: true})
+	if got := importWarnings(diags); len(got) != 0 {
+		t.Errorf("allow_computed_import: want no computed-only warning, got %+v", got)
+	}
+	if !r.Importable || !r.AllowComputedImport {
+		t.Errorf("want importable with AllowComputedImport recorded, got importable=%v allow=%v", r.Importable, r.AllowComputedImport)
+	}
+
+	r, diags = build(config.ResourceOverride{AllowComputedImport: true})
+	if got := importWarnings(diags); len(got) != 0 {
+		t.Errorf("allow_computed_import alone: want no warning, got %+v", got)
+	}
+	if !r.Importable || r.ImportIDFormat != "{id}" {
+		t.Errorf("allow_computed_import alone: want importable by {id}, got importable=%v format=%q", r.Importable, r.ImportIDFormat)
 	}
 }
