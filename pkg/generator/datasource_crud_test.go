@@ -649,3 +649,17 @@ func TestWiredDataSource_ArrayQueryParam_Compiles(t *testing.T) {
 		t.Fatalf("go build ./... failed for array-query data source: %v\n%s", err, out)
 	}
 }
+
+// TestResolveDataSourcePathSubstitution_PathPlaceholderWins pins that a
+// renamed parent path parameter (project_id carrying PathPlaceholder "id")
+// claims the {id} placeholder ahead of the child's same-named output id.
+func TestResolveDataSourcePathSubstitution_PathPlaceholderWins(t *testing.T) {
+	attrs := []ir.AttributeIR{
+		{Name: "id", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+		{Name: "project_id", Required: true, PathPlaceholder: "id", Schema: ir.SchemaIR{Type: ir.TypeString}},
+	}
+	sub, ok := resolveDataSourcePathSubstitution(attrs, "id")
+	if !ok || sub.field != "ProjectId" {
+		t.Fatalf("resolved %+v (ok %v), want field ProjectId", sub, ok)
+	}
+}

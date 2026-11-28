@@ -52,7 +52,15 @@ type AttributeIR struct {
 	// state; it is not a request-body property, so the generator's JSON body
 	// omits it (delete on the marshaled map) even though modelToJSONMap
 	// encodes the whole model.
-	PathParam          bool             `json:"path_param,omitempty"`
+	PathParam bool `json:"path_param,omitempty"`
+	// PathPlaceholder is the path placeholder (e.g. "id") this attribute
+	// supplies when the attribute is named differently: a parent path
+	// parameter whose own name collides with a server-assigned response
+	// property — /projects/{id}/members/{userId} with a member `id` — is
+	// exposed as project_id so it does not shadow the child's id. The
+	// generator resolves a placeholder to the attribute carrying it before
+	// any name match.
+	PathPlaceholder    string           `json:"path_placeholder,omitempty"`
 	Deprecated         bool             `json:"deprecated,omitempty"`
 	DeprecationMessage string           `json:"deprecation_message,omitempty"`
 	Default            *any             `json:"default,omitempty"`

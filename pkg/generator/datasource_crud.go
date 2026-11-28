@@ -169,6 +169,9 @@ func planDataSourceRead(ds ir.DataSourceIR) (crudOperationPlan, bool) {
 // through a declared path parameter, so an unresolvable placeholder means the
 // schema did not surface that filter and the data source is not wired.
 func resolveDataSourcePathSubstitution(attrs []ir.AttributeIR, placeholder string) (pathSubstitution, bool) {
+	if sub, ok := placeholderAttributeSubstitution(attrs, placeholder); ok {
+		return sub, true
+	}
 	want := naming.GoFieldName(placeholder)
 	for _, attr := range attrs {
 		if naming.GoFieldName(attr.Name) != want {

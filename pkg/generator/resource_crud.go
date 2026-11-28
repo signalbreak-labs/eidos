@@ -618,6 +618,18 @@ func securityAlternativesArgs(alternatives [][]string) []ast.Expr {
 	return args
 }
 
+// placeholderAttributeSubstitution resolves placeholder to the primitive
+// attribute whose PathPlaceholder names it, if any.
+func placeholderAttributeSubstitution(attrs []ir.AttributeIR, placeholder string) (pathSubstitution, bool) {
+	for _, attr := range attrs {
+		if attr.PathPlaceholder != placeholder || !schema.IsPrimitiveSchema(attr.Schema) {
+			continue
+		}
+		return pathSubstitution{placeholder: placeholder, field: naming.GoFieldName(attr.Name), primitive: attr.Schema.Type}, true
+	}
+	return pathSubstitution{}, false
+}
+
 // errorMappingDescriptions flattens an ErrorMappings map into a code→description
 // map suitable for the generation plan, dropping entries without a description
 // so the generated per-code switch only carries meaningful diagnostics.
@@ -803,6 +815,14 @@ func pathPlaceholders(template string) []string {
 // the `eli_id` attribute). The override is validated at transform time, so a
 // mapped attribute is guaranteed present in the schema.
 func resolvePathSubstitution(r ir.ResourceIR, placeholder string, noIDFallback bool, pathParams []ir.ParamIR, pathOverrides map[string]string) (pathSubstitution, bool) {
+	if _, overridden := pathOverrides[placeholder]; !overridden {
+		// A renamed parent path parameter (e.g. project_id for {id}) claims its
+		// placeholder before any name match, which would otherwise bind the
+		// child's own same-named id.
+		if sub, ok := placeholderAttributeSubstitution(r.Schema.Attributes, placeholder); ok {
+			return sub, true
+		}
+	}
 	if attrName, ok := pathOverrides[placeholder]; ok {
 		for _, attr := range r.Schema.Attributes {
 			if attr.Name != attrName {

@@ -140,3 +140,106 @@ func TestDatasourceDescription_FromReadAndOverrides(t *testing.T) {
 		t.Errorf("description = %q, want the datasource_description override", got)
 	}
 }
+
+const membersSpec = `openapi: 3.0.3
+info: {title: Members, version: "1.0"}
+servers: [{url: "https://api.example.com"}]
+paths:
+  /v1/projects/{id}/members:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+    post:
+      operationId: addMember
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemberInput'}
+      responses:
+        "201":
+          description: created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Member'}
+  /v1/projects/{id}/members/{userId}:
+    parameters:
+      - {name: id, in: path, required: true, description: The project id., schema: {type: string}}
+      - {name: userId, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getMember
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Member'}
+    delete:
+      operationId: removeMember
+      responses:
+        "204": {description: deleted}
+components:
+  schemas:
+    MemberInput:
+      type: object
+      required: [userId]
+      properties:
+        userId: {type: string}
+        role: {type: string}
+    Member:
+      type: object
+      properties:
+        id: {type: string, readOnly: true}
+        userId: {type: string}
+        role: {type: string}`
+
+// TestChildResource_ParentIDPathParamRenamed covers a child resource whose
+// parent path parameter is named like the child's own server-assigned id
+// (/v1/projects/{id}/members/{userId} with a member `id`): both the resource
+// and its data source expose the parent as project_id bound to {id}, the
+// member id stays Computed, and the resource imports as
+// {project_id}:{user_id} without a computed-only warning.
+func TestChildResource_ParentIDPathParamRenamed(t *testing.T) {
+	cfg := &config.Config{
+		Provider: config.ProviderConfig{Name: "members", Version: "0.1.0"},
+		ResourceOverrides: []config.ResourceOverride{{
+			Operation: "addMember", GenerateDatasource: boolPtr(true),
+		}},
+	}
+	p, _, diags, err := BuildProviderIR([]byte(membersSpec), cfg)
+	if err != nil || diags.HasErrors() {
+		t.Fatalf("BuildProviderIR: %v %v", err, diags)
+	}
+	for _, d := range diags {
+		if strings.Contains(d.Summary, "import suppressed") {
+			t.Errorf("unexpected import warning: %+v", d)
+		}
+	}
+	member := findResource(t, p, "member")
+	check := func(kind string, attrs []ir.AttributeIR) {
+		t.Helper()
+		parent, ok := attrByName(attrs, "project_id")
+		if !ok || !parent.Required || parent.PathPlaceholder != "id" {
+			t.Errorf("%s project_id = %+v (found %v), want Required with PathPlaceholder id", kind, parent, ok)
+		}
+		if id, _ := attrByName(attrs, "id"); !id.ComputedOnly() || id.PathPlaceholder != "" {
+			t.Errorf("%s id = %+v, want the Computed-only member id", kind, id)
+		}
+	}
+	check("resource", member.Schema.Attributes)
+	if parent, _ := attrByName(member.Schema.Attributes, "project_id"); !parent.ForceNew || !parent.PathParam {
+		t.Errorf("resource project_id should force replacement and stay out of the body: %+v", parent)
+	}
+	if member.ImportIDFormat != "{project_id}:{user_id}" {
+		t.Errorf("ImportIDFormat = %q, want {project_id}:{user_id}", member.ImportIDFormat)
+	}
+	var found bool
+	for _, ds := range p.DataSources {
+		if ds.Name == "member" {
+			found = true
+			check("data source", ds.Schema.Attributes)
+		}
+	}
+	if !found {
+		t.Fatal("member data source missing")
+	}
+}

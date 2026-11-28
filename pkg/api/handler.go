@@ -2710,10 +2710,22 @@ func groupedImportFormatWithDiagnostics(g transformer.ResourceCRUD, schema ir.Ob
 		return ok && !a.ComputedOnly()
 	}
 
+	// placeholderAttr names the attribute a path placeholder fills: one that
+	// declares the placeholder (a renamed parent path parameter such as
+	// project_id for {id}) before the same-named attribute.
+	placeholderAttr := func(placeholder string) string {
+		for _, a := range schema.Attributes {
+			if a.PathPlaceholder == placeholder {
+				return a.Name
+			}
+		}
+		return transformer.ToSnakeCase(placeholder)
+	}
+
 	var parts []string
 	switch g.ID.Kind {
 	case transformer.IDComposite:
-		p, ok := compositeImportParts(g, userSettable, diags)
+		p, ok := compositeImportParts(g, placeholderAttr, userSettable, diags)
 		if !ok {
 			return "", false
 		}
@@ -2751,13 +2763,13 @@ func groupedImportFormatWithDiagnostics(g transformer.ResourceCRUD, schema ir.Ob
 // compositeImportParts builds the {param} segments for a composite-identity
 // resource: every path parameter, sanitized, must be user-settable or the
 // resource is not importable (warnNotImportable fires via diags).
-func compositeImportParts(g transformer.ResourceCRUD, userSettable func(string) bool, diags *diagnostics.Diagnostics) ([]string, bool) {
+func compositeImportParts(g transformer.ResourceCRUD, placeholderAttr func(string) string, userSettable func(string) bool, diags *diagnostics.Diagnostics) ([]string, bool) {
 	if len(g.ID.ParameterNames) == 0 {
 		return nil, false
 	}
 	parts := make([]string, 0, len(g.ID.ParameterNames))
 	for _, p := range g.ID.ParameterNames {
-		snake := transformer.ToSnakeCase(p)
+		snake := placeholderAttr(p)
 		if !userSettable(snake) {
 			warnNotImportable(diags, g.Name, snake, "composite path parameter")
 			return nil, false

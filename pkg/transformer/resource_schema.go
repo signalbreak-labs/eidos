@@ -498,8 +498,114 @@ func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Dia
 		forcePutAsCreateIdentifiers(&attrs, c, hasID, idAttribute)
 	}
 
+	attrs = appendRenamedParentPathParams(attrs, c)
+
 	sort.Slice(attrs, func(i, j int) bool { return attrs[i].Name < attrs[j].Name })
 	return ir.ObjectSchemaIR{Attributes: attrs}, resolvedID
+}
+
+// appendRenamedParentPathParams gives each parent path parameter whose name
+// collides with a Computed-only (server-assigned) attribute an attribute of
+// its own. Without it a child resource at /projects/{id}/members/{userId}
+// whose member response carries its own `id` filled the parent {id} slot from
+// the member id — unknown on create, wrong afterwards. The new attribute (e.g.
+// project_id) is a Required request input carrying PathPlaceholder so the
+// generator binds the placeholder to it; it forces replacement because moving
+// the child to another parent is not an in-place update.
+func appendRenamedParentPathParams(attrs []ir.AttributeIR, c ResourceCRUD) []ir.AttributeIR {
+	ops := []*Operation{c.Create, c.Read, c.Update, c.Delete}
+	paths := make([]string, 0, len(ops))
+	for _, op := range ops {
+		if op != nil {
+			paths = append(paths, op.Path)
+		}
+	}
+	byName := make(map[string]int, len(attrs))
+	for i, a := range attrs {
+		byName[a.Name] = i
+	}
+	renames := parentPathParamRenames(paths, func(snake string) bool {
+		i, ok := byName[snake]
+		return ok && attrs[i].ComputedOnly()
+	})
+	placeholders := make([]string, 0, len(renames))
+	for ph := range renames {
+		placeholders = append(placeholders, ph)
+	}
+	sort.Strings(placeholders)
+	for _, ph := range placeholders {
+		name := renames[ph]
+		if _, exists := byName[name]; exists {
+			continue
+		}
+		param := pathParameterNamed(ops, ph)
+		attrs = append(attrs, ir.AttributeIR{
+			Name:            name,
+			Schema:          paramSchemaIR("path", param.Type, param.ItemsType, param.Style, nil, ph),
+			Description:     param.Description,
+			Required:        true,
+			RequestInput:    true,
+			PathParam:       true,
+			PathPlaceholder: ph,
+			ForceNew:        true,
+		})
+		byName[name] = len(attrs) - 1
+	}
+	return attrs
+}
+
+// pathParameterNamed returns the first path parameter named name across ops
+// (zero value when none declares it, which maps to a string attribute).
+func pathParameterNamed(ops []*Operation, name string) Parameter {
+	for _, op := range ops {
+		if op == nil {
+			continue
+		}
+		for _, p := range op.Parameters {
+			if strings.EqualFold(p.In, "path") && p.Name == name {
+				return p
+			}
+		}
+	}
+	return Parameter{Name: name, In: "path", Type: "string"}
+}
+
+// parentPathParamRenames maps parent path placeholders — those followed by
+// more path segments, e.g. {id} in /projects/{id}/members/{userId} — whose
+// attribute name collides (per collides) to a name qualified by the
+// preceding literal segment, singularized: {id} after "projects" becomes
+// project_id. A placeholder with no preceding literal segment, or whose
+// qualified name would be unchanged, is left alone. The result is
+// deterministic for a given input.
+func parentPathParamRenames(paths []string, collides func(snake string) bool) map[string]string {
+	out := map[string]string{}
+	for _, path := range paths {
+		segments := strings.Split(strings.Trim(path, "/"), "/")
+		prevLiteral := ""
+		for i, seg := range segments {
+			if !strings.HasPrefix(seg, "{") || !strings.HasSuffix(seg, "}") {
+				prevLiteral = seg
+				continue
+			}
+			ph := strings.TrimSuffix(strings.TrimPrefix(seg, "{"), "}")
+			if i == len(segments)-1 || prevLiteral == "" {
+				continue
+			}
+			if _, done := out[ph]; done {
+				continue
+			}
+			snake := SanitizeAttributeName(ph)
+			if !collides(snake) {
+				continue
+			}
+			qualified := SanitizeAttributeName(singularize(ToSnakeCase(prevLiteral)) + "_" + snake)
+			if qualified == snake {
+				continue
+			}
+			out[ph] = qualified
+		}
+	}
+	return out
 }
 
 // AddCreateResponseAttributes appends create-response-only properties to a
@@ -1502,6 +1608,21 @@ func ObjectSchemaFromSpecWithDiagnostics(spec *SchemaSpec, diags *diagnostics.Di
 // single object, not an array — array responses are a documented follow-up).
 func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSchemaIR {
 	attrs := map[string]ir.AttributeIR{}
+	// A parent path parameter whose name collides with a server-assigned
+	// response property (the child's own id) gets its own attribute (e.g.
+	// project_id for /projects/{id}/members/{userId}) instead of merging with
+	// the output.
+	renames := parentPathParamRenames([]string{op.Path}, func(snake string) bool {
+		if op.ResponseSchema == nil {
+			return false
+		}
+		for propName, prop := range op.ResponseSchema.Properties {
+			if SanitizeAttributeName(propName) == snake && (snake == "id" || prop.ReadOnly) {
+				return true
+			}
+		}
+		return false
+	})
 	upsert := func(name string, mutate func(*ir.AttributeIR)) {
 		a := attrs[name]
 		a.Name = name
@@ -1528,10 +1649,23 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 		// so a param and response prop of the same name became two attributes
 		// instead of one (L-102).
 		snake := SanitizeAttributeName(p.Name)
+		renamed, isRenamed := "", false
+		if strings.EqualFold(p.In, "path") {
+			renamed, isRenamed = renames[p.Name]
+		}
+		if isRenamed {
+			snake = renamed
+		}
 		upsert(snake, func(a *ir.AttributeIR) {
 			priorDescription := a.Description
 			a.Schema = paramSchemaIR(p.In, p.Type, p.ItemsType, p.Style, diags, p.Name)
 			a.WireName = p.Name
+			if isRenamed {
+				// The renamed attribute is never in the response; keep its wire
+				// name its own so response mapping does not target it.
+				a.WireName = ""
+				a.PathPlaceholder = p.Name
+			}
 			a.Description = preferDescription(a.Description, p.Description)
 			// A deprecated parameter surfaces as a deprecated input attribute so
 			// the flag reaches the generated schema (M-10). OpenAPI carries no

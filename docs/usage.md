@@ -517,6 +517,16 @@ resource_overrides:
 | `description` | string | Override the resource's description (replaces the spec-derived description). |
 | `datasource_description` | string | Override the description of the data source `generate_datasource` emits. Defaults to the read operation's `description` (or `summary`). |
 
+**Parent path parameters.** For a child resource such as
+`/v1/projects/{id}/members/{userId}`, a parent path parameter whose name
+matches a server-assigned property of the child (here the member's own
+readOnly `id`) gets its own attribute named after the preceding path segment:
+`{id}` becomes `project_id`. It is `Required`, forces replacement, is left out
+of request bodies, and is used for `{id}` in every request and in the import
+ID (`{project_id}:{user_id}`). The data source for the same read gets the
+same `project_id` input. To bind a placeholder to a different attribute, use
+`path_params`.
+
 Either `schema` or `operation` is required. The per-CRUD operation fields
 (`create_operation`/`read_operation`/`update_operation`/`delete_operation`) let
 an override manage an entity whose create path does not match its read/delete
