@@ -5,6 +5,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/naming"
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/schema"
@@ -16,7 +17,7 @@ import (
 // file for a single Terraform managed resource built from the supplied ResourceIR.
 func ResourceExampleFile(r ir.ResourceIR) File {
 	relPath := path.Join("examples", "resources", naming.SnakeCase(r.Name), "resource.tf")
-	return staticFile(relPath, generateResourceExampleHCL(r))
+	return safeFile(relPath, func() File { return staticFile(relPath, generateResourceExampleHCL(r)) })
 }
 
 // ResourceExampleFiles returns the generated resource example files for every
@@ -34,7 +35,7 @@ func ResourceExampleFiles(resources []ir.ResourceIR) []File {
 // file for a single Terraform data source built from the supplied DataSourceIR.
 func DataSourceExampleFile(ds ir.DataSourceIR) File {
 	relPath := path.Join("examples", "data-sources", naming.SnakeCase(ds.Name), "data-source.tf")
-	return staticFile(relPath, generateDataSourceExampleHCL(ds))
+	return safeFile(relPath, func() File { return staticFile(relPath, generateDataSourceExampleHCL(ds)) })
 }
 
 // DataSourceExampleFiles returns the generated data source example files for every
@@ -52,7 +53,7 @@ func DataSourceExampleFiles(dataSources []ir.DataSourceIR) []File {
 // Terraform ephemeral resource built from the supplied EphemeralResourceIR.
 func EphemeralResourceExampleFile(er ir.EphemeralResourceIR) File {
 	relPath := path.Join("examples", "ephemeral-resources", naming.SnakeCase(er.Name), "ephemeral-resource.tf")
-	return staticFile(relPath, generateEphemeralResourceExampleHCL(er))
+	return safeFile(relPath, func() File { return staticFile(relPath, generateEphemeralResourceExampleHCL(er)) })
 }
 
 // EphemeralResourceExampleFiles returns the generated ephemeral resource example
@@ -69,7 +70,7 @@ func EphemeralResourceExampleFiles(ers []ir.EphemeralResourceIR) []File {
 // for a single Terraform action built from the supplied ActionIR.
 func ActionExampleFile(a ir.ActionIR) File {
 	relPath := path.Join("examples", "actions", naming.SnakeCase(a.Name), "action.tf")
-	return staticFile(relPath, generateActionExampleHCL(a))
+	return safeFile(relPath, func() File { return staticFile(relPath, generateActionExampleHCL(a)) })
 }
 
 // ActionExampleFiles returns the generated action example files for every
@@ -89,7 +90,7 @@ func ActionExampleFiles(actions []ir.ActionIR) []File {
 // invocation.
 func FunctionExampleFile(fn ir.FunctionIR, providerName string) File {
 	relPath := path.Join("examples", "functions", naming.SnakeCase(fn.Name), "function.tf")
-	return staticFile(relPath, generateFunctionExampleHCL(fn, providerName))
+	return safeFile(relPath, func() File { return staticFile(relPath, generateFunctionExampleHCL(fn, providerName)) })
 }
 
 // FunctionExampleFiles returns the generated function example files for every
@@ -110,10 +111,10 @@ func FunctionExampleFiles(functions []ir.FunctionIR, providerName string) []File
 // extension rather than .tf. Unregisterable list resources (no paired managed
 // resource) get no example, mirroring their suppressed docs: terraform query
 // never exposes them, so an example would advertise a construct the provider
-// cannot serve (§3.13).
+// cannot serve.
 func ListResourceExampleFile(lr ir.ListResourceIR) File {
 	relPath := path.Join("examples", "list-resources", naming.SnakeCase(lr.Name), "list.tfquery.hcl")
-	return staticFile(relPath, generateListResourceExampleHCL(lr))
+	return safeFile(relPath, func() File { return staticFile(relPath, generateListResourceExampleHCL(lr)) })
 }
 
 // ListResourceExampleFiles returns the generated list resource example files
@@ -158,17 +159,55 @@ type hclBuilder struct {
 	indent int
 }
 
-// writeLinef appends an indented formatted line followed by a newline.
+// writeLinef appends an indented formatted line followed by a newline. An empty
+// line is not indented.
 func (h *hclBuilder) writeLinef(format string, args ...any) {
-	h.b.WriteString(strings.Repeat("  ", h.indent))
+	if format != "" {
+		h.b.WriteString(strings.Repeat("  ", h.indent))
+	}
 	fmt.Fprintf(&h.b, format, args...)
 	h.b.WriteByte('\n')
+}
+
+// hclString returns s as a quoted HCL string that evaluates to exactly s. Go
+// quoting does not do: "${" and "%{" would start a template, which can call any
+// Terraform function, and HCL has no \x escapes.
+func hclString(s string) string {
+	return `"` + hclEscape(s) + `"`
+}
+
+// hclEscape returns s as the content of a quoted HCL string.
+func hclEscape(s string) string {
+	var b strings.Builder
+	for i, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case (r == '$' || r == '%') && strings.HasPrefix(s[i+1:], "{"):
+			b.WriteRune(r)
+			b.WriteRune(r)
+		case r > 0xFFFF && !unicode.IsPrint(r):
+			fmt.Fprintf(&b, `\U%08x`, r)
+		case !unicode.IsPrint(r):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // trimTrailingNewline strips trailing newlines from an example HCL body
 // embedded in a docs template. The hclBuilder helpers terminate every line,
 // so an untrimmed body leaves a stray blank line before the template's
-// closing code fence (§3.8).
+// closing code fence.
 func trimTrailingNewline(s string) string {
 	return strings.TrimRight(s, "\n")
 }
@@ -324,7 +363,7 @@ func writeHCLAttributeValue(attr ir.AttributeIR) (value string, single bool) {
 	// still retains the collection shape for a degraded collection, so render a
 	// populated literal from it rather than a bare null: examples are
 	// documentation, and a null/empty placeholder reads as broken. (A collection
-	// literal on a DynamicAttribute can fail to round-trip at apply — G18 — but
+	// literal on a DynamicAttribute can fail to round-trip at apply, but
 	// the example is illustrative, not a guarantee of apply-ability.) A bare
 	// primitive dynamic gets a scalar "example" placeholder for both Required and
 	// Optional so the example never shows null.
@@ -348,7 +387,10 @@ func writeHCLAttributeValue(attr ir.AttributeIR) (value string, single bool) {
 				// element placeholder honors the element's own constraints
 				// (e.g. an enum-constrained element validates against
 				// listvalidator ValueStringsAre emitted from the same schema).
-				return fmt.Sprintf("[%s]", schemaExampleLiteral(elem)), true
+				return exampleList(s, schemaExampleLiteral), true
+			}
+			if elem.Collection != nil {
+				return typedLiteral(s), true
 			}
 			if !schema.IsObjectLike(elem) {
 				// Unsupported element (for example, a degenerate empty schema):
@@ -358,6 +400,9 @@ func writeHCLAttributeValue(attr ir.AttributeIR) (value string, single bool) {
 			}
 			return "", false
 		case ir.Map:
+			if elem.Collection != nil {
+				return typedLiteral(s), true
+			}
 			if schema.IsPrimitiveSchema(elem) || schema.IsObjectLike(elem) {
 				return "", false
 			}
@@ -369,7 +414,7 @@ func writeHCLAttributeValue(attr ir.AttributeIR) (value string, single bool) {
 
 	// Union types (oneOf/anyOf): a discriminated union renders as a
 	// SingleNestedAttribute merging variant fields plus the discriminator, with
-	// a DiscriminatorValidator (D2); any other union degrades to a
+	// a DiscriminatorValidator; any other union degrades to a
 	// DynamicAttribute and is emitted as a scalar placeholder. This mirrors the
 	// resource schema emission order (resource.go) so the example matches the
 	// generated schema shape.
@@ -412,7 +457,7 @@ func writeHCLAttributeLiteral(h *hclBuilder, attr ir.AttributeIR) {
 	// Single nested attribute: assignment syntax (SingleNestedAttribute).
 	h.writeLinef("%s = {", attr.Name)
 	h.indent++
-	writeHCLBody(h, ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks})
+	writeHCLBody(h, schema.ExampleBody(s))
 	h.indent--
 	h.writeLinef("}")
 }
@@ -420,7 +465,7 @@ func writeHCLAttributeLiteral(h *hclBuilder, attr ir.AttributeIR) {
 // writeHCLDiscriminatedUnion emits an HCL object literal for a discriminated
 // union attribute, which the generator renders as a SingleNestedAttribute
 // merging all variant fields plus the discriminator, with a
-// DiscriminatorValidator (D2). The discriminator property is set to the first
+// DiscriminatorValidator. The discriminator property is set to the first
 // sorted variant key so the validator accepts the example/config; the
 // remaining configurable merged attributes are rendered by attrWriter. It
 // returns false when the union cannot be merged (non-discriminated, or variant
@@ -435,7 +480,7 @@ func writeHCLDiscriminatedUnion(h *hclBuilder, attr ir.AttributeIR, attrWriter f
 		return false
 	}
 	disc := attr.Schema.Union.Discriminator
-	discName := transformer.ToSnakeCase(disc.PropertyName)
+	discName := transformer.SanitizeAttributeName(disc.PropertyName)
 	keys := make([]string, 0, len(disc.Mapping))
 	for k := range disc.Mapping {
 		keys = append(keys, k)
@@ -450,7 +495,7 @@ func writeHCLDiscriminatedUnion(h *hclBuilder, attr ir.AttributeIR, attrWriter f
 	// validator's allowed-key set is empty and it skips the membership check, so
 	// any string satisfies it — emit "example" to satisfy the Required field.
 	if len(keys) > 0 {
-		h.writeLinef("%s = %q", discName, keys[0])
+		h.writeLinef("%s = %s", discName, hclString(keys[0]))
 	} else {
 		h.writeLinef("%s = %q", discName, "example")
 	}
@@ -483,39 +528,28 @@ func writeHCLCollectionLiteral(h *hclBuilder, attr ir.AttributeIR) {
 	case ir.List, ir.Set:
 		// Object collections (ListNestedAttribute/SetNestedAttribute) use a
 		// list-of-objects assignment literal.
-		h.writeLinef("%s = [{", attr.Name)
-		h.indent++
-		writeHCLBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks})
-		h.indent--
-		h.writeLinef("}]")
+		writeExampleObjects(h, attr, func(element ir.SchemaIR) { writeHCLBody(h, schema.ExampleBody(element)) })
 	case ir.Map:
 		// Use a domain-relevant placeholder key derived from the attribute name
 		// rather than the generic "key" string.
-		key := naming.SnakeCase(attr.Name)
-		if schema.IsPrimitiveSchema(elem) {
-			h.writeLinef("%s = {", attr.Name)
+		writeExampleMap(h, attr, naming.SnakeCase(attr.Name), func(key string) {
+			if schema.IsPrimitiveSchema(elem) {
+				h.writeLinef("%s = %s", key, schemaExampleLiteral(elem))
+				return
+			}
+			h.writeLinef("%s = {", key)
 			h.indent++
-			h.writeLinef("%q = %s", key, schemaExampleLiteral(elem))
+			writeHCLBody(h, schema.ExampleBody(elem))
 			h.indent--
 			h.writeLinef("}")
-			return
-		}
-		h.writeLinef("%s = {", attr.Name)
-		h.indent++
-		h.writeLinef("%q = {", key)
-		h.indent++
-		writeHCLBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks})
-		h.indent--
-		h.writeLinef("}")
-		h.indent--
-		h.writeLinef("}")
+		})
 	}
 }
 
 // writeHCLDiscriminatedUnionAligned emits an HCL object literal for a
 // discriminated union attribute, which the generator renders as a
 // SingleNestedAttribute merging all variant fields plus the discriminator, with
-// a DiscriminatorValidator (D2). The discriminator property is set to the first
+// a DiscriminatorValidator. The discriminator property is set to the first
 // sorted variant key so the validator accepts the example/config; the remaining
 // configurable merged attributes follow with aligned `=` signs so the literal
 // body is fmt-clean. It returns false when the union cannot be merged, in which
@@ -527,7 +561,7 @@ func writeHCLDiscriminatedUnionAligned(h *hclBuilder, attr ir.AttributeIR) bool 
 		return false
 	}
 	disc := attr.Schema.Union.Discriminator
-	discName := transformer.ToSnakeCase(disc.PropertyName)
+	discName := transformer.SanitizeAttributeName(disc.PropertyName)
 	keys := make([]string, 0, len(disc.Mapping))
 	for k := range disc.Mapping {
 		keys = append(keys, k)
@@ -541,7 +575,7 @@ func writeHCLDiscriminatedUnionAligned(h *hclBuilder, attr ir.AttributeIR) bool 
 	// any string satisfies it — emit "example" to satisfy the Required field.
 	discValue := `"example"`
 	if len(keys) > 0 {
-		discValue = fmt.Sprintf("%q", keys[0])
+		discValue = hclString(keys[0])
 	}
 	h.writeLinef("%s = {", attr.Name)
 	h.indent++
@@ -582,6 +616,128 @@ func dynamicCollectionExampleValue(c *ir.CollectionType) string {
 		return `{ "key" = "example" }`
 	}
 	return `["example"]`
+}
+
+// typedLiteral returns an HCL literal for a value that is converted to the type
+// of s, such as the element of a collection of collections. Unlike the value of
+// a nested attribute, an object has to have all of its attributes.
+func typedLiteral(s ir.SchemaIR) string {
+	if merged := schema.MergedDiscriminatedUnion(s); merged != nil {
+		s = *merged
+	}
+	switch {
+	case s.Collection != nil && s.Collection.Kind == ir.Map:
+		return exampleMap(s, typedLiteral(s.Collection.ElementType))
+	case s.Collection != nil:
+		return exampleList(s, typedLiteral)
+	case schema.IsObjectLike(s):
+		fields := make([]string, len(s.Attributes))
+		for i, attr := range s.Attributes {
+			value := "null"
+			if s.VariantUnion && i == 0 || !s.VariantUnion && includeInExample(attr) {
+				value = typedLiteral(attr.Schema)
+			}
+			fields[i] = attr.Name + " = " + value
+		}
+		return "{ " + strings.Join(fields, ", ") + " }"
+	}
+	return schemaExampleLiteral(s)
+}
+
+// exampleMap returns an HCL literal for the map s with copies of value.
+func exampleMap(s ir.SchemaIR, value string) string {
+	keys := exampleKeys(s, "key")
+	if len(keys) == 0 {
+		return "{}"
+	}
+	entries := make([]string, len(keys))
+	for i, key := range keys {
+		entries[i] = hclString(key) + " = " + value
+	}
+	return "{ " + strings.Join(entries, ", ") + " }"
+}
+
+// maxExampleElements limits the number of elements in examples.
+const maxExampleElements = 100
+
+// exampleCount returns the number of elements in an example of a collection that
+// has between smallest and largest elements: one, unless that is not allowed.
+func exampleCount(smallest, largest *int) int {
+	count := 1
+	if smallest != nil {
+		count = min(max(*smallest, 1), maxExampleElements)
+	}
+	if largest != nil && *largest < count {
+		count = max(*largest, 0)
+	}
+	return count
+}
+
+// exampleElements returns the schemas of the elements in an example of the list
+// or set s. Those of a set only allow different values.
+func exampleElements(s ir.SchemaIR) []ir.SchemaIR {
+	return exampleVariants(s.Collection.ElementType, exampleCount(s.MinItems, s.MaxItems), s.Collection.Kind == ir.Set)
+}
+
+// exampleList returns an HCL literal for the list or set s, with elements that
+// literal returns.
+func exampleList(s ir.SchemaIR, literal func(ir.SchemaIR) string) string {
+	elements := exampleElements(s)
+	literals := make([]string, len(elements))
+	for i, element := range elements {
+		literals[i] = literal(element)
+	}
+	return "[" + strings.Join(literals, ", ") + "]"
+}
+
+// writeExampleObjects writes the list or set attr with the objects whose
+// attributes body writes.
+func writeExampleObjects(h *hclBuilder, attr ir.AttributeIR, body func(element ir.SchemaIR)) {
+	elements := exampleElements(attr.Schema)
+	if len(elements) == 0 {
+		h.writeLinef("%s = []", attr.Name)
+		return
+	}
+	h.writeLinef("%s = [{", attr.Name)
+	for i, element := range elements {
+		if i > 0 {
+			h.writeLinef("}, {")
+		}
+		h.indent++
+		body(element)
+		h.indent--
+	}
+	h.writeLinef("}]")
+}
+
+// writeExampleMap writes the map attr, with values that value writes.
+func writeExampleMap(h *hclBuilder, attr ir.AttributeIR, name string, value func(key string)) {
+	keys := exampleKeys(attr.Schema, name)
+	if len(keys) == 0 {
+		h.writeLinef("%s = {}", attr.Name)
+		return
+	}
+	h.writeLinef("%s = {", attr.Name)
+	h.indent++
+	for _, key := range keys {
+		value(hclString(key))
+	}
+	h.indent--
+	h.writeLinef("}")
+}
+
+// exampleKeys returns the keys in an example of the map s, which have to satisfy
+// its constraints. The first one is name if possible.
+func exampleKeys(s ir.SchemaIR, name string) []string {
+	constraints := ir.SchemaIR{}
+	if s.PropertyNames != nil {
+		constraints = *s.PropertyNames
+	}
+	count := exampleCount(s.MinProperties, s.MaxProperties)
+	if keys := stringExamples(constraints, name, count); len(keys) > 0 || count == 0 {
+		return keys
+	}
+	return []string{name}
 }
 
 // primitiveExampleValue returns a placeholder HCL literal for a primitive type.

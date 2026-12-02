@@ -1,0 +1,37 @@
+---
+page_title: "mycloud-data_list_data_sets Data Source - mycloud-data"
+subcategory: ""
+description: |-
+  List available data sets
+---
+
+# mycloud-data_list_data_sets Data Source
+
+List available data sets
+
+## Example Usage
+
+```terraform
+data "mycloud-data_list_data_sets" "example" {
+}
+```
+
+## Schema
+
+### Attributes
+
+In addition to all arguments above, the following attributes are exported:
+
+* `apis` (Attributes List, computed) (see [below for nested schema](#nestedatt--apis))
+* `total` (Number, computed)
+
+<a id="nestedatt--apis"></a>
+### Nested Schema for `apis`
+
+Read-Only:
+
+* `api_documentation_url` (String)
+* `api_key` (String, sensitive)
+* `api_url` (String)
+* `api_version_number` (String)
+

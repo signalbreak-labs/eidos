@@ -45,7 +45,7 @@ func DiscriminatedUnionValidators(s ir.SchemaIR) ast.Expr {
 	}
 	sort.Strings(keys)
 	args := make([]ast.Expr, 0, 1+len(keys))
-	args = append(args, astgen.Lit(transformer.ToSnakeCase(disc.PropertyName)))
+	args = append(args, astgen.Lit(transformer.SanitizeAttributeName(disc.PropertyName)))
 	for _, k := range keys {
 		args = append(args, astgen.Lit(k))
 	}
@@ -60,7 +60,7 @@ func DiscriminatedUnionValidators(s ir.SchemaIR) ast.Expr {
 
 // DynamicUnionElement normalizes a collection element type that is a union:
 // unions render as Dynamic elements because a typed collection element cannot
-// switch on alternatives (nested unions stay Dynamic by design, D2).
+// switch on alternatives (nested unions stay Dynamic by design).
 func DynamicUnionElement(elem ir.SchemaIR) ir.SchemaIR {
 	if elem.Union != nil {
 		return ir.SchemaIR{Type: ir.TypeDynamic}
@@ -124,7 +124,7 @@ func ContainsNestedDynamic(s ir.SchemaIR) bool {
 // DynamicAttribute is parsed by the framework as a Tuple, whose concrete
 // element types the response mapping (dynamicValueFromRaw -> inferTFTypes)
 // cannot reliably reproduce, causing "wrong final value type: tuple required"
-// at apply (G18, seen on GitLab protected_branch.allowed_to_merge and Grafana
+// at apply (seen on GitLab protected_branch.allowed_to_merge and Grafana
 // alert_rule.data). The emission rules mirrored here live in
 // resourceCollectionAttributeExpr / resourcePrimitiveAttributeExpr; keep them in
 // sync when the degradation policy changes.
@@ -191,4 +191,19 @@ func schemaHasDiscriminatedUnion(s ir.SchemaIR) bool {
 		}
 	}
 	return false
+}
+
+// ExampleBody returns the attributes and blocks an example or test
+// configuration should set for an object-like schema. A VariantUnion object
+// (a nested oneOf/anyOf) sets only its first alternative, because its
+// UnionVariantValidator requires exactly one; the copy is marked Required so
+// writers that emit only required attributes still set it. Any other object
+// sets all of them, subject to the caller's own filtering.
+func ExampleBody(s ir.SchemaIR) ir.ObjectSchemaIR {
+	if s.VariantUnion && len(s.Attributes) > 0 {
+		first := s.Attributes[0]
+		first.Required, first.Optional, first.Computed = true, false, false
+		return ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{first}}
+	}
+	return ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks}
 }

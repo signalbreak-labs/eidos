@@ -10,8 +10,8 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/signalbreak-labs/eidos/pkg/api"
+	"github.com/signalbreak-labs/eidos/pkg/config"
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
-	"github.com/signalbreak-labs/eidos/pkg/ir"
 	"github.com/signalbreak-labs/eidos/pkg/transformer"
 )
 
@@ -20,7 +20,7 @@ import (
 // ---------------------------------------------------------------------------
 
 // TestHandleInspect_ConfigErrorPaths drives the normalizeConfig and
-// mergeConfigIntoSpec failure branches of HandleInspect, each of which must
+// spec parse failure branches of HandleInspect, each of which must
 // produce a valid=false result with diagnostics rather than a protocol error.
 func TestHandleInspect_ConfigErrorPaths(t *testing.T) {
 	// normalizeConfig fails when the config looks like a file ref that cannot load.
@@ -32,7 +32,7 @@ func TestHandleInspect_ConfigErrorPaths(t *testing.T) {
 		t.Errorf("expected invalid result for unresolvable config, got %+v", out)
 	}
 
-	// mergeConfigIntoSpec fails when the spec is not JSON/YAML and a config is set.
+	// The spec is not JSON/YAML and a config is set.
 	_, out, err = HandleInspect(context.Background(), nil, InspectArgs{Spec: "not: [valid", Config: "provider:\n  name: x\n"})
 	if err != nil {
 		t.Fatalf("HandleInspect error: %v", err)
@@ -54,7 +54,7 @@ func TestGenerateArgs_UnmarshalJSONError(t *testing.T) {
 }
 
 // TestHandleGenerate_ConfigErrorPaths drives the normalizeSpec, normalizeConfig,
-// and mergeConfigIntoSpec failure branches of HandleGenerate.
+// and spec parse failure branches of HandleGenerate.
 func TestHandleGenerate_ConfigErrorPaths(t *testing.T) {
 	// normalizeSpec rejects an unsupported spec type.
 	_, out, err := HandleGenerate(context.Background(), nil, GenerateArgs{Spec: 42})
@@ -74,7 +74,7 @@ func TestHandleGenerate_ConfigErrorPaths(t *testing.T) {
 		t.Errorf("expected invalid result for unresolvable config, got %+v", out)
 	}
 
-	// mergeConfigIntoSpec fails when the spec is not JSON/YAML and a config is set.
+	// The spec is not JSON/YAML and a config is set.
 	_, out, err = HandleGenerate(context.Background(), nil, GenerateArgs{Spec: "not: [valid", Config: "provider:\n  name: x\n"})
 	if err != nil {
 		t.Fatalf("HandleGenerate error: %v", err)
@@ -84,73 +84,20 @@ func TestHandleGenerate_ConfigErrorPaths(t *testing.T) {
 	}
 }
 
-// TestHandleGenerate_DryRunStaleScanError drives the staleFilesInOutput failure
-// branch of the dry-run path: an output argument that names a regular file (not
-// a directory) makes the stale scan fail, which surfaces as a warning
-// diagnostic while the plan itself stays valid.
-func TestHandleGenerate_DryRunStaleScanError(t *testing.T) {
+// An output argument that names a regular file cannot be used, so the dry run
+// must fail the way the write would.
+func TestHandleGenerate_DryRunOutputIsAFile(t *testing.T) {
 	outDir := t.TempDir()
 	fp := filepath.Join(outDir, "afile")
 	if err := os.WriteFile(fp, []byte("x"), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	_, out, err := HandleGenerate(context.Background(), nil, GenerateArgs{Spec: petStoreSpec, DryRun: true, Output: fp})
+	res, out, err := HandleGenerate(context.Background(), nil, GenerateArgs{Spec: petStoreSpec, DryRun: true, Output: fp})
 	if err != nil {
 		t.Fatalf("HandleGenerate error: %v", err)
 	}
-	if !out.Valid {
-		t.Fatalf("expected valid result, got diagnostics: %+v", out.Diagnostics)
-	}
-	found := false
-	for _, d := range out.Diagnostics {
-		if d.Severity == "warning" && strings.Contains(d.Summary, "stale files") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("expected a stale-scan warning diagnostic, got %+v", out.Diagnostics)
-	}
-}
-
-// TestHandleGenerate_WriteModeStaleScanError drives the staleFilesInOutput
-// failure branch of the write path: a pre-existing unreadable subdirectory in
-// the output dir makes the post-write stale scan fail, surfacing as a warning
-// while the written provider stays valid.
-func TestHandleGenerate_WriteModeStaleScanError(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("running as root; chmod 000 does not block reads")
-	}
-	outDir := t.TempDir()
-	locked := filepath.Join(outDir, "locked")
-	if err := os.Mkdir(locked, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(locked, "x.go"), []byte("x"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if err := os.Chmod(locked, 0o000); err != nil {
-		t.Fatalf("chmod: %v", err)
-	}
-	defer os.Chmod(locked, 0o700) //nolint:errcheck,gosec // restore dir perms so t.TempDir cleanup can traverse it
-
-	_, out, err := HandleGenerate(context.Background(), nil, GenerateArgs{Spec: petStoreSpec, Output: outDir})
-	if err != nil {
-		t.Fatalf("HandleGenerate error: %v", err)
-	}
-	if !out.Valid {
-		t.Fatalf("expected valid result, got diagnostics: %+v", out.Diagnostics)
-	}
-	if out.FileCount == 0 {
-		t.Errorf("expected provider files written, got file_count=0")
-	}
-	found := false
-	for _, d := range out.Diagnostics {
-		if d.Severity == "warning" && strings.Contains(d.Summary, "stale files") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("expected a stale-scan warning diagnostic, got %+v", out.Diagnostics)
+	if !res.IsError || !hasErrorDiags(out.Diagnostics) {
+		t.Errorf("isError = %v, diagnostics = %+v, want an error about the output path", res.IsError, out.Diagnostics)
 	}
 }
 
@@ -168,8 +115,8 @@ func TestHandleGenerate_VerifyFailureDiagnostic(t *testing.T) {
 	if !out.Valid {
 		t.Fatalf("expected valid result, got diagnostics: %+v", out.Diagnostics)
 	}
-	if out.VerifyOK {
-		t.Errorf("expected verify_ok=false with no go on PATH, got true")
+	if out.VerifyOK == nil || *out.VerifyOK {
+		t.Errorf("expected verify_ok=false with no go on PATH, got %v", out.VerifyOK)
 	}
 	found := false
 	for _, d := range out.Diagnostics {
@@ -183,79 +130,13 @@ func TestHandleGenerate_VerifyFailureDiagnostic(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// tools.go — reportOverrides / decodeSpecMap / yamlToMap / scalar helpers
+// tools.go — helpers
 // ---------------------------------------------------------------------------
-
-// TestReportOverrides_EmptyConfig drives the empty-config early return of
-// reportOverrides: no reports and no diagnostics.
-func TestReportOverrides_EmptyConfig(t *testing.T) {
-	reports, diags := reportOverrides("", &ir.ProviderIR{})
-	if len(reports) != 0 || len(diags) != 0 {
-		t.Errorf("empty config: reports=%+v diags=%+v, want both empty", reports, diags)
-	}
-}
-
-// TestReportOverrides_Warnings drives the cfg.Warnings loop of reportOverrides:
-// a resource override with both schema and operation set produces a validation
-// warning that is surfaced as a diagnostic.
-func TestReportOverrides_Warnings(t *testing.T) {
-	cfg := "provider:\n  name: petstore\n  version: 1.0.0\nresource_overrides:\n  - operation: createPet\n    schema: pet\n    generate_resource: true\n"
-	reports, diags := reportOverrides(cfg, &ir.ProviderIR{})
-	if len(reports) != 1 {
-		t.Fatalf("expected 1 override report, got %+v", reports)
-	}
-	if len(diags) != 1 || diags[0].Severity != "warning" {
-		t.Errorf("expected 1 warning diagnostic, got %+v", diags)
-	}
-	if !strings.Contains(diags[0].Summary, "both schema") {
-		t.Errorf("warning %q does not mention the schema+operation collision", diags[0].Summary)
-	}
-}
-
-// TestDecodeSpecMap_TrailingContent drives the trailing-content rejection branch
-// of decodeSpecMap: a JSON document followed by a second value is rejected.
-func TestDecodeSpecMap_TrailingContent(t *testing.T) {
-	if _, err := decodeSpecMap([]byte("{} {}")); err == nil {
-		t.Fatal("expected an error for trailing JSON content")
-	}
-}
-
-// TestYAMLToMap_EmptyDoc drives the empty-document branch of yamlToMap.
-func TestYAMLToMap_EmptyDoc(t *testing.T) {
-	if _, err := yamlToMap([]byte("")); err == nil {
-		t.Fatal("expected an error for an empty YAML document")
-	}
-}
-
-// TestNodeToAny_AliasDefault drives the default branch of nodeToAny: a YAML
-// alias node is not a mapping/sequence/scalar, so it converts to nil.
-func TestNodeToAny_AliasDefault(t *testing.T) {
-	m, err := yamlToMap([]byte("a: &x 1\nb: *x\n"))
-	if err != nil {
-		t.Fatalf("yamlToMap: %v", err)
-	}
-	if v, ok := m["b"]; !ok || v != nil {
-		t.Errorf("alias value = %#v, want nil", m["b"])
-	}
-}
-
-// TestScalarToAny_DecodeError drives the decode-failure branch of scalarToAny: a
-// scalar whose tag does not match its value (!!int "abc") falls back to the raw
-// text instead of erroring.
-func TestScalarToAny_DecodeError(t *testing.T) {
-	m, err := yamlToMap([]byte("a: !!int abc\n"))
-	if err != nil {
-		t.Fatalf("yamlToMap: %v", err)
-	}
-	if v, ok := m["a"]; !ok || v != "abc" {
-		t.Errorf("bad-tag scalar = %#v, want raw text \"abc\"", m["a"])
-	}
-}
 
 // TestGenerateCollectOptions_SkipToggles drives the skip_tests/skip_docs/
 // skip_build branches of generateCollectOptions.
 func TestGenerateCollectOptions_SkipToggles(t *testing.T) {
-	opts := generateCollectOptions("provider:\n  name: petstore\n  version: 1.0.0\ngeneration:\n  skip_tests: true\n  skip_docs: true\n  skip_build: true\n")
+	opts := generateCollectOptions(&config.Config{Generation: config.GenerationConfig{SkipTests: true, SkipDocs: true, SkipBuild: true}})
 	if opts.IncludeTests {
 		t.Error("skip_tests: true must clear IncludeTests")
 	}
@@ -267,52 +148,6 @@ func TestGenerateCollectOptions_SkipToggles(t *testing.T) {
 	}
 	if opts.IncludeConfig {
 		t.Error("MCP generate must never emit the canonical generator.yaml (IncludeConfig=false)")
-	}
-}
-
-// TestStaleFilesInOutput_ErrorPaths drives the os.Stat error, not-a-directory,
-// and WalkDir error branches of staleFilesInOutput.
-func TestStaleFilesInOutput_ErrorPaths(t *testing.T) {
-	// Nonexistent output dir: empty slice, no error (nothing is stale yet).
-	stale, err := staleFilesInOutput(filepath.Join(t.TempDir(), "nope"), nil, false)
-	if err != nil || len(stale) != 0 {
-		t.Errorf("nonexistent dir: stale=%v err=%v, want empty and nil", stale, err)
-	}
-
-	// Output path is a regular file: not-a-directory error.
-	dir := t.TempDir()
-	fp := filepath.Join(dir, "afile")
-	if err := os.WriteFile(fp, []byte("x"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if _, err := staleFilesInOutput(fp, nil, false); err == nil || !strings.Contains(err.Error(), "not a directory") {
-		t.Errorf("file-as-dir: err=%v, want not-a-directory", err)
-	}
-
-	// A path whose parent component is a file: os.Stat fails with a non-IsNotExist
-	// error (ENOTDIR), which must be returned, not swallowed.
-	if _, err := staleFilesInOutput(filepath.Join(fp, "sub"), nil, false); err == nil {
-		t.Error("ENOTDIR path: expected an error")
-	}
-
-	// An unreadable subdirectory makes the walk fail.
-	if os.Geteuid() == 0 {
-		t.Skip("running as root; chmod 000 does not block reads")
-	}
-	dir2 := t.TempDir()
-	locked := filepath.Join(dir2, "locked")
-	if err := os.Mkdir(locked, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(locked, "x.go"), []byte("x"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if err := os.Chmod(locked, 0o000); err != nil {
-		t.Fatalf("chmod: %v", err)
-	}
-	defer os.Chmod(locked, 0o700) //nolint:errcheck,gosec // restore dir perms so t.TempDir cleanup can traverse it
-	if _, err := staleFilesInOutput(dir2, nil, false); err == nil {
-		t.Error("unreadable subdir: expected a walk error")
 	}
 }
 
@@ -430,7 +265,7 @@ paths:
 `
 
 // TestHandleSuggestResources_ConfigErrorPaths drives the normalizeConfig and
-// mergeConfigIntoSpec failure branches of HandleSuggestResources.
+// spec parse failure branches of HandleSuggestResources.
 func TestHandleSuggestResources_ConfigErrorPaths(t *testing.T) {
 	_, out, err := HandleSuggestResources(context.Background(), nil, SuggestResourcesArgs{Spec: shipStoreSpec, Config: "file:///nonexistent-eidos-config.yaml"})
 	if err != nil {
@@ -470,20 +305,19 @@ func TestHandleSuggestResources_ConfigWarnings(t *testing.T) {
 		t.Errorf("expected a schema+operation warning, got %+v", out.Diagnostics)
 	}
 
-	// A config that is not a file ref but fails to parse surfaces a warning and
-	// defaults use_put_as_create to true.
+	// A config that is not a file ref but fails to parse is an error.
 	_, out, err = HandleSuggestResources(context.Background(), nil, SuggestResourcesArgs{Spec: shipStoreSpec, Config: "not: [valid"})
 	if err != nil {
 		t.Fatalf("HandleSuggestResources error: %v", err)
 	}
 	found = false
 	for _, d := range out.Diagnostics {
-		if d.Severity == "warning" && strings.Contains(d.Summary, "could not parse config") {
+		if d.Severity == "error" && d.Summary == "Invalid generator.yaml config" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("expected a could-not-parse-config warning, got %+v", out.Diagnostics)
+		t.Errorf("expected an invalid-config error, got %+v", out.Diagnostics)
 	}
 }
 
@@ -526,29 +360,38 @@ func TestHandleSuggestResources_UpdateAndSort(t *testing.T) {
 // TestIsNearMissDelete_Branches drives every branch of isNearMissDelete directly.
 func TestIsNearMissDelete_Branches(t *testing.T) {
 	instance := "/things/{id}"
+	group := transformer.ResourceCRUD{Name: "thing", InstancePath: instance}
 	// Same path: only a delete-verb operationId qualifies.
-	if !isNearMissDelete(transformer.Operation{Path: instance, OperationID: "retireThing"}, instance) {
+	if !isNearMissDelete(transformer.Operation{Path: instance, OperationID: "retireThing"}, group) {
 		t.Error("same-path delete-verb op should qualify")
 	}
 	// Same path with a non-delete verb does not qualify.
-	if isNearMissDelete(transformer.Operation{Path: instance, OperationID: "getThing"}, instance) {
+	if isNearMissDelete(transformer.Operation{Path: instance, OperationID: "getThing"}, group) {
 		t.Error("same-path non-delete-verb op must not qualify")
 	}
 	// Unrelated path: rejected before the tail check.
-	if isNearMissDelete(transformer.Operation{Path: "/other", OperationID: "getThing"}, instance) {
+	if isNearMissDelete(transformer.Operation{Path: "/other", OperationID: "getThing"}, group) {
 		t.Error("unrelated path must not qualify")
 	}
 	// Multi-segment tail is not a clean verb.
-	if isNearMissDelete(transformer.Operation{Path: "/things/{id}/a/b", OperationID: "getThing"}, instance) {
+	if isNearMissDelete(transformer.Operation{Path: "/things/{id}/a/b", OperationID: "getThing"}, group) {
 		t.Error("multi-segment tail must not qualify")
 	}
 	// Parameterized tail is not a clean verb.
-	if isNearMissDelete(transformer.Operation{Path: "/things/{id}/{sub}", OperationID: "getThing"}, instance) {
+	if isNearMissDelete(transformer.Operation{Path: "/things/{id}/{sub}", OperationID: "getThing"}, group) {
 		t.Error("parameterized tail must not qualify")
 	}
 	// Trailing static verb segment qualifies.
-	if !isNearMissDelete(transformer.Operation{Path: "/things/{id}/scrap", OperationID: "getThing"}, instance) {
+	if !isNearMissDelete(transformer.Operation{Path: "/things/{id}/scrap", OperationID: "getThing"}, group) {
 		t.Error("trailing verb segment should qualify")
+	}
+	// A noun tail qualifies only when the operationId names the resource
+	// itself; otherwise the operation deletes something else.
+	if !isNearMissDelete(transformer.Operation{Path: "/things/{id}/retirement", OperationID: "retireThing"}, group) {
+		t.Error("a delete verb followed by the resource name should qualify")
+	}
+	if isNearMissDelete(transformer.Operation{Path: "/things/{id}/cargo", OperationID: "removeCargo"}, group) {
+		t.Error("an operation that deletes a sub-object must not qualify")
 	}
 }
 
@@ -558,25 +401,6 @@ func TestConsumedFromPreview_Nil(t *testing.T) {
 	if got := consumedFromPreview(nil); len(got) != 0 {
 		t.Errorf("nil preview: consumed=%v, want empty", got)
 	}
-}
-
-// ---------------------------------------------------------------------------
-// tool.go — normalizeSpec map-marshal and applyOperationFilters nil branches
-// ---------------------------------------------------------------------------
-
-// TestNormalizeSpec_MapMarshalError drives the json.Marshal failure branch of
-// normalizeSpec's map path: a map containing a non-serializable value with no
-// raw wire arguments to fall back on.
-func TestNormalizeSpec_MapMarshalError(t *testing.T) {
-	if _, err := normalizeSpec(context.Background(), map[string]any{"f": func() {}}, nil); err == nil {
-		t.Fatal("expected a marshal error for a func value in the spec map")
-	}
-}
-
-// TestApplyOperationFilters_NilConfig drives the nil-config early return of
-// applyOperationFilters.
-func TestApplyOperationFilters_NilConfig(t *testing.T) {
-	applyOperationFilters(nil, []string{"skip"}, []string{"include"}) // must not panic
 }
 
 // ---------------------------------------------------------------------------

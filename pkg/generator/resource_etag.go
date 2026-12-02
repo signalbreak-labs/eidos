@@ -107,7 +107,7 @@ func addConditionalErrorMapping(op *crudOperationPlan, code int, detail string) 
 		m[k] = v
 	}
 	if spec := strings.TrimSpace(m[code]); spec != "" {
-		detail += " (API: " + strings.ReplaceAll(spec, "%", "%%") + ")"
+		detail += " (API: " + spec + ")"
 	}
 	m[code] = detail
 	op.errorMappings = m
@@ -189,7 +189,7 @@ func conditionalHeaderStmts(op crudOperationPlan) []ast.Stmt {
 // attribute just applied to modelVar. For an update the body fallback is only
 // taken when it differs from the If-Match just sent, because a body-less
 // response leaves the prior state's (now stale) value in the model.
-func etagCaptureStmts(op crudOperationPlan, modelVar, bodyField string) []ast.Stmt {
+func etagCaptureStmts(op crudOperationPlan, modelVar, bodyField string, update bool) []ast.Stmt {
 	if !op.captureETag {
 		return nil
 	}
@@ -201,8 +201,7 @@ func etagCaptureStmts(op crudOperationPlan, modelVar, bodyField string) []ast.St
 			token.ASSIGN,
 		))
 	}
-	isUpdate := op.method == "PUT" || op.method == "PATCH"
-	if bodyField == "" || (isUpdate && !op.ifMatchParam) {
+	if bodyField == "" || (update && !op.ifMatchParam) {
 		return stmts
 	}
 	field := astgen.Selector(astgen.Ident(modelVar), bodyField)
@@ -214,7 +213,7 @@ func etagCaptureStmts(op crudOperationPlan, modelVar, bodyField string) []ast.St
 	if op.etagFromHeader {
 		cond = astgen.Binary(astgen.Equal(astgen.Ident(etagResultName), astgen.Lit("")), token.LAND, cond)
 	}
-	if isUpdate {
+	if update {
 		cond = astgen.Binary(cond, token.LAND, astgen.NotEqual(astgen.Call(astgen.Selector(field, "ValueString")), astgen.Ident(ifMatchParamVar)))
 	}
 	stmts = append(stmts, astgen.If(cond, astgen.AssignStmt(
@@ -235,27 +234,18 @@ func remoteHelperResults(op crudOperationPlan, existing ...*ast.Field) *ast.Fiel
 	return astgen.Results(fields...)
 }
 
-// remoteHelperParams returns the parameter list of a *Remote helper, adding
-// the ifMatch parameter before resp when the operation sends a stored ETag.
-func remoteHelperParams(op crudOperationPlan, modelParam string, modelType, respType ast.Expr) *ast.FieldList {
-	fields := []*ast.Field{
-		astgen.Field("ctx", astgen.QualExpr("context", "Context"), ""),
-		astgen.Field(modelParam, modelType, ""),
-	}
+// remoteHelperParams returns the parameter list of a *Remote helper: ctx, its
+// models, the ifMatch parameter when the operation sends a stored ETag, and the
+// framework response of the given type.
+func remoteHelperParams(op crudOperationPlan, models []*ast.Field, respType string) *ast.FieldList {
+	fields := make([]*ast.Field, 0, len(models)+3)
+	fields = append(fields, astgen.Field("ctx", astgen.QualExpr("context", "Context"), ""))
+	fields = append(fields, models...)
 	if op.ifMatchParam {
 		fields = append(fields, astgen.Field(ifMatchParamVar, astgen.Ident("string"), ""))
 	}
-	fields = append(fields, astgen.Field("resp", respType, ""))
+	fields = append(fields, astgen.Field("resp", astgen.StarExpr(astgen.QualExpr("resource", respType)), ""))
 	return astgen.Params(fields...)
-}
-
-// remoteHelperArgs returns the call arguments for a *Remote helper.
-func remoteHelperArgs(op crudOperationPlan, modelVar string) []ast.Expr {
-	args := []ast.Expr{astgen.Ident("ctx"), astgen.UnaryPtr(astgen.Ident(modelVar))}
-	if op.ifMatchParam {
-		args = append(args, astgen.Ident(ifMatchParamVar))
-	}
-	return append(args, astgen.Ident("resp"))
 }
 
 // privateETagReadStmts loads the stored ETag from req.Private into ifMatch.
@@ -290,13 +280,20 @@ func privateETagWriteStmts() []ast.Stmt {
 }
 
 // remoteCallStmt emits the call of a *Remote helper from its framework method.
-// existing names the helper's own results captured by the caller (readRemote's
-// removed); the etag result, when the operation captures one, is appended.
-// With no results to capture the call is a plain expression statement.
-func remoteCallStmt(op crudOperationPlan, method, modelVar string, existing []string) ast.Stmt {
-	call := astgen.Call(astgen.Selector(astgen.Ident("r"), method), remoteHelperArgs(op, modelVar)...)
-	lhs := make([]ast.Expr, 0, len(existing)+1)
-	for _, name := range existing {
+// models are the arguments between ctx and resp. results names the helper's
+// own results; the etag result, when the operation captures one, follows them.
+// With no results the call is a plain expression statement.
+func remoteCallStmt(op crudOperationPlan, method string, models []ast.Expr, results ...string) ast.Stmt {
+	args := make([]ast.Expr, 0, len(models)+3)
+	args = append(args, astgen.Ident("ctx"))
+	args = append(args, models...)
+	if op.ifMatchParam {
+		args = append(args, astgen.Ident(ifMatchParamVar))
+	}
+	args = append(args, astgen.Ident("resp"))
+	call := astgen.Call(astgen.Selector(astgen.Ident("r"), method), args...)
+	lhs := make([]ast.Expr, 0, len(results)+1)
+	for _, name := range results {
 		lhs = append(lhs, astgen.Ident(name))
 	}
 	if op.captureETag {

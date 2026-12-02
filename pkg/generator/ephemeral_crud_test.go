@@ -2,7 +2,9 @@ package generator
 
 import (
 	"bytes"
+	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +15,7 @@ import (
 
 // wiredEphemeralIR returns a wired ephemeral resource whose Open is a bodiless
 // POST /token with a `scope` query input and string/int result attributes. It
-// exercises the §4 ephemeral Open wiring: the generator reads the config,
+// exercises the ephemeral Open wiring: the generator reads the config,
 // issues the bodiless request through the generated client, decodes the JSON
 // response, and stores the result.
 func wiredEphemeralIR() ir.EphemeralResourceIR {
@@ -75,7 +77,7 @@ func sampleProviderWithEphemeralIR(er ir.EphemeralResourceIR) ir.ProviderIR {
 		Name:     "mycloud",
 		TypeName: "mycloud",
 		ClientIR: ir.ClientIR{
-			BaseURLTemplate: "https://api.mycloud.example.com/v1",
+			BaseURL: "https://api.mycloud.example.com/v1",
 		},
 		ConfigSchema: ir.ObjectSchemaIR{
 			Attributes: []ir.AttributeIR{
@@ -101,7 +103,10 @@ func ephemeralModuleFiles(t *testing.T, p ir.ProviderIR, cfg BuildConfig) []File
 	files = append(files, EphemeralFiles(p.EphemeralResources, clientImport)...)
 	files = append(files, ClientFiles(p)...)
 	if AnyEphemeralWired(p.EphemeralResources) {
-		files = append(files, JSONConvertFile(&p))
+		files = append(files, JSONConvertFiles(&p)...)
+	}
+	for _, helper := range usedHelperFiles(p) {
+		files = append(files, helper.file())
 	}
 	return files
 }
@@ -149,7 +154,7 @@ func TestWiredEphemeralOpen_Render(t *testing.T) {
 		// Decode the response and apply it to the model.
 		`applyJSONToModel(&config, data)`,
 		// Store the result.
-		`resp.Result.Set(ctx, &config)`,
+		`resp.Result.Set(ctx, &result)`,
 		// EphemeralResourceWithConfigure is asserted and the Configure method
 		// stores the client.
 		`EphemeralResourceWithConfigure`,
@@ -180,7 +185,7 @@ func TestWiredEphemeralOpen_Path_Render(t *testing.T) {
 		`reqPath := "/secrets/{name}"`,
 		`strings.ReplaceAll(reqPath, "{name}", url.PathEscape(`,
 		`e.client.NewRequest(ctx, http.MethodGet, reqPath, nil)`,
-		`resp.Result.Set(ctx, &config)`,
+		`resp.Result.Set(ctx, &result)`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated wired Open (path) body missing %q\n--- body ---\n%s", want, got)
@@ -277,8 +282,8 @@ func TestWiredEphemeralOpen_Body_Render(t *testing.T) {
 	got := buf.String()
 
 	for _, want := range []string{
-		// The merged config model is encoded as the JSON request body.
-		`body, err := modelToJSONMap(&config)`,
+		// The configuration is encoded as the JSON request body.
+		`body, err := requestBody(config, "scope", "ttl")`,
 		`json.Marshal(body)`,
 		`bytes.NewReader(payload)`,
 		// The body travels through the generated client request.
@@ -287,7 +292,7 @@ func TestWiredEphemeralOpen_Body_Render(t *testing.T) {
 		`httpReq.Header.Set("Content-Type", "application/json")`,
 		// Decode the response and store the result.
 		`applyJSONToModel(&config, data)`,
-		`resp.Result.Set(ctx, &config)`,
+		`resp.Result.Set(ctx, &result)`,
 		// bytes is imported for the body reader.
 		`"bytes"`,
 	} {
@@ -337,13 +342,8 @@ func TestPlanEphemeralWiring(t *testing.T) {
 		if !plan.wired {
 			t.Fatalf("plan.wired = false, want true")
 		}
-		// No path placeholder and a string query parameter: neither strings nor
-		// strconv is referenced.
-		if plan.needsStrings {
-			t.Fatalf("plan.needsStrings = true, want false (no path placeholders)")
-		}
-		if plan.needsStrconv {
-			t.Fatalf("plan.needsStrconv = true, want false (string param)")
+		if plan.open.needsStrconv() {
+			t.Fatalf("needsStrconv() = true, want false (string param)")
 		}
 	})
 
@@ -352,8 +352,8 @@ func TestPlanEphemeralWiring(t *testing.T) {
 		if !plan.wired {
 			t.Fatalf("plan.wired = false, want true")
 		}
-		if !plan.needsStrings {
-			t.Fatalf("plan.needsStrings = false, want true (path placeholder)")
+		if len(plan.open.subs) != 1 {
+			t.Fatalf("plan.open.subs = %v, want one path placeholder", plan.open.subs)
 		}
 	})
 
@@ -366,9 +366,6 @@ func TestPlanEphemeralWiring(t *testing.T) {
 		}
 		if !plan.open.hasBody {
 			t.Fatalf("plan.open.hasBody = false, want true")
-		}
-		if !plan.needsJSONBody {
-			t.Fatalf("plan.needsJSONBody = false, want true")
 		}
 	})
 
@@ -398,14 +395,14 @@ func TestPlanEphemeralWiring(t *testing.T) {
 	})
 }
 
-// TestUnwiredEphemeralDiagnostics verifies the generation-time fail-loud
+// TestUnwiredDiagnostics_Ephemeral verifies the generation-time fail-loud
 // warning: wired ephemerals stay silent, and each unwired condition produces a
 // Warning naming the ephemeral resource and the rejected condition.
-func TestUnwiredEphemeralDiagnostics(t *testing.T) {
-	if diags := UnwiredEphemeralDiagnostics([]ir.EphemeralResourceIR{wiredEphemeralIR()}); len(diags) != 0 {
+func TestUnwiredDiagnostics_Ephemeral(t *testing.T) {
+	if diags := UnwiredDiagnostics(ir.ProviderIR{EphemeralResources: []ir.EphemeralResourceIR{wiredEphemeralIR()}}); len(diags) != 0 {
 		t.Fatalf("wired ephemeral emitted %d diagnostics, want none: %v", len(diags), diags)
 	}
-	if diags := UnwiredEphemeralDiagnostics([]ir.EphemeralResourceIR{wiredEphemeralIRWithBody()}); len(diags) != 0 {
+	if diags := UnwiredDiagnostics(ir.ProviderIR{EphemeralResources: []ir.EphemeralResourceIR{wiredEphemeralIRWithBody()}}); len(diags) != 0 {
 		t.Fatalf("body-wired ephemeral emitted %d diagnostics, want none: %v", len(diags), diags)
 	}
 
@@ -417,19 +414,19 @@ func TestUnwiredEphemeralDiagnostics(t *testing.T) {
 		{
 			name:   "no result attributes",
 			mutate: func(er *ir.EphemeralResourceIR) { er.ResultSchema = ir.ObjectSchemaIR{} },
-			detail: "no attributes",
+			detail: "what its response contains",
 		},
 		{
 			name:   "no open mapping",
 			mutate: func(er *ir.EphemeralResourceIR) { er.OpenMapping = ir.OperationMappingIR{} },
-			detail: "no resolvable Open operation mapping",
+			detail: "it has no operation to call",
 		},
 		{
 			name: "formData body",
 			mutate: func(er *ir.EphemeralResourceIR) {
 				er.OpenMapping.FormDataParams = []ir.ParamIR{{Name: "grant_type", In: "formData", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}}}
 			},
-			detail: "formData",
+			detail: "form data",
 		},
 		{
 			name: "non-JSON body media type",
@@ -437,14 +434,14 @@ func TestUnwiredEphemeralDiagnostics(t *testing.T) {
 				er.OpenMapping.BodySchema = &ir.SchemaIR{}
 				er.OpenMapping.MediaType = "application/xml"
 			},
-			detail: `media type "application/xml" is not JSON`,
+			detail: "its request body is application/xml",
 		},
 		{
 			name: "unresolvable path placeholder",
 			mutate: func(er *ir.EphemeralResourceIR) {
 				er.OpenMapping.PathTemplate = "/tokens/{account}/create"
 			},
-			detail: "path placeholder {account}",
+			detail: `path parameter "account"`,
 		},
 		{
 			name: "unresolvable required query parameter",
@@ -458,14 +455,14 @@ func TestUnwiredEphemeralDiagnostics(t *testing.T) {
 			mutate: func(er *ir.EphemeralResourceIR) {
 				er.ConfigSchema.Attributes = append(er.ConfigSchema.Attributes, ir.AttributeIR{Name: "tenant", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}})
 			},
-			detail: `required config attribute "tenant"`,
+			detail: `required argument "tenant"`,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			er := wiredEphemeralIR()
 			tc.mutate(&er)
-			diags := UnwiredEphemeralDiagnostics([]ir.EphemeralResourceIR{er})
+			diags := UnwiredDiagnostics(ir.ProviderIR{EphemeralResources: []ir.EphemeralResourceIR{er}})
 			if len(diags) != 1 {
 				t.Fatalf("unwired ephemeral emitted %d diagnostics, want 1: %v", len(diags), diags)
 			}
@@ -499,200 +496,10 @@ func TestAnyEphemeralWired(t *testing.T) {
 	}
 }
 
-// wiredEphemeralIRWithLifecycle returns a wired ephemeral resource whose Open
-// path carries a {name} placeholder and whose Renew (POST
-// /secrets/{name}/renew) and Close (DELETE /secrets/{name}) mappings resolve
-// against the same config attribute. It exercises the F2 lifecycle wiring:
-// Open stashes the parameter value in ephemeral private state, and the
-// Renew/Close bodies read it back (their requests carry no config).
-func wiredEphemeralIRWithLifecycle() ir.EphemeralResourceIR {
-	er := wiredEphemeralIRWithPath()
-	er.HasRenew = true
-	er.RenewMapping = &ir.OperationMappingIR{
-		Method:       "POST",
-		PathTemplate: "/secrets/{name}/renew",
-		SuccessCodes: []int{200},
-	}
-	er.HasClose = true
-	er.CloseMapping = &ir.OperationMappingIR{
-		Method:       "DELETE",
-		PathTemplate: "/secrets/{name}",
-		SuccessCodes: []int{204},
-	}
-	return er
-}
-
-// TestWiredEphemeralRenew_Render asserts Open stashes the lifecycle parameter
-// in private state and the Renew body reads it back to call the renew
-// endpoint — and carries no scaffold marker.
-func TestWiredEphemeralRenew_Render(t *testing.T) {
-	er := wiredEphemeralIRWithLifecycle()
-
-	file := EphemeralFile(er, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	for _, want := range []string{
-		// Open stashes the parameter value after the response decode.
-		`resp.Private.SetKey(ctx, "eidos.param.Name", []byte(config.Name.ValueString()))`,
-		// Renew reads it back and rebuilds the renew path.
-		`req.Private.GetKey(ctx, "eidos.param.Name")`,
-		`reqPath := "/secrets/{name}/renew"`,
-		`strings.ReplaceAll(reqPath, "{name}", url.PathEscape(string(nameBytes)))`,
-		`e.client.NewRequest(ctx, http.MethodPost, reqPath, nil)`,
-		`e.client.Do(httpReq)`,
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated wired Renew body missing %q\n--- body ---\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "Renew is not wired to a remote API endpoint") {
-		t.Errorf("wired ephemeral Renew must not carry scaffold marker\n--- body ---\n%s", got)
-	}
-}
-
-// TestWiredEphemeralClose_Render asserts the Close body reads the stashed
-// parameter back and calls the close endpoint — and carries no scaffold
-// marker.
-func TestWiredEphemeralClose_Render(t *testing.T) {
-	er := wiredEphemeralIRWithLifecycle()
-
-	file := EphemeralFile(er, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	for _, want := range []string{
-		`req.Private.GetKey(ctx, "eidos.param.Name")`,
-		`reqPath := "/secrets/{name}"`,
-		`strings.ReplaceAll(reqPath, "{name}", url.PathEscape(string(nameBytes)))`,
-		`e.client.NewRequest(ctx, http.MethodDelete, reqPath, nil)`,
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated wired Close body missing %q\n--- body ---\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "Close is not wired to a remote API endpoint") {
-		t.Errorf("wired ephemeral Close must not carry scaffold marker\n--- body ---\n%s", got)
-	}
-}
-
-// TestWiredEphemeralLifecycle_DedupsSharedField asserts the H-5 fix: when one
-// config field backs both a path placeholder and a query/header/cookie param in
-// a Renew/Close mapping, the private-state read is emitted once. Before the fix
-// the same `<field>Bytes, diags := req.Private.GetKey(...)` was emitted twice,
-// a redeclaration compile error.
-func TestWiredEphemeralLifecycle_DedupsSharedField(t *testing.T) {
-	er := wiredEphemeralIRWithPath()
-	er.HasRenew = true
-	er.RenewMapping = &ir.OperationMappingIR{
-		Method:       "POST",
-		PathTemplate: "/secrets/{name}/renew",
-		SuccessCodes: []int{200},
-		// The same "name" field also travels as a query parameter.
-		QueryParams: []ir.ParamIR{{Name: "name", In: "query", Schema: ir.SchemaIR{Type: ir.TypeString}}},
-	}
-	er.HasClose = true
-	er.CloseMapping = &ir.OperationMappingIR{
-		Method:       "DELETE",
-		PathTemplate: "/secrets/{name}",
-		SuccessCodes: []int{204},
-		QueryParams:  []ir.ParamIR{{Name: "name", In: "query", Schema: ir.SchemaIR{Type: ir.TypeString}}},
-	}
-
-	file := EphemeralFile(er, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	// The read-back must appear exactly once per lifecycle body (the path
-	// substitution and the query param share the field). Two bodies (Renew and
-	// Close) each declare their own variable, so the whole-file count is 2; the
-	// H-5 bug emitted the read twice *within* a single body (4 total).
-	marker := "nameBytes, diags := req.Private.GetKey(ctx, \"eidos.param.Name\")"
-	if n := strings.Count(got, marker); n != 2 {
-		t.Errorf("lifecycle bodies emit the private-state read %d times, want 2 (one per Renew/Close body; H-5 redeclaration)\n--- body ---\n%s", n, got)
-	}
-	// Each body must contain exactly one declaration — the redeclaration bug
-	// put two in the same function. Slice each method from its signature to the
-	// next method signature so the two bodies are counted independently.
-	funcs := []string{"func (e *SecretEphemeralResource) Renew", "func (e *SecretEphemeralResource) Close"}
-	for i, method := range funcs {
-		start := strings.Index(got, method)
-		if start < 0 {
-			t.Fatalf("generated code missing %s", method)
-		}
-		end := len(got)
-		if i+1 < len(funcs) {
-			if next := strings.Index(got[start+len(method):], funcs[i+1]); next >= 0 {
-				end = start + len(method) + next
-			}
-		}
-		body := got[start:end]
-		if n := strings.Count(body, marker); n != 1 {
-			t.Errorf("%s body emits the private-state read %d times, want 1 (H-5 redeclaration)\n--- body ---\n%s", method, n, body)
-		}
-	}
-	// The query param still travels on the request.
-	if !strings.Contains(got, `query.Set("name", string(nameBytes))`) {
-		t.Errorf("generated lifecycle body missing query.Set for the shared field\n--- body ---\n%s", got)
-	}
-}
-
-// TestWiredEphemeralLifecycle_SharedField_Compiles generates a full provider
-// module with a wired ephemeral resource whose Renew/Close share one field
-// between a path placeholder and a query param, and compiles it — proving the
-// deduped private-state reads are syntactically valid (H-5).
-func TestWiredEphemeralLifecycle_SharedField_Compiles(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping network-bound compile test in -short mode")
-	}
-	er := wiredEphemeralIRWithPath()
-	er.HasRenew = true
-	er.RenewMapping = &ir.OperationMappingIR{
-		Method:       "POST",
-		PathTemplate: "/secrets/{name}/renew",
-		SuccessCodes: []int{200},
-		QueryParams:  []ir.ParamIR{{Name: "name", In: "query", Schema: ir.SchemaIR{Type: ir.TypeString}}},
-	}
-	er.HasClose = true
-	er.CloseMapping = &ir.OperationMappingIR{
-		Method:       "DELETE",
-		PathTemplate: "/secrets/{name}",
-		SuccessCodes: []int{204},
-		QueryParams:  []ir.ParamIR{{Name: "name", In: "query", Schema: ir.SchemaIR{Type: ir.TypeString}}},
-	}
-	p := sampleProviderWithEphemeralIR(er)
-	tmp := generateWiredEphemeralModule(t, p)
-
-	ctx, cancel := contextWithTimeout(t, 5*time.Minute)
-	defer cancel()
-
-	tidyCmd := exec.CommandContext(ctx, "go", "mod", "tidy")
-	tidyCmd.Dir = tmp
-	if out, err := tidyCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go mod tidy failed: %v\n%s", err, out)
-	}
-	buildCmd := exec.CommandContext(ctx, "go", "build", "./...")
-	buildCmd.Dir = tmp
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build ./... failed for shared-field ephemeral lifecycle: %v\n%s", err, out)
-	}
-}
-
-// TestEphemeralLifecycleQueryParamsNoPathNoStrings asserts the M-12 fix: an
+// TestEphemeralLifecycleQueryParamsNoPathNoStrings asserts that an
 // ephemeral whose Renew/Close carry query/header/cookie parameters but no path
-// placeholders must not set needsStrings/needsURL (strings.ReplaceAll and
-// url.PathEscape are referenced only by path substitution). Before the fix the
-// presence of any lifecycle private param forced both imports unused, and the
-// generated ephemeral file failed to compile.
+// placeholders must not import strings or net/url, which only path substitution uses: the
+// generated file would not compile.
 func TestEphemeralLifecycleQueryParamsNoPathNoStrings(t *testing.T) {
 	er := wiredEphemeralIR()
 	scope := []ir.ParamIR{{Name: "scope", In: "query", Schema: ir.SchemaIR{Type: ir.TypeString}}}
@@ -717,14 +524,8 @@ func TestEphemeralLifecycleQueryParamsNoPathNoStrings(t *testing.T) {
 	if plan.renew == nil || plan.close == nil {
 		t.Fatalf("renew/close must resolve: renew=%v close=%v", plan.renew != nil, plan.close != nil)
 	}
-	if len(plan.privateParams) == 0 {
-		t.Fatalf("expected lifecycle private params (query scope), got none")
-	}
-	if plan.needsStrings {
-		t.Fatalf("plan.needsStrings = true, want false (query params never reference strings)")
-	}
-	if plan.needsURL {
-		t.Fatalf("plan.needsURL = true, want false (no path placeholders)")
+	if got := plan.savedAttributes(); !slices.Equal(got, []string{"scope"}) {
+		t.Fatalf("savedAttributes() = %v, want scope", got)
 	}
 
 	file := EphemeralFile(er, testClientImport)
@@ -734,8 +535,8 @@ func TestEphemeralLifecycleQueryParamsNoPathNoStrings(t *testing.T) {
 	}
 	got := buf.String()
 	for _, banned := range []string{
-		`strings.ReplaceAll`, // no path substitution in a placeholder-free lifecycle
-		`url.PathEscape`,
+		`"strings"`,
+		`"net/url"`,
 	} {
 		if strings.Contains(got, banned) {
 			t.Errorf("placeholder-free lifecycle body must not contain %q\n--- body ---\n%s", banned, got)
@@ -743,56 +544,54 @@ func TestEphemeralLifecycleQueryParamsNoPathNoStrings(t *testing.T) {
 	}
 }
 
-// TestWiredEphemeralRenewClose_Render_Scaffolded asserts the counterpart: a
-// lifecycle mapping that does not resolve (request body present) keeps the
-// honest scaffold Renew/Close bodies even when Open is wired, and Open stashes
-// nothing.
-func TestWiredEphemeralRenewClose_Render_Scaffolded(t *testing.T) {
+// TestEphemeralLifecycle_NotWired checks that a type does not implement Renew
+// or Close when it cannot send the request, or when Open is a scaffold:
+// Terraform calls them after every successful Open.
+func TestEphemeralLifecycle_NotWired(t *testing.T) {
+	unusable := &ir.OperationMappingIR{Method: "POST", PathTemplate: "/secrets/{name}/renew", BodySchema: &ir.SchemaIR{}}
+	usable := &ir.OperationMappingIR{Method: "DELETE", PathTemplate: "/secrets/{name}"}
+
 	er := wiredEphemeralIRWithPath()
-	er.HasRenew = true
-	er.RenewMapping = &ir.OperationMappingIR{
-		Method:       "POST",
-		PathTemplate: "/secrets/{name}/renew",
-		BodySchema:   &ir.SchemaIR{Type: ir.TypeString},
+	er.HasRenew, er.RenewMapping = true, unusable
+	er.HasClose, er.CloseMapping = true, usable
+	got := renderDocs(t, EphemeralFile(er, testClientImport))
+	if strings.Contains(got, "WithRenew") || strings.Contains(got, ") Renew(") ||
+		!strings.Contains(got, "WithClose") || !strings.Contains(got, ") Close(") {
+		t.Errorf("only Close can be sent, but the file is:\n%s", got)
 	}
 
-	file := EphemeralFile(er, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	if !strings.Contains(got, "Renew is not wired to a remote API endpoint") {
-		t.Errorf("unresolvable Renew mapping must keep the scaffold marker\n--- body ---\n%s", got)
-	}
-	if strings.Contains(got, "resp.Private.SetKey") {
-		t.Errorf("Open must not stash private params when no lifecycle mapping is wired\n--- body ---\n%s", got)
+	er.OpenMapping = ir.OperationMappingIR{}
+	got = renderDocs(t, EphemeralFile(er, testClientImport))
+	if strings.Contains(got, "Renew") || strings.Contains(got, "Close") {
+		t.Errorf("Open is a scaffold, but the file is:\n%s", got)
 	}
 }
 
-// TestWiredEphemeralLifecycle_Compiles generates a full provider module with a
-// wired ephemeral resource including Renew/Close and compiles it, proving the
-// private-state stash/read-back and the lifecycle request builders are
-// syntactically valid.
-func TestWiredEphemeralLifecycle_Compiles(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping network-bound compile test in -short mode")
-	}
-	p := sampleProviderWithEphemeralIR(wiredEphemeralIRWithLifecycle())
-	tmp := generateWiredEphemeralModule(t, p)
-
-	ctx, cancel := contextWithTimeout(t, 5*time.Minute)
-	defer cancel()
-
-	tidyCmd := exec.CommandContext(ctx, "go", "mod", "tidy")
-	tidyCmd.Dir = tmp
-	if out, err := tidyCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go mod tidy failed: %v\n%s", err, out)
-	}
-	buildCmd := exec.CommandContext(ctx, "go", "build", "./...")
-	buildCmd.Dir = tmp
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build ./... failed for wired ephemeral lifecycle: %v\n%s", err, out)
+// TestFindExpiry checks which attributes say when an ephemeral resource
+// expires.
+func TestFindExpiry(t *testing.T) {
+	str, integer, number := ir.SchemaIR{Type: ir.TypeString}, ir.SchemaIR{Type: ir.TypeInt}, ir.SchemaIR{Type: ir.TypeFloat}
+	for name, test := range map[string]struct {
+		attrs []ir.AttributeIR
+		want  string
+	}{
+		"seconds":               {[]ir.AttributeIR{{Name: "expires_in", WireName: "expiresIn", Schema: integer}}, "expiresIn true"},
+		"seconds beat a time":   {[]ir.AttributeIR{{Name: "expires_at", Schema: str}, {Name: "ttl", Schema: number}}, "ttl true"},
+		"time":                  {[]ir.AttributeIR{{Name: "expiration", Schema: str}}, "expiration false"},
+		"Unix time":             {[]ir.AttributeIR{{Name: "expires_at", Schema: integer}}, "expires_at false"},
+		"in seconds":            {[]ir.AttributeIR{{Name: "ttl", Description: "In seconds, at most 24 hours.", Schema: integer}}, "ttl true"},
+		"in minutes":            {[]ir.AttributeIR{{Name: "ttl", Description: "Validity in minutes.", Schema: integer}}, ""},
+		"in milliseconds":       {[]ir.AttributeIR{{Name: "expires_in", Description: "Milliseconds until it expires", Schema: integer}}, ""},
+		"duration as text":      {[]ir.AttributeIR{{Name: "ttl", Schema: str}}, ""},
+		"date":                  {[]ir.AttributeIR{{Name: "expires_on", Schema: ir.SchemaIR{Type: ir.TypeString, Format: "date"}}}, ""},
+		"expiry of other thing": {[]ir.AttributeIR{{Name: "refresh_token_expires_in", Schema: integer}}, ""},
+	} {
+		got := ""
+		if expiry := findExpiry(test.attrs); expiry != nil {
+			got = fmt.Sprint(expiry.property, " ", expiry.seconds)
+		}
+		if got != test.want {
+			t.Errorf("%s: %q, want %q", name, got, test.want)
+		}
 	}
 }

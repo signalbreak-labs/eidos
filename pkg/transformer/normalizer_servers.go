@@ -50,10 +50,15 @@ func NormalizeOperationServers(global, pathItem, operation []Server) []ir.Server
 	return out
 }
 
+// ServersFromParser converts parser-level servers to IR.
+func ServersFromParser(servers []parser.Server) []ir.ServerIR {
+	return NormalizeOperationServers(parserServersToTransformer(servers), nil, nil)
+}
+
 // parserServersToTransformer converts parser-level servers (whose variables are
 // pointer values and which carry source locations) into the transformer's
 // version-agnostic Server form. The nil-vs-empty distinction is preserved so
-// NormalizeOperationServers can honor an explicit empty override (M-15).
+// NormalizeOperationServers can honor an explicit empty override.
 func parserServersToTransformer(servers []parser.Server) []Server {
 	if servers == nil {
 		return nil

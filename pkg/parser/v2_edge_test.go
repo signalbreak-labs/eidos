@@ -398,8 +398,8 @@ func TestConvertV2Edge_CollectionFormat(t *testing.T) {
 		if want.style != "" && p.Style != want.style {
 			t.Errorf("%s style = %q, want %q", p.Name, p.Style, want.style)
 		}
-		if want.style != "" && p.Explode != want.explode {
-			t.Errorf("%s explode = %v, want %v", p.Name, p.Explode, want.explode)
+		if want.style != "" && explodes(&p) != want.explode {
+			t.Errorf("%s explode = %v, want %v", p.Name, explodes(&p), want.explode)
 		}
 		if want.ext != "" {
 			if p.Extensions == nil || p.Extensions["x-collectionFormat"] != want.ext {
@@ -409,7 +409,7 @@ func TestConvertV2Edge_CollectionFormat(t *testing.T) {
 	}
 	// csv in path → simple.
 	pathOp := spec.Paths["/pets/{id}"].Get
-	if len(pathOp.Parameters) != 1 || pathOp.Parameters[0].Style != "simple" || pathOp.Parameters[0].Explode {
+	if len(pathOp.Parameters) != 1 || pathOp.Parameters[0].Style != "simple" || explodes(&pathOp.Parameters[0]) {
 		t.Errorf("path csv param = %+v, want simple non-explode", pathOp.Parameters)
 	}
 }
@@ -487,7 +487,7 @@ func TestConvertV2Edge_SchemaMetadata(t *testing.T) {
 	if len(pet.Enum) != 3 {
 		t.Errorf("pet enum = %v", pet.Enum)
 	}
-	if pet.MultipleOf == nil || *pet.MultipleOf != 0.5 || pet.Maximum == nil || *pet.Maximum != 10 || pet.Minimum == nil || *pet.Minimum != 0 {
+	if pet.MultipleOf == nil || *pet.MultipleOf != "0.5" || pet.Maximum == nil || *pet.Maximum != "10" || pet.Minimum == nil || *pet.Minimum != "0" {
 		t.Errorf("pet numeric bounds = %v/%v/%v", pet.MultipleOf, pet.Maximum, pet.Minimum)
 	}
 	if pet.Properties["owner"] == nil || pet.Properties["owner"].Ref != "#/definitions/Owner" {
@@ -505,13 +505,13 @@ func TestConvertV2Edge_SchemaMetadata(t *testing.T) {
 // and wrong-scalar additionalProperties forms.
 func TestConvertV2Edge_AdditionalPropertiesShapes(t *testing.T) {
 	spec := loadV2EdgeSpec(t)
-	if ap, ok := spec.Components.Schemas["Extra"].AdditionalProperties.(string); !ok || ap != "#/definitions/Owner" {
-		t.Errorf("Extra additionalProperties = %#v, want string ref", spec.Components.Schemas["Extra"].AdditionalProperties)
+	if ap, ok := spec.Components.Schemas["Extra"].AdditionalProperties.(*Schema); !ok || ap.Ref != "#/definitions/Owner" {
+		t.Errorf("Extra additionalProperties = %#v, want a reference schema", spec.Components.Schemas["Extra"].AdditionalProperties)
 	}
 	if b, ok := spec.Components.Schemas["BoolProps"].AdditionalProperties.(bool); !ok || !b {
 		t.Errorf("BoolProps additionalProperties = %#v, want true", spec.Components.Schemas["BoolProps"].AdditionalProperties)
 	}
-	if v := spec.Components.Schemas["BadProps"].AdditionalProperties; v != float64(5) {
+	if v := spec.Components.Schemas["BadProps"].AdditionalProperties; v != int64(5) {
 		t.Errorf("BadProps should warn and store raw scalar, got %T(%v)", v, v)
 	}
 }

@@ -16,7 +16,10 @@ permissions:
 
 jobs:
   auto-merge:
-    if: github.actor == 'dependabot[bot]'
+    # Check the PR author, not only the actor: github.actor is whoever
+    # triggered this event. Requiring both also skips a Dependabot PR after
+    # someone else pushes to its branch.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Get GitHub App token

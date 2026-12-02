@@ -3,14 +3,18 @@ package provider
 import "context"
 import (
 	"github.com/hashicorp/terraform-plugin-framework/action"
+	attr "github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	diag "github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/function"
 	"github.com/hashicorp/terraform-plugin-framework/list"
+	path "github.com/hashicorp/terraform-plugin-framework/path"
 	tfframeworkprovider "github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	types "github.com/hashicorp/terraform-plugin-framework/types"
+	tflog "github.com/hashicorp/terraform-plugin-log/tflog"
 	client "github.com/mycloud/terraform-provider-mycloud/internal/client"
 )
 
@@ -23,6 +27,7 @@ var _ tfframeworkprovider.ProviderWithActions = (*mycloudProvider)(nil)
 // mycloudProvider is the generated Terraform provider implementation.
 type mycloudProvider struct {
 	configured bool
+	version    string
 }
 
 // mycloudProviderModel describes the provider-level configuration shape.
@@ -38,14 +43,17 @@ type mycloudProviderModel struct {
 	TlsSkipVerify             types.Bool   `tfsdk:"tls_skip_verify"`
 }
 
-// New returns a new instance of the generated provider.
-func New() tfframeworkprovider.Provider {
-	return &mycloudProvider{}
+// New returns a constructor of the generated provider, which reports the given version.
+func New(version string) func() tfframeworkprovider.Provider {
+	return func() tfframeworkprovider.Provider {
+		return &mycloudProvider{version: version}
+	}
 }
 
-// Metadata returns the provider type name.
+// Metadata returns the provider type name and version.
 func (p *mycloudProvider) Metadata(_ context.Context, _ tfframeworkprovider.MetadataRequest, resp *tfframeworkprovider.MetadataResponse) {
 	resp.TypeName = "mycloud"
+	resp.Version = p.version
 }
 
 // Schema returns the provider configuration schema.
@@ -61,45 +69,84 @@ func (p *mycloudProvider) Configure(ctx context.Context, req tfframeworkprovider
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	opts := []client.ClientOption{}
-	if !config.Endpoint.IsNull() && !config.Endpoint.IsUnknown() {
+	requireKnown(&resp.Diagnostics, "endpoint", config.Endpoint)
+	requireKnown(&resp.Diagnostics, "bearer_token", config.BearerToken)
+	requireKnown(&resp.Diagnostics, "log_file", config.LogFile)
+	requireKnown(&resp.Diagnostics, "log_capture_request_headers", config.LogCaptureRequestHeaders)
+	requireKnown(&resp.Diagnostics, "log_capture_request_body", config.LogCaptureRequestBody)
+	requireKnown(&resp.Diagnostics, "log_capture_response_headers", config.LogCaptureResponseHeaders)
+	requireKnown(&resp.Diagnostics, "log_capture_response_body", config.LogCaptureResponseBody)
+	requireKnown(&resp.Diagnostics, "log_max_body_bytes", config.LogMaxBodyBytes)
+	requireKnown(&resp.Diagnostics, "tls_skip_verify", config.TlsSkipVerify)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	opts := []client.ClientOption{client.WithUserAgent("terraform-provider-mycloud/" + p.version), client.WithTrace(traceRequest)}
+	if !config.Endpoint.IsNull() {
+		if err := client.ValidateBaseURL(config.Endpoint.ValueString()); err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("endpoint"), "Invalid endpoint", err.Error())
+			return
+		}
 		opts = append(opts, client.WithBaseURL(config.Endpoint.ValueString()))
 	}
-	if !config.BearerToken.IsNull() && !config.BearerToken.IsUnknown() {
+	if !config.BearerToken.IsNull() {
 		opts = append(opts, client.WithSchemeInterceptor("bearerAuth", client.BearerAuth(config.BearerToken.ValueString())))
 	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	opts = append(opts, client.WithDefaultSecurity([]string{"bearerAuth"}))
 	loggingConfig := client.LoggingConfig{}
-	if !config.LogFile.IsNull() && !config.LogFile.IsUnknown() {
+	if !config.LogFile.IsNull() {
 		loggingConfig.LogFile = config.LogFile.ValueString()
 	}
-	if !config.LogCaptureRequestHeaders.IsNull() && !config.LogCaptureRequestHeaders.IsUnknown() {
+	if !config.LogCaptureRequestHeaders.IsNull() {
 		loggingConfig.CaptureRequestHeaders = config.LogCaptureRequestHeaders.ValueBool()
 	}
-	if !config.LogCaptureRequestBody.IsNull() && !config.LogCaptureRequestBody.IsUnknown() {
+	if !config.LogCaptureRequestBody.IsNull() {
 		loggingConfig.CaptureRequestBody = config.LogCaptureRequestBody.ValueBool()
 	}
-	if !config.LogCaptureResponseHeaders.IsNull() && !config.LogCaptureResponseHeaders.IsUnknown() {
+	if !config.LogCaptureResponseHeaders.IsNull() {
 		loggingConfig.CaptureResponseHeaders = config.LogCaptureResponseHeaders.ValueBool()
 	}
-	if !config.LogCaptureResponseBody.IsNull() && !config.LogCaptureResponseBody.IsUnknown() {
+	if !config.LogCaptureResponseBody.IsNull() {
 		loggingConfig.CaptureResponseBody = config.LogCaptureResponseBody.ValueBool()
 	}
-	if !config.LogMaxBodyBytes.IsNull() && !config.LogMaxBodyBytes.IsUnknown() {
+	if !config.LogMaxBodyBytes.IsNull() {
 		loggingConfig.MaxBodyBytes = int(config.LogMaxBodyBytes.ValueInt64())
 	}
 	if loggingConfig.LogFile != "" {
 		opts = append(opts, client.WithLogging(loggingConfig))
 	}
-	if !config.TlsSkipVerify.IsNull() && !config.TlsSkipVerify.IsUnknown() && config.TlsSkipVerify.ValueBool() {
+	if config.TlsSkipVerify.ValueBool() {
 		opts = append(opts, client.WithTLSSkipVerify(true))
 	}
 	c := client.New(opts...)
+	if !c.DefaultSecuritySatisfied() {
+		resp.Diagnostics.AddWarning("Missing API credentials", "The API requires credentials for most requests, but they are not configured, so requests may be refused. Set bearer_token.")
+	}
 	resp.DataSourceData = c
 	resp.ResourceData = c
 	resp.EphemeralResourceData = c
 	resp.ActionData = c
 	resp.ListResourceData = c
 	p.configured = true
+}
+
+// requireKnown reports an error when a configuration value is unknown. Ignoring it instead would silently send requests to the default endpoint or without credentials.
+func requireKnown(diags *diag.Diagnostics, name string, value attr.Value) {
+	if value.IsUnknown() {
+		diags.AddAttributeError(path.Root(name), "Unknown provider configuration value", "The provider cannot be configured because the value of its "+name+" argument is not known yet. It may depend on a resource that has not been applied: apply that first (for example with -target), or set the argument to a value that does not depend on it.")
+	}
+}
+
+// traceRequest logs an attempt to send an API request for TF_LOG=DEBUG. Headers and bodies are left out, and the URL has its credentials and query values removed.
+func traceRequest(ctx context.Context, t client.RequestTrace) {
+	fields := map[string]any{"method": t.Method, "url": t.URL, "attempt": t.Attempt, "status": t.StatusCode, "duration_ms": t.Duration.Milliseconds()}
+	if t.Err != nil {
+		fields["error"] = t.Err.Error()
+	}
+	tflog.Debug(ctx, "API request", fields)
 }
 
 // DataSources returns the data sources registered with this provider.

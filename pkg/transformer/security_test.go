@@ -1,6 +1,7 @@
 package transformer
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -236,6 +237,7 @@ func TestMapSecuritySchemeToProviderConfig(t *testing.T) {
 				{Name: "client_id", Type: ir.TypeString, Optional: true, Sensitive: false},
 				{Name: "client_secret", Type: ir.TypeString, Optional: true, Sensitive: true},
 				{Name: "oidc_token_url", Type: ir.TypeString, Optional: true, Sensitive: false},
+				{Name: "scopes", Type: ir.TypeString, Optional: true, Sensitive: false},
 			},
 		},
 		{
@@ -255,7 +257,7 @@ func TestMapSecuritySchemeToProviderConfig(t *testing.T) {
 			},
 			wantErr: true,
 		},
-		// L-107: OAuth2 with flows present but every grant nil must error rather
+		// OAuth2 with flows present but every grant nil must error rather
 		// than silently returning an empty auth surface.
 		{
 			name: "OAuth2 all-nil flows errors",
@@ -345,7 +347,7 @@ func TestMapSecuritySchemeToProviderConfig_MultiBearerQualifies(t *testing.T) {
 	}
 }
 
-// TestMapSecuritySchemeToProviderConfig_MultiAPIKeyQualifies locks in the N-13
+// TestMapSecuritySchemeToProviderConfig_MultiAPIKeyQualifies locks in the
 // fix: a spec that declares several apiKey schemes (e.g. one in a header and one
 // in a query) maps each to a distinct, scheme-qualified config attribute instead
 // of collapsing every apiKey scheme onto one api_key attribute. A single apiKey
@@ -385,7 +387,7 @@ func TestMapSecuritySchemeToProviderConfig_MultiAPIKeyQualifies(t *testing.T) {
 	}
 }
 
-// TestMapOpenIDConnectSurfacesDiscoveryURL locks in the L-106 fix: when the
+// TestMapOpenIDConnectSurfacesDiscoveryURL checks that when the
 // spec declares an OpenIDConnectURL, it is carried into the oidc_token_url
 // attribute description so practitioners do not have to look it up manually.
 func TestMapOpenIDConnectSurfacesDiscoveryURL(t *testing.T) {
@@ -424,11 +426,70 @@ func slicesEqual(a, b []attrSignature) bool {
 	return true
 }
 
-// TestApplyAuthOverrides locks in the M-5 fix: generator.yaml `auth:` entries
+// TestApplyAuthOverrides checks that generator.yaml `auth:` entries
 // are consumed by the transform pipeline and override the auto-derived security
 // scheme configuration. Before the fix the auth section was validated and
 // round-tripped but never read, so header_name, token_url, discovery_url, and
 // flow had no effect on the generated provider.
+// TestApplyAuthOverrides_SeveralSchemesOfAType checks that each entry changes
+// the scheme it names, and that the others share out the schemes that are left.
+func TestApplyAuthOverrides_SeveralSchemesOfAType(t *testing.T) {
+	key := func(name string) ir.SecuritySchemeIR {
+		return ir.SecuritySchemeIR{Name: name, Type: ir.SecuritySchemeAPIKey, In: "header", NameField: "X-" + name}
+	}
+	schemes := []ir.SecuritySchemeIR{
+		key("a"), key("b"), key("c"), {Name: "bearer", Type: ir.SecuritySchemeHTTP, Scheme: "Bearer"},
+		{Name: "oidc", Type: ir.SecuritySchemeOpenIDConnect},
+	}
+	for _, tc := range []struct {
+		name     string
+		auth     []config.AuthConfig
+		want     []string // the header or environment variable of each scheme
+		warnings []string
+	}{
+		{"named in another order",
+			[]config.AuthConfig{{Name: "b", Scheme: "apiKey", HeaderName: "B"}, {Name: "a", Scheme: "apiKey", HeaderName: "A"}},
+			[]string{"A", "B", "X-c", "", ""}, nil},
+		{"unnamed ones in order",
+			[]config.AuthConfig{{Scheme: "apiKey", HeaderName: "1"}, {Scheme: "apiKey", HeaderName: "2"}},
+			[]string{"1", "2", "X-c", "", ""}, nil},
+		{"a named one chooses first",
+			[]config.AuthConfig{{Scheme: "apiKey", HeaderName: "1"}, {Name: "a", Scheme: "apiKey", HeaderName: "A"}},
+			[]string{"A", "1", "X-c", "", ""}, nil},
+		{"more than there are schemes",
+			[]config.AuthConfig{{Scheme: "bearer", EnvVar: "ONE"}, {Scheme: "bearer", EnvVar: "TWO"}},
+			[]string{"X-a", "X-b", "X-c", "ONE", ""}, []string{"other entries are already for every"}},
+		{"the same name twice",
+			[]config.AuthConfig{{Name: "a", Scheme: "apiKey", HeaderName: "1"}, {Name: "a", Scheme: "apiKey", HeaderName: "2"}},
+			[]string{"1", "X-b", "X-c", "", ""}, []string{"not the first one"}},
+		{"unknown name and wrong type",
+			[]config.AuthConfig{{Name: "x", Scheme: "apiKey", HeaderName: "1"}, {Name: "a", Scheme: "bearer", EnvVar: "TWO"}},
+			[]string{"X-a", "X-b", "X-c", "", ""}, []string{`"x" does not match any`, "is of another type"}},
+		{"OpenID Connect by name",
+			[]config.AuthConfig{{Name: "oidc", Scheme: "oauth2", EnvVar: "ID"}},
+			[]string{"X-a", "X-b", "X-c", "", "ID"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var diags diagnostics.Diagnostics
+			got := make([]string, len(schemes))
+			for i, s := range ApplyAuthOverrides(schemes, tc.auth, &diags) {
+				got[i] = s.NameField + s.EnvVar
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("schemes = %q, want %q", got, tc.want)
+			}
+			if len(diags) != len(tc.warnings) {
+				t.Fatalf("diagnostics = %v, want %q", diags, tc.warnings)
+			}
+			for i, want := range tc.warnings {
+				if !strings.Contains(diags[i].Detail, want) {
+					t.Errorf("diagnostic %d = %s, want %q", i, diags[i].Detail, want)
+				}
+			}
+		})
+	}
+}
+
 func TestApplyAuthOverrides(t *testing.T) {
 	apiKey := ir.SecuritySchemeIR{
 		Name:      "api_key",

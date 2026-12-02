@@ -1,0 +1,23 @@
+provider:
+    name: inventory-api
+    display_name: terraform-provider-inventory-api
+    version: 0.1.0
+    description: 'A reference spec exercising ETag conditional requests: If-Match on update and delete (required, optional, and via $ref), If-None-Match on create, an ETag response header, and an ETag carried in the response body.'
+    protocol_version: 6
+servers:
+    - url: https://inventory.example.com/v1
+resource_overrides:
+    - operation: createGadget
+      resource_name: gadget
+      import_format: '{id}'
+      computed_attributes:
+        - etag
+        - id
+      description: Manages the gadget resource.
+    - operation: createWidget
+      resource_name: widget
+      import_format: '{id}'
+      computed_attributes:
+        - id
+      description: Manages the widget resource.
+generate_terraform_tests: false

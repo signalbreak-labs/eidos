@@ -2,6 +2,7 @@ package generator
 
 import (
 	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,12 +34,12 @@ func TestGenerateConfig_Minimal(t *testing.T) {
 	}
 }
 
-// TestGenerateConfig_GenerateDatasourceRoundTrip verifies M-17: a data source
+// TestGenerateConfig_GenerateDatasourceRoundTrip checks that a data source
 // emitted by the resource_overrides.generate_datasource opt-in (marked with the
 // resource's SourceOperation) is re-emitted as generate_datasource +
 // datasource_name on the resource override and excluded from datasource_overrides,
 // so a normalized generator.yaml reproduces the data source instead of silently
-// dropping it (G8).
+// dropping it.
 func TestGenerateConfig_GenerateDatasourceRoundTrip(t *testing.T) {
 	providerIR := ir.ProviderIR{
 		Name: "pet",
@@ -107,7 +108,7 @@ func TestGenerateConfig_GenerateDatasourceRoundTrip(t *testing.T) {
 // override-created child resource whose read descends into a nested collection
 // path re-emits read_collection_path, so a normalized generator.yaml
 // reproduces the child-resource read instead of silently degrading it to an
-// instance read (G8). It also verifies the parent's exclude_attributes
+// instance read. It also verifies the parent's exclude_attributes
 // round-trips, so the parent keeps dropping the nested collection the child
 // manages.
 func TestGenerateConfig_ReadCollectionPathRoundTrip(t *testing.T) {
@@ -227,7 +228,7 @@ func TestGenerateConfig_Full(t *testing.T) {
 					Read:   irDurationPtr(10 * time.Second),
 				},
 				Schema: ir.ObjectSchemaIR{
-					// N-49: the AttributeIR carries the framework flags; the embedded
+					// The AttributeIR carries the framework flags; the embedded
 					// SchemaIR carries only the shape.
 					Attributes: []ir.AttributeIR{
 						{Name: "id", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
@@ -235,7 +236,7 @@ func TestGenerateConfig_Full(t *testing.T) {
 						// RequestInput + Computed (the GigaVUE-FM clusterId shape):
 						// must NOT be re-emitted as a computed_attribute, or a
 						// regenerated config would demote a spec-settable request
-						// field to read-only (G39).
+						// field to read-only.
 						{Name: "cluster_id", Optional: true, Computed: true, RequestInput: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
 						{Name: "secret", Sensitive: true, Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
 						{Name: "password", WriteOnly: true, Sensitive: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
@@ -269,7 +270,7 @@ func TestGenerateConfig_Full(t *testing.T) {
 				RenewMapping:    &ir.OperationMappingIR{Method: "PATCH", PathTemplate: "/credentials/temporary/{id}"},
 				ResultSchema: ir.ObjectSchemaIR{
 					Attributes: []ir.AttributeIR{
-						// N-49: AttributeIR carries Sensitive; SchemaIR carries only the shape.
+						// AttributeIR carries Sensitive; SchemaIR carries only the shape.
 						{Name: "access_key_id", Sensitive: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
 					},
 				},
@@ -277,10 +278,10 @@ func TestGenerateConfig_Full(t *testing.T) {
 		},
 		ListResources: []ir.ListResourceIR{
 			{
-				Name:            "things",
-				TypeName:        "mycloud_thing",
-				SourceOperation: "listThings",
-				PaginationStyle: "offset",
+				Name:               "things",
+				TypeName:           "mycloud_thing",
+				SourceOperation:    "listThings",
+				PaginationOverride: &ir.PaginationIR{Style: "offset"},
 				ConfigSchema: ir.ObjectSchemaIR{
 					Attributes: []ir.AttributeIR{
 						{Name: "status", Schema: ir.SchemaIR{Type: ir.TypeString}, Optional: true, Description: "Filter by status"},
@@ -305,7 +306,7 @@ func TestGenerateConfig_Full(t *testing.T) {
 				PageParam:    "page",
 				PerPageParam: "per_page",
 			},
-			// N-68: GenerateConfig emits a logging: section only when the IR
+			// GenerateConfig emits a logging: section only when the IR
 			// carries LoggingIR (exact inverse of the transformer's
 			// buildLoggingIR). Setting it here preserves the assertion below
 			// that the canonical config documents the redaction defaults.
@@ -340,7 +341,7 @@ func TestGenerateConfig_Full(t *testing.T) {
 	if cfg.Auth[0].Scheme != "apiKey" || cfg.Auth[0].HeaderName != "X-API-Key" {
 		t.Errorf("unexpected apiKey auth: %+v", cfg.Auth[0])
 	}
-	if cfg.Auth[1].Scheme != "oauth2" || cfg.Auth[1].Flow != "client_credentials" {
+	if cfg.Auth[1].Scheme != "oauth2" || cfg.Auth[1].Name != "oauth2" || cfg.Auth[1].TokenURL != "https://auth.mycloud.io/token" {
 		t.Errorf("unexpected oauth2 auth: %+v", cfg.Auth[1])
 	}
 
@@ -348,7 +349,7 @@ func TestGenerateConfig_Full(t *testing.T) {
 		t.Fatalf("resource_overrides count = %d, want 1", len(cfg.ResourceOverrides))
 	}
 	ro := cfg.ResourceOverrides[0]
-	// §3.5: the override emits exactly one match key. The resource has a
+	// The override emits exactly one match key. The resource has a
 	// source operation, so Operation is the key and Schema stays empty —
 	// emitting both would make the emitted config self-warn on validate.
 	if ro.Schema != "" {
@@ -363,14 +364,14 @@ func TestGenerateConfig_Full(t *testing.T) {
 	if ro.Timeouts == nil || ro.Timeouts.Create.Duration() != 30*time.Second {
 		t.Errorf("resource create timeout = %v", ro.Timeouts)
 	}
-	if len(ro.WriteOnlyAttributes) != 1 || ro.WriteOnlyAttributes[0].Name != "password" {
+	if len(ro.WriteOnlyAttributes) != 1 || ro.WriteOnlyAttributes[0].Name != "password" || !ro.WriteOnlyAttributes[0].Sensitive {
 		t.Errorf("unexpected write_only_attributes: %+v", ro.WriteOnlyAttributes)
 	}
 	if len(ro.ComputedAttributes) != 2 {
 		t.Errorf("expected 2 computed attributes (id, secret), got %d: %v", len(ro.ComputedAttributes), ro.ComputedAttributes)
 	}
-	if len(ro.SensitiveAttributes) != 2 {
-		t.Errorf("expected 2 sensitive attributes (secret, password), got %d: %v", len(ro.SensitiveAttributes), ro.SensitiveAttributes)
+	if len(ro.SensitiveAttributes) != 1 {
+		t.Errorf("expected 1 sensitive attribute (secret), got %d: %v", len(ro.SensitiveAttributes), ro.SensitiveAttributes)
 	}
 	if len(ro.ForceNew) != 1 || ro.ForceNew[0] != "immutable_tag" {
 		t.Errorf("unexpected force_new: %+v", ro.ForceNew)
@@ -409,17 +410,8 @@ func TestGenerateConfig_Full(t *testing.T) {
 	if cfg.Pagination == nil || cfg.Pagination.Style != "offset" {
 		t.Errorf("unexpected pagination: %+v", cfg.Pagination)
 	}
-	if cfg.GlobalTimeouts == nil || cfg.GlobalTimeouts.Read.Duration() != 10*time.Minute {
+	if cfg.GlobalTimeouts != nil {
 		t.Errorf("unexpected global_timeouts: %+v", cfg.GlobalTimeouts)
-	}
-	if cfg.GlobalTimeouts.Create.Duration() != 20*time.Minute {
-		t.Errorf("global create timeout = %v, want 20m", cfg.GlobalTimeouts.Create.Duration())
-	}
-	if cfg.GlobalTimeouts.Update.Duration() != 20*time.Minute {
-		t.Errorf("global update timeout = %v, want 20m", cfg.GlobalTimeouts.Update.Duration())
-	}
-	if cfg.GlobalTimeouts.Delete.Duration() != 10*time.Minute {
-		t.Errorf("global delete timeout = %v, want 10m", cfg.GlobalTimeouts.Delete.Duration())
 	}
 	if cfg.Logging == nil {
 		t.Error("expected logging config")
@@ -524,9 +516,8 @@ func TestMarshalConfig(t *testing.T) {
 		"servers:",
 		"auth:",
 		"resource_overrides:",
-		"global_timeouts:",
 		// No logging section: the IR carries no LoggingIR, so the canonical
-		// config must not declare one (N-68 — it would not round-trip).
+		// config must not declare one (it would not round-trip).
 		"generate_terraform_tests:",
 		"name: mycloud",
 		"version: 1.0.0",
@@ -557,7 +548,7 @@ func TestGenerateConfig_EmptyProviderName(t *testing.T) {
 }
 
 func TestConvertSecurityScheme_HTTPBasic(t *testing.T) {
-	ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+	ac := convertSecurityScheme(ir.SecuritySchemeIR{
 		Name:   "basic",
 		Type:   ir.SecuritySchemeHTTP,
 		Scheme: "basic",
@@ -571,7 +562,7 @@ func TestConvertSecurityScheme_HTTPBasic(t *testing.T) {
 }
 
 func TestConvertSecurityScheme_Bearer(t *testing.T) {
-	ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+	ac := convertSecurityScheme(ir.SecuritySchemeIR{
 		Name:   "bearer",
 		Type:   ir.SecuritySchemeHTTP,
 		Scheme: "bearer",
@@ -579,27 +570,41 @@ func TestConvertSecurityScheme_Bearer(t *testing.T) {
 	if ac.Scheme != "bearer" {
 		t.Errorf("scheme = %q, want bearer", ac.Scheme)
 	}
-	if ac.EnvVar != "MYCLOUD_BEARER" {
-		t.Errorf("env_var = %q, want MYCLOUD_BEARER", ac.EnvVar)
+	if ac.EnvVar != "" {
+		t.Errorf("env_var = %q, want none", ac.EnvVar)
 	}
 }
 
-func TestConvertSecurityScheme_UnknownHTTP(t *testing.T) {
-	ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
-		Name:   "digest",
-		Type:   ir.SecuritySchemeHTTP,
-		Scheme: "digest",
-	})
-	if ac.Scheme != "bearer" {
-		t.Errorf("scheme = %q, want bearer fallback", ac.Scheme)
+// TestConvertAuth_NamesSchemes checks that each entry names its scheme, that
+// schemes that no entry can be for have none, and that no environment variables
+// are made up: the generated provider would read them.
+func TestConvertAuth_NamesSchemes(t *testing.T) {
+	got := convertAuth(ir.SecurityIR{Schemes: []ir.SecuritySchemeIR{
+		{Name: "aKey", Type: ir.SecuritySchemeAPIKey, In: "header", NameField: "X-A-Key"},
+		{Name: "bKey", Type: ir.SecuritySchemeAPIKey, In: "query", NameField: "key"},
+		{Name: "digest", Type: ir.SecuritySchemeHTTP, Scheme: "digest"},
+		{Name: "web", Type: ir.SecuritySchemeOAuth2, Flows: &ir.OAuthFlowsIR{Implicit: &ir.OAuthFlowIR{}}},
+		{Name: "app", Type: ir.SecuritySchemeOAuth2, Flows: &ir.OAuthFlowsIR{ClientCredentials: &ir.OAuthFlowIR{TokenURL: "https://a.example/token"}}},
+		{Name: "custom", Type: ir.SecuritySchemeType("unknown")},
+	}})
+	want := []config.AuthConfig{
+		{Name: "aKey", Scheme: "apiKey", HeaderName: "X-A-Key"},
+		{Name: "bKey", Scheme: "apiKey"},
+		{Name: "web", Scheme: "oauth2"},
+		{Name: "app", Scheme: "oauth2", TokenURL: "https://a.example/token"},
 	}
-	if ac.EnvVar != "MYCLOUD_DIGEST" {
-		t.Errorf("env_var = %q, want MYCLOUD_DIGEST", ac.EnvVar)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("convertAuth() = %+v, want %+v", got, want)
+	}
+	for _, ac := range got {
+		if errs := config.ValidateAuth(ac); len(errs) > 0 {
+			t.Errorf("%+v is not valid: %v", ac, errs)
+		}
 	}
 }
 
 func TestConvertSecurityScheme_OpenIDConnect(t *testing.T) {
-	ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+	ac := convertSecurityScheme(ir.SecuritySchemeIR{
 		Name:             "oidc",
 		Type:             ir.SecuritySchemeOpenIDConnect,
 		OpenIDConnectURL: "https://auth.mycloud.io/.well-known/openid-configuration",
@@ -617,31 +622,18 @@ func TestConvertSecurityScheme_OpenIDConnect(t *testing.T) {
 	if ac.DiscoveryURL != "https://auth.mycloud.io/.well-known/openid-configuration" {
 		t.Errorf("discovery_url = %q, want openid connect url", ac.DiscoveryURL)
 	}
-	if ac.ClientIDEnv != "MYCLOUD_CLIENT_ID" {
-		t.Errorf("client_id_env = %q, want MYCLOUD_CLIENT_ID", ac.ClientIDEnv)
+	if ac.ClientIDEnv != "" {
+		t.Errorf("client_id_env = %q, want none", ac.ClientIDEnv)
 	}
 }
 
-func TestConvertSecurityScheme_UnknownFallback(t *testing.T) {
-	ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
-		Name: "custom",
-		Type: ir.SecuritySchemeType("unknown"),
-	})
-	if ac.Scheme != "apiKey" {
-		t.Errorf("scheme = %q, want apiKey fallback", ac.Scheme)
-	}
-	if ac.EnvVar != "MYCLOUD_CUSTOM" {
-		t.Errorf("env_var = %q, want MYCLOUD_CUSTOM", ac.EnvVar)
-	}
-}
-
-// TestConvertSecurityScheme_PreservesAuthOverrides locks in the M-5 round-trip
+// TestConvertSecurityScheme_PreservesAuthOverrides locks in the round-trip
 // fix: a user-customized env var (or flow selection) carried on the scheme by
 // transformer.ApplyAuthOverrides is emitted back verbatim instead of being
 // recomputed from the provider prefix, so regeneration does not revert edits.
 func TestConvertSecurityScheme_PreservesAuthOverrides(t *testing.T) {
 	t.Run("apiKey env_var preserved", func(t *testing.T) {
-		ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+		ac := convertSecurityScheme(ir.SecuritySchemeIR{
 			Name:      "api_key",
 			Type:      ir.SecuritySchemeAPIKey,
 			In:        "header",
@@ -649,7 +641,7 @@ func TestConvertSecurityScheme_PreservesAuthOverrides(t *testing.T) {
 			EnvVar:    "MY_CUSTOM_KEY",
 		})
 		if ac.EnvVar != "MY_CUSTOM_KEY" {
-			t.Errorf("env_var = %q, want preserved MY_CUSTOM_KEY (M-5)", ac.EnvVar)
+			t.Errorf("env_var = %q, want preserved MY_CUSTOM_KEY", ac.EnvVar)
 		}
 		if ac.HeaderName != "X-API-Key" {
 			t.Errorf("header_name = %q, want X-API-Key", ac.HeaderName)
@@ -657,19 +649,19 @@ func TestConvertSecurityScheme_PreservesAuthOverrides(t *testing.T) {
 	})
 
 	t.Run("bearer env_var preserved", func(t *testing.T) {
-		ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+		ac := convertSecurityScheme(ir.SecuritySchemeIR{
 			Name:   "bearer",
 			Type:   ir.SecuritySchemeHTTP,
 			Scheme: "bearer",
 			EnvVar: "MY_CUSTOM_TOKEN",
 		})
 		if ac.EnvVar != "MY_CUSTOM_TOKEN" {
-			t.Errorf("env_var = %q, want preserved MY_CUSTOM_TOKEN (M-5)", ac.EnvVar)
+			t.Errorf("env_var = %q, want preserved MY_CUSTOM_TOKEN", ac.EnvVar)
 		}
 	})
 
 	t.Run("oauth2 flow and env hints preserved", func(t *testing.T) {
-		ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+		ac := convertSecurityScheme(ir.SecuritySchemeIR{
 			Name: "oauth2",
 			Type: ir.SecuritySchemeOAuth2,
 			Flows: &ir.OAuthFlowsIR{
@@ -681,33 +673,33 @@ func TestConvertSecurityScheme_PreservesAuthOverrides(t *testing.T) {
 			ClientSecretEnv: "MY_CLIENT_SECRET",
 		})
 		if ac.Flow != "password" {
-			t.Errorf("flow = %q, want preserved password (M-5)", ac.Flow)
+			t.Errorf("flow = %q, want preserved password", ac.Flow)
 		}
 		if ac.TokenURL != "https://override.example/password" {
-			t.Errorf("token_url = %q, want the selected flow's token URL (M-5)", ac.TokenURL)
+			t.Errorf("token_url = %q, want the selected flow's token URL", ac.TokenURL)
 		}
 		if ac.ClientIDEnv != "MY_CLIENT_ID" {
-			t.Errorf("client_id_env = %q, want preserved MY_CLIENT_ID (M-5)", ac.ClientIDEnv)
+			t.Errorf("client_id_env = %q, want preserved MY_CLIENT_ID", ac.ClientIDEnv)
 		}
 		if ac.ClientSecretEnv != "MY_CLIENT_SECRET" {
-			t.Errorf("client_secret_env = %q, want preserved MY_CLIENT_SECRET (M-5)", ac.ClientSecretEnv)
+			t.Errorf("client_secret_env = %q, want preserved MY_CLIENT_SECRET", ac.ClientSecretEnv)
 		}
 	})
 
 	t.Run("oidc client_id_env preserved", func(t *testing.T) {
-		ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+		ac := convertSecurityScheme(ir.SecuritySchemeIR{
 			Name:             "oidc",
 			Type:             ir.SecuritySchemeOpenIDConnect,
 			OpenIDConnectURL: "https://auth.mycloud.io/.well-known/openid-configuration",
 			ClientIDEnv:      "MY_OIDC_CLIENT_ID",
 		})
 		if ac.ClientIDEnv != "MY_OIDC_CLIENT_ID" {
-			t.Errorf("client_id_env = %q, want preserved MY_OIDC_CLIENT_ID (M-5)", ac.ClientIDEnv)
+			t.Errorf("client_id_env = %q, want preserved MY_OIDC_CLIENT_ID", ac.ClientIDEnv)
 		}
 	})
 }
 
-// TestConvertLogging covers the N-68 reverse mapping: nil IR -> nil config (a
+// TestConvertLogging covers the reverse mapping: nil IR -> nil config (a
 // run without logging declares no logging section), and a LoggingIR with a log
 // file inverts back to Enabled+FilePath so the emitted section round-trips.
 func TestConvertLogging(t *testing.T) {
@@ -751,7 +743,7 @@ func TestGenerateConfig_RoundTripLogging(t *testing.T) {
 	noLog := ir.ProviderIR{
 		Name: "mycloud",
 		ClientIR: ir.ClientIR{
-			BaseURLTemplate: "https://api.mycloud.io/v1",
+			BaseURL: "https://api.mycloud.io/v1",
 		},
 	}
 	cfg, err := GenerateConfig(noLog)
@@ -979,7 +971,7 @@ func TestGenerateConfig_PolymorphismSkipsEmptyVariantName(t *testing.T) {
 }
 
 func TestConvertSecurityScheme_ApiKeyQuery(t *testing.T) {
-	ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+	ac := convertSecurityScheme(ir.SecuritySchemeIR{
 		Name:      "api_key",
 		Type:      ir.SecuritySchemeAPIKey,
 		In:        "query",
@@ -991,17 +983,10 @@ func TestConvertSecurityScheme_ApiKeyQuery(t *testing.T) {
 	if ac.HeaderName != "" {
 		t.Errorf("header_name = %q, want empty for query placement", ac.HeaderName)
 	}
-	// A query-param apiKey still sources its token from an env var; the
-	// generated APIKeyAuth interceptor injects it as a query parameter per the
-	// spec's `in`. EnvVar must be set so the starter config validates and the
-	// practitioner knows where to supply the key.
-	if ac.EnvVar != "MYCLOUD_API_KEY" {
-		t.Errorf("env_var = %q, want MYCLOUD_API_KEY for query scheme", ac.EnvVar)
-	}
 }
 
 func TestConvertSecurityScheme_ApiKeyCookie(t *testing.T) {
-	ac := convertSecurityScheme("mycloud", ir.SecuritySchemeIR{
+	ac := convertSecurityScheme(ir.SecuritySchemeIR{
 		Name:      "session",
 		Type:      ir.SecuritySchemeAPIKey,
 		In:        "cookie",
@@ -1012,41 +997,6 @@ func TestConvertSecurityScheme_ApiKeyCookie(t *testing.T) {
 	}
 	if ac.HeaderName != "" {
 		t.Errorf("header_name = %q, want empty for cookie placement", ac.HeaderName)
-	}
-	// A cookie apiKey sources its token from an env var; APIKeyAuth injects it
-	// as a cookie per the spec's `in`. EnvVar must be set so the starter config
-	// validates (an apiKey with neither header_name nor env_var is rejected).
-	if ac.EnvVar != "MYCLOUD_SESSION" {
-		t.Errorf("env_var = %q, want MYCLOUD_SESSION for cookie scheme", ac.EnvVar)
-	}
-}
-
-func TestConvertSecurityScheme_ApiKeyWithUnsafeName(t *testing.T) {
-	ac := convertSecurityScheme("my-cloud", ir.SecuritySchemeIR{
-		Name:      "api key",
-		Type:      ir.SecuritySchemeAPIKey,
-		In:        "header",
-		NameField: "X-API-Key",
-	})
-	if ac.EnvVar != "MY_CLOUD_API_KEY" {
-		t.Errorf("env_var = %q, want MY_CLOUD_API_KEY", ac.EnvVar)
-	}
-}
-
-func TestEnvPrefixSanitizesUnsafeCharacters(t *testing.T) {
-	if got := envPrefix("my.cloud-provider"); got != "MY_CLOUD_PROVIDER" {
-		t.Errorf("envPrefix = %q, want MY_CLOUD_PROVIDER", got)
-	}
-	if got := envSuffix("auth.scheme-v2"); got != "AUTH_SCHEME_V2" {
-		t.Errorf("envSuffix = %q, want AUTH_SCHEME_V2", got)
-	}
-	if got := envSuffix("   "); got != "UNKNOWN" {
-		t.Errorf("envSuffix = %q, want UNKNOWN", got)
-	}
-	long := strings.Repeat("a", 100)
-	want := strings.ToUpper(long[:64])
-	if got := envSuffix(long); got != want {
-		t.Errorf("envSuffix long = %q, want %q", got, want)
 	}
 }
 
@@ -1117,7 +1067,7 @@ func TestConvertDatasources_Empty(t *testing.T) {
 // TestConvertDatasources_UsesSourceOperation verifies that convertDatasources
 // emits Operation from SourceOperation (with a Name fallback), matching the
 // transformer's override resolution. Using Name directly produced generator.yaml
-// files that failed to match overrides whenever Name != SourceOperation (M-12).
+// files that failed to match overrides whenever Name != SourceOperation.
 func TestConvertDatasources_UsesSourceOperation(t *testing.T) {
 	ds := []ir.DataSourceIR{
 		{Name: "pet", SourceOperation: "listPets"},
@@ -1132,27 +1082,6 @@ func TestConvertDatasources_UsesSourceOperation(t *testing.T) {
 	}
 	if got[1].Operation != "order" {
 		t.Errorf("got[1].Operation = %q, want %q (Name fallback)", got[1].Operation, "order")
-	}
-}
-
-func TestOAuth2Flow_AuthorizationCode(t *testing.T) {
-	got := oauth2Flow(&ir.OAuthFlowsIR{AuthorizationCode: &ir.OAuthFlowIR{TokenURL: "https://auth.example.com/token"}})
-	if got != "authorization_code" {
-		t.Errorf("flow = %q, want authorization_code", got)
-	}
-}
-
-func TestOAuth2Flow_Password(t *testing.T) {
-	got := oauth2Flow(&ir.OAuthFlowsIR{Password: &ir.OAuthFlowIR{TokenURL: "https://auth.example.com/token"}})
-	if got != "password" {
-		t.Errorf("flow = %q, want password", got)
-	}
-}
-
-func TestOAuth2Flow_Implicit(t *testing.T) {
-	got := oauth2Flow(&ir.OAuthFlowsIR{Implicit: &ir.OAuthFlowIR{AuthorizationURL: "https://auth.example.com/auth"}})
-	if got != "implicit" {
-		t.Errorf("flow = %q, want implicit", got)
 	}
 }
 
@@ -1368,7 +1297,7 @@ func TestOAuth2TokenURL(t *testing.T) {
 	}
 }
 
-// TestGenerateConfigWithBase_PreservesInputOnlySections locks in §3.5: the
+// TestGenerateConfigWithBase_PreservesInputOnlySections checks that the
 // input-only sections of the generator.yaml a run consumed (spec, generation
 // toggles, provider metadata, client/naming/security/limits settings, operation
 // filters, feature toggles) have no IR representation, so the emitted config
@@ -1392,7 +1321,7 @@ func TestGenerateConfigWithBase_PreservesInputOnlySections(t *testing.T) {
 		Client: &config.ClientConfig{
 			BaseURLTemplate: "https://api.mycloud.io/v1",
 			UserAgent:       "mycloud-provider/1.0",
-			RetryMax:        3,
+			RetryMax:        new(int),
 		},
 		Security:          &config.SecurityConfig{Scheme: "api_key"},
 		Naming:            &config.NamingConfig{ResourcePrefix: "mc_", Transform: "snake_case"},
@@ -1418,7 +1347,7 @@ func TestGenerateConfigWithBase_PreservesInputOnlySections(t *testing.T) {
 		cfg.Provider.License != "MIT" || cfg.Provider.Repository != "https://github.com/mycloud/provider" {
 		t.Errorf("provider metadata lost: %+v", cfg.Provider)
 	}
-	if cfg.Client == nil || cfg.Client.BaseURLTemplate != "https://api.mycloud.io/v1" || cfg.Client.RetryMax != 3 {
+	if cfg.Client == nil || cfg.Client.BaseURLTemplate != "https://api.mycloud.io/v1" || cfg.Client.RetryMax == nil || *cfg.Client.RetryMax != 0 {
 		t.Errorf("client section lost: %+v", cfg.Client)
 	}
 	if cfg.Security == nil || cfg.Security.Scheme != "api_key" {
@@ -1487,7 +1416,7 @@ func TestGenerateConfigWithBase_NilBaseMatchesGenerateConfig(t *testing.T) {
 	}
 }
 
-// TestGenerateConfig_EmitsSingleMatchKey locks in §3.5: emitted overrides carry
+// TestGenerateConfig_EmitsSingleMatchKey checks that emitted overrides carry
 // exactly one match key (operation when the IR has a source operation, schema/
 // resource name otherwise), so the emitted generator.yaml revalidates without
 // the self-inflicted "both are set" warnings — 206 of them on gigavuecore.

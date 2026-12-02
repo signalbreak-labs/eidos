@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/generator"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
@@ -428,10 +427,11 @@ func TestGroupedResource_RequiredQueryParamIsRequired(t *testing.T) {
 	}
 }
 
-// TestOperations_RequiredReadOnlyPropertyWarnsThroughValidate asserts the
-// fail-loud diagnostic is visible on the validate/generate path, not only
-// the transformer unit test.
-func TestOperations_RequiredReadOnlyPropertyWarnsThroughValidate(t *testing.T) {
+// TestOperations_RequiredReadOnlyPropertyNoWarningThroughValidate asserts a
+// property that is both required and readOnly — valid OpenAPI meaning "always
+// present in responses" — validates without a warning on the
+// validate/generate path.
+func TestOperations_RequiredReadOnlyPropertyNoWarningThroughValidate(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Icap API", "version": "1.0.0"},
@@ -463,18 +463,9 @@ func TestOperations_RequiredReadOnlyPropertyWarnsThroughValidate(t *testing.T) {
 	if !resp.Valid {
 		t.Fatalf("expected valid response (warning, not error), got diagnostics: %+v", resp.Diagnostics)
 	}
-	var saw bool
 	for _, d := range resp.Diagnostics {
-		if d.Severity == diagnostics.Warning.String() &&
-			strings.Contains(strings.ToLower(d.Summary), "readonly") &&
-			strings.Contains(d.Summary, "required") {
-			saw = true
-			if !strings.Contains(d.Detail, "clusterId") {
-				t.Errorf("warning detail should name clusterId, got: %s", d.Detail)
-			}
+		if strings.Contains(strings.ToLower(d.Summary), "readonly") && strings.Contains(d.Summary, "required") {
+			t.Errorf("required+readOnly is valid OpenAPI and must not warn, got: %+v", d)
 		}
-	}
-	if !saw {
-		t.Errorf("expected a required+readOnly warning, got diagnostics: %+v", resp.Diagnostics)
 	}
 }

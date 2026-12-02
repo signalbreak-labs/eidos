@@ -4,46 +4,70 @@ import (
 	"context"
 	"testing"
 )
+import "github.com/hashicorp/terraform-plugin-framework/diag"
 
 // TestWorkspaceListResource_List_Happy exercises WorkspaceListResource.listRemote against an httptest mock: happy path returns the success status with a JSON array body and no errors.
 func TestWorkspaceListResource_List_Happy(t *testing.T) {
-	r := &WorkspaceListResource{client: newMockClientStatus(t, 200, "[]")}
-	_, diags := r.listRemote(context.Background())
+	r := &WorkspaceListResource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/workspaces"}, 200, "[{}]"))}
+	var diags diag.Diagnostics
+	items := 0
+	for _, err := range r.listRemote(context.Background()) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+		items++
+	}
 	requireNoErrors(t, diags)
+	if items != 1 {
+		t.Errorf("listed %d objects, want %d", items, 1)
+	}
 }
 
-// TestWorkspaceListResource_List_NilClient exercises WorkspaceListResource.listRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
-func TestWorkspaceListResource_List_NilClient(t *testing.T) {
-	r := &WorkspaceListResource{}
-	_, diags := r.listRemote(context.Background())
-	hasErrorContaining(t, diags, "Client Not Configured")
-}
-
-// TestWorkspaceListResource_List_APIError exercises WorkspaceListResource.listRemote against an httptest mock: non-success status surfaces Could not read list response carrying the API error status and body.
+// TestWorkspaceListResource_List_APIError exercises WorkspaceListResource.listRemote against an httptest mock: non-success status is a read list response error carrying the API error status and body.
 func TestWorkspaceListResource_List_APIError(t *testing.T) {
 	r := &WorkspaceListResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
-	_, diags := r.listRemote(context.Background())
-	hasErrorContaining(t, diags, "Could not read list response")
+	var diags diag.Diagnostics
+	for _, err := range r.listRemote(context.Background()) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+	}
+	hasErrorContaining(t, diags, "read list response")
 	hasErrorContaining(t, diags, "{\"message\":\"boom\"}")
 }
 
-// TestWorkspaceListResource_List_BuildError exercises WorkspaceListResource.listRemote against an httptest mock: malformed base URL surfaces Could not read list response.
+// TestWorkspaceListResource_List_BuildError exercises WorkspaceListResource.listRemote against an httptest mock: malformed base URL is a read list response error.
 func TestWorkspaceListResource_List_BuildError(t *testing.T) {
 	r := &WorkspaceListResource{client: newMalformedBaseURLClient(t)}
-	_, diags := r.listRemote(context.Background())
-	hasErrorContaining(t, diags, "Could not read list response")
+	var diags diag.Diagnostics
+	for _, err := range r.listRemote(context.Background()) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+	}
+	hasErrorContaining(t, diags, "read list response")
 }
 
-// TestWorkspaceListResource_List_SendError exercises WorkspaceListResource.listRemote against an httptest mock: transport error surfaces Could not read list response.
+// TestWorkspaceListResource_List_SendError exercises WorkspaceListResource.listRemote against an httptest mock: transport error is a read list response error.
 func TestWorkspaceListResource_List_SendError(t *testing.T) {
 	r := &WorkspaceListResource{client: newTransportErrorClient(t)}
-	_, diags := r.listRemote(context.Background())
-	hasErrorContaining(t, diags, "Could not read list response")
+	var diags diag.Diagnostics
+	for _, err := range r.listRemote(context.Background()) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+	}
+	hasErrorContaining(t, diags, "read list response")
 }
 
-// TestWorkspaceListResource_List_InvalidJSON exercises WorkspaceListResource.listRemote against an httptest mock: success status with a non-array body surfaces Could not decode list page.
+// TestWorkspaceListResource_List_InvalidJSON exercises WorkspaceListResource.listRemote against an httptest mock: success status with a non-array body is a decode list page error.
 func TestWorkspaceListResource_List_InvalidJSON(t *testing.T) {
 	r := &WorkspaceListResource{client: newMockClientStatus(t, 200, "{{")}
-	_, diags := r.listRemote(context.Background())
-	hasErrorContaining(t, diags, "Could not decode list page")
+	var diags diag.Diagnostics
+	for _, err := range r.listRemote(context.Background()) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+	}
+	hasErrorContaining(t, diags, "decode list page")
 }

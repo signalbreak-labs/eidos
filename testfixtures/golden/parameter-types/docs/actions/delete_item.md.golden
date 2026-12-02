@@ -1,0 +1,33 @@
+---
+page_title: "parameter-types-api_delete_item Action - parameter-types-api"
+subcategory: ""
+description: |-
+  Delete an item
+---
+
+# parameter-types-api_delete_item Action
+
+Delete an item
+
+-> **Note:** This action requires Terraform 1.14 or later. Standalone actions are invoked with `terraform apply -invoke=action.<type>.<name>` (or attached to a resource lifecycle `action_trigger`); a plain `terraform apply` does not invoke a standalone action block.
+
+## Example Usage
+
+```terraform
+action "parameter-types-api_delete_item" "example" {
+  config {
+    item_id      = "example"
+    x_request_id = "example"
+  }
+}
+```
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `item_id` (String, required)
+* `x_request_id` (String, optional)
+
+

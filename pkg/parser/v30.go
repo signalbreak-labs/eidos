@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"encoding/json"
 	"fmt"
 )
 
@@ -33,11 +34,12 @@ func (c *v30Converter) addError(loc SourceLocation, summary, detail string) {
 	})
 }
 
-// warnTypeMismatch emits a warning when a node is not the expected structured
-// type (e.g., a string where a mapping was expected).
-func (c *v30Converter) warnTypeMismatch(loc SourceLocation, field string, got Node) {
-	c.warn(loc, fmt.Sprintf("%s has unexpected type", field),
-		fmt.Sprintf("expected a mapping or sequence, got %T", got))
+// warnTypeMismatch records a warning when field holds a value of the wrong
+// type. expected names the right one ("object", "array of schemas"). The
+// conversion entry points add the value's JSON Pointer to the diagnostic.
+func (c *v30Converter) warnTypeMismatch(got Node, field, expected string) {
+	c.warn(nodeLoc(got), fmt.Sprintf("%s has unexpected type", field),
+		fmt.Sprintf("expected %s, got %s; it is ignored", withArticle(expected), describeNode(got)))
 }
 
 // warnScalarTypeMismatch records a warning when a scalar field has the wrong
@@ -47,8 +49,7 @@ func (c *v30Converter) warnScalarTypeMismatch(n Node, field, expected string) {
 	if n == nil {
 		return
 	}
-	c.warn(nodeLoc(n), fmt.Sprintf("%s has unexpected type", field),
-		fmt.Sprintf("expected %s, got %T", expected, n))
+	c.warnTypeMismatch(n, field, expected)
 }
 
 func (c *v30Converter) scalarString(n Node, field string) string {
@@ -67,47 +68,44 @@ func (c *v30Converter) scalarBool(n Node, field string) bool {
 	return b
 }
 
-func (c *v30Converter) scalarInt(n Node, field string) int {
-	i, ok := nodeInt(n)
+// scalarSize extracts the value of a size keyword such as maxLength. It warns
+// and returns nil, like for an absent keyword, when the node is not a size: a
+// made-up bound of 0 would reject every non-empty value.
+func (c *v30Converter) scalarSize(n Node, field string) *int {
+	v, ok := nodeSize(n)
 	if !ok {
-		c.warnScalarTypeMismatch(n, field, "integer")
+		c.warnScalarTypeMismatch(n, field, "non-negative integer")
+		return nil
 	}
-	return i
+	return &v
 }
 
-func (c *v30Converter) scalarFloat(n Node, field string) float64 {
-	f, ok := nodeFloat(n)
+// scalarNumber extracts a number. Like scalarSize, it warns about and drops any
+// other value.
+func (c *v30Converter) scalarNumber(n Node, field string) *json.Number {
+	v, ok := nodeNumber(n)
 	if !ok {
 		c.warnScalarTypeMismatch(n, field, "number")
-	}
-	return f
-}
-
-// scalarFloatPtr and scalarIntPtr wrap the scalar parsers so schema
-// constraints can distinguish a declared 0 bound from an absent one (G39):
-// nil node → nil pointer, otherwise a pointer to the parsed value (0
-// included).
-func (c *v30Converter) scalarFloatPtr(n Node, field string) *float64 {
-	if n == nil {
 		return nil
 	}
-	v := c.scalarFloat(n, field)
 	return &v
 }
 
-func (c *v30Converter) scalarIntPtr(n Node, field string) *int {
-	if n == nil {
-		return nil
+// exclusiveBound extracts a boolean or number. It warns about and drops any
+// other value.
+func (c *v30Converter) exclusiveBound(n Node, field string) any {
+	v, ok := nodeExclusiveBound(n)
+	if !ok {
+		c.warnScalarTypeMismatch(n, field, "boolean or number")
 	}
-	v := c.scalarInt(n, field)
-	return &v
+	return v
 }
 
-// scalarAnySlice extracts a sequence of arbitrary values from n, appending a
-// warning diagnostic when the node is present but not a sequence. Unlike the
+// schemaValues extracts a sequence of values of the given schema from n, and
+// warns when the node is present but not a sequence. Unlike the
 // silent nodeNativeSlice, a non-sequence enum value (e.g. `enum: 5`) is
-// surfaced rather than dropped with zero diagnostics (M-2).
-func (c *v30Converter) scalarAnySlice(n Node, field string) []any {
+// surfaced rather than dropped with zero diagnostics.
+func (c *v30Converter) schemaValues(n Node, field string, schema Node) []any {
 	s, ok := n.(*SequenceNode)
 	if !ok {
 		c.warnScalarTypeMismatch(n, field, "sequence")
@@ -115,7 +113,7 @@ func (c *v30Converter) scalarAnySlice(n Node, field string) []any {
 	}
 	out := make([]any, 0, len(s.Items))
 	for _, item := range s.Items {
-		out = append(out, nodeToNative(item))
+		out = append(out, schemaValueToNative(item, schema))
 	}
 	return out
 }
@@ -184,11 +182,7 @@ func ConvertV30(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		}}, fmt.Errorf("document root is %T, expected *MapNode", root)
 	}
 
-	cfg := defaultConvertConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-	budget := NewBudget(cfg.limits)
+	budget := newBudget(opts)
 
 	c := &v30Converter{version: Version3_0, budget: budget}
 	spec := &Spec{SourceLocation: m.SourceLocation}
@@ -207,13 +201,13 @@ func ConvertV30(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		case "servers":
 			spec.Servers = c.convertServers(value)
 		case "paths":
-			spec.Paths = c.convertPathItems(value)
+			spec.Paths = c.convertPaths(value)
 		case "webhooks":
 			if c.version == Version3_0 {
 				c.warn(m.SourceLocation, "webhooks field in OpenAPI 3.0.x document",
 					"The 'webhooks' top-level field is not defined in OpenAPI 3.0.3; it will be treated as path items for forward compatibility.")
 			}
-			spec.Webhooks = c.convertPathItems(value)
+			spec.Webhooks = c.convertPathItems(value, "webhooks")
 		case "components":
 			spec.Components = c.convertComponents(value)
 		case "security":
@@ -225,18 +219,22 @@ func ConvertV30(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		}
 	})
 
-	circularRefs, circularDiags := DetectCircularSchemaRefs(root)
-	c.diags = append(c.diags, circularDiags...)
-	markCircularSchemaRefs(spec, circularRefs)
+	return spec, c.finish(root, spec), nil
+}
 
+// finish links the converted spec's references and returns the diagnostics of
+// the whole conversion.
+func (c *v30Converter) finish(root Node, spec *Spec) []Diagnostic {
+	spec.refs = newRefResolver(root, c.version)
+	spec.refs.linkDiags = spec.linkReferences()
 	spec.Extensions = nodeExtensions(root)
-	return spec, c.diags, nil
+	return locateDiagnostics(root, append(c.diags, spec.refs.linkDiags...))
 }
 
 func (c *v30Converter) convertInfo(n Node) *Info {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "info", n)
+		c.warnTypeMismatch(n, "info", "object")
 		return nil
 	}
 	info := &Info{SourceLocation: m.SourceLocation}
@@ -246,7 +244,7 @@ func (c *v30Converter) convertInfo(n Node) *Info {
 			info.Title = c.scalarString(value, "title")
 		case "summary":
 			// info.summary is an OpenAPI 3.1 field; read it here so it is not
-			// silently dropped (M-32). It is harmless for 3.0 specs that do not
+			// silently dropped. It is harmless for 3.0 specs that do not
 			// set it.
 			info.Summary = c.scalarString(value, "summary")
 		case "description":
@@ -268,7 +266,7 @@ func (c *v30Converter) convertInfo(n Node) *Info {
 func (c *v30Converter) convertContact(n Node) *Contact {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "contact", n)
+		c.warnTypeMismatch(n, "contact", "object")
 		return nil
 	}
 	contact := &Contact{SourceLocation: m.SourceLocation}
@@ -289,7 +287,7 @@ func (c *v30Converter) convertContact(n Node) *Contact {
 func (c *v30Converter) convertLicense(n Node) *License {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "license", n)
+		c.warnTypeMismatch(n, "license", "object")
 		return nil
 	}
 	l := &License{SourceLocation: m.SourceLocation}
@@ -310,7 +308,7 @@ func (c *v30Converter) convertLicense(n Node) *License {
 func (c *v30Converter) convertServers(n Node) []Server {
 	s, ok := n.(*SequenceNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "servers", n)
+		c.warnTypeMismatch(n, "servers", "array")
 		return nil
 	}
 	out := make([]Server, 0, len(s.Items))
@@ -325,7 +323,7 @@ func (c *v30Converter) convertServers(n Node) []Server {
 func (c *v30Converter) convertServer(n Node) *Server {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "server", n)
+		c.warnTypeMismatch(n, "server", "object")
 		return nil
 	}
 	srv := &Server{SourceLocation: m.SourceLocation}
@@ -346,7 +344,7 @@ func (c *v30Converter) convertServer(n Node) *Server {
 func (c *v30Converter) convertServerVariables(n Node) map[string]*ServerVariable {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "server variables", n)
+		c.warnTypeMismatch(n, "server variables", "object")
 		return nil
 	}
 	out := make(map[string]*ServerVariable, len(m.Entries))
@@ -359,7 +357,7 @@ func (c *v30Converter) convertServerVariables(n Node) map[string]*ServerVariable
 func (c *v30Converter) convertServerVariable(n Node) *ServerVariable {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "server variable", n)
+		c.warnTypeMismatch(n, "server variable", "object")
 		return nil
 	}
 	sv := &ServerVariable{SourceLocation: m.SourceLocation}
@@ -377,10 +375,28 @@ func (c *v30Converter) convertServerVariable(n Node) *ServerVariable {
 	return sv
 }
 
-func (c *v30Converter) convertPathItems(n Node) map[string]*PathItem {
+// convertPaths converts the Paths Object. Unlike a plain map of path items, it
+// may carry specification extensions.
+func (c *v30Converter) convertPaths(n Node) map[string]*PathItem {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "paths", n)
+		c.warnTypeMismatch(n, "paths", "object")
+		return nil
+	}
+	out := make(map[string]*PathItem, len(m.Entries))
+	forEachEntry(m, func(path string, value Node) {
+		if !isExtensionKey(path) {
+			out[path] = c.convertPathItem(value)
+		}
+	})
+	return out
+}
+
+// convertPathItems converts a map of named path items.
+func (c *v30Converter) convertPathItems(n Node, field string) map[string]*PathItem {
+	m, ok := n.(*MapNode)
+	if !ok {
+		c.warnTypeMismatch(n, field, "object")
 		return nil
 	}
 	out := make(map[string]*PathItem, len(m.Entries))
@@ -393,7 +409,7 @@ func (c *v30Converter) convertPathItems(n Node) map[string]*PathItem {
 func (c *v30Converter) convertPathItem(n Node) *PathItem {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "path item", n)
+		c.warnTypeMismatch(n, "path item", "object")
 		return nil
 	}
 	pi := &PathItem{SourceLocation: m.SourceLocation}
@@ -434,7 +450,7 @@ func (c *v30Converter) convertPathItem(n Node) *PathItem {
 func (c *v30Converter) convertOperation(n Node) *Operation {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "operation", n)
+		c.warnTypeMismatch(n, "operation", "object")
 		return nil
 	}
 	op := &Operation{SourceLocation: m.SourceLocation}
@@ -473,7 +489,7 @@ func (c *v30Converter) convertOperation(n Node) *Operation {
 func (c *v30Converter) convertParameters(n Node) []Parameter {
 	s, ok := n.(*SequenceNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "parameters", n)
+		c.warnTypeMismatch(n, "parameters", "array")
 		return nil
 	}
 	out := make([]Parameter, 0, len(s.Items))
@@ -488,7 +504,7 @@ func (c *v30Converter) convertParameters(n Node) []Parameter {
 func (c *v30Converter) convertParameter(n Node) *Parameter {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "parameter", n)
+		c.warnTypeMismatch(n, "parameter", "object")
 		return nil
 	}
 	p := &Parameter{SourceLocation: m.SourceLocation}
@@ -511,7 +527,11 @@ func (c *v30Converter) convertParameter(n Node) *Parameter {
 		case "style":
 			p.Style = c.scalarString(value, "style")
 		case "explode":
-			p.Explode = c.scalarBool(value, "explode")
+			if explode, isBool := nodeBool(value); isBool {
+				p.Explode = &explode
+			} else {
+				c.warnScalarTypeMismatch(value, "explode", "boolean")
+			}
 		case "allowReserved":
 			p.AllowReserved = c.scalarBool(value, "allowReserved")
 		case "schema":
@@ -532,6 +552,11 @@ func (c *v30Converter) convertParameter(n Node) *Parameter {
 	if p.Description == "" && p.Schema != nil {
 		p.Description = p.Schema.Description
 	}
+	// A path parameter is always required; Validate reports one that does not
+	// say so.
+	if p.In == "path" {
+		p.Required = true
+	}
 	p.Extensions = nodeExtensions(n)
 	return p
 }
@@ -539,7 +564,7 @@ func (c *v30Converter) convertParameter(n Node) *Parameter {
 func (c *v30Converter) convertRequestBody(n Node) *RequestBody {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "request body", n)
+		c.warnTypeMismatch(n, "request body", "object")
 		return nil
 	}
 	rb := &RequestBody{SourceLocation: m.SourceLocation}
@@ -562,12 +587,14 @@ func (c *v30Converter) convertRequestBody(n Node) *RequestBody {
 func (c *v30Converter) convertResponses(n Node) map[string]*Response {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "responses", n)
+		c.warnTypeMismatch(n, "responses", "object")
 		return nil
 	}
 	out := make(map[string]*Response, len(m.Entries))
 	forEachEntry(m, func(code string, value Node) {
-		out[code] = c.convertResponse(value)
+		if !isExtensionKey(code) {
+			out[code] = c.convertResponse(value)
+		}
 	})
 	return out
 }
@@ -575,7 +602,7 @@ func (c *v30Converter) convertResponses(n Node) map[string]*Response {
 func (c *v30Converter) convertResponse(n Node) *Response {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "response", n)
+		c.warnTypeMismatch(n, "response", "object")
 		return nil
 	}
 	r := &Response{SourceLocation: m.SourceLocation}
@@ -600,7 +627,7 @@ func (c *v30Converter) convertResponse(n Node) *Response {
 func (c *v30Converter) convertHeaders(n Node) map[string]*Header {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "headers", n)
+		c.warnTypeMismatch(n, "headers", "object")
 		return nil
 	}
 	out := make(map[string]*Header, len(m.Entries))
@@ -613,7 +640,7 @@ func (c *v30Converter) convertHeaders(n Node) map[string]*Header {
 func (c *v30Converter) convertHeader(n Node) *Header {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "header", n)
+		c.warnTypeMismatch(n, "header", "object")
 		return nil
 	}
 	h := &Header{SourceLocation: m.SourceLocation}
@@ -652,7 +679,7 @@ func (c *v30Converter) convertHeader(n Node) *Header {
 func (c *v30Converter) convertContent(n Node) map[string]*MediaType {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "content", n)
+		c.warnTypeMismatch(n, "content", "object")
 		return nil
 	}
 	out := make(map[string]*MediaType, len(m.Entries))
@@ -665,7 +692,7 @@ func (c *v30Converter) convertContent(n Node) map[string]*MediaType {
 func (c *v30Converter) convertMediaType(n Node) *MediaType {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "media type", n)
+		c.warnTypeMismatch(n, "media type", "object")
 		return nil
 	}
 	mt := &MediaType{SourceLocation: m.SourceLocation}
@@ -688,7 +715,7 @@ func (c *v30Converter) convertMediaType(n Node) *MediaType {
 func (c *v30Converter) convertEncodingMap(n Node) map[string]*Encoding {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "encoding map", n)
+		c.warnTypeMismatch(n, "encoding map", "object")
 		return nil
 	}
 	out := make(map[string]*Encoding, len(m.Entries))
@@ -701,7 +728,7 @@ func (c *v30Converter) convertEncodingMap(n Node) map[string]*Encoding {
 func (c *v30Converter) convertEncoding(n Node) *Encoding {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "encoding", n)
+		c.warnTypeMismatch(n, "encoding", "object")
 		return nil
 	}
 	en := &Encoding{SourceLocation: m.SourceLocation}
@@ -726,7 +753,7 @@ func (c *v30Converter) convertEncoding(n Node) *Encoding {
 func (c *v30Converter) convertExamples(n Node) map[string]*Example {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "examples", n)
+		c.warnTypeMismatch(n, "examples", "object")
 		return nil
 	}
 	out := make(map[string]*Example, len(m.Entries))
@@ -739,7 +766,7 @@ func (c *v30Converter) convertExamples(n Node) map[string]*Example {
 func (c *v30Converter) convertExample(n Node) *Example {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "example", n)
+		c.warnTypeMismatch(n, "example", "object")
 		return nil
 	}
 	ex := &Example{SourceLocation: m.SourceLocation}
@@ -764,7 +791,7 @@ func (c *v30Converter) convertExample(n Node) *Example {
 func (c *v30Converter) convertCallbacks(n Node) map[string]Callback {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "callbacks", n)
+		c.warnTypeMismatch(n, "callbacks", "object")
 		return nil
 	}
 	out := make(map[string]Callback, len(m.Entries))
@@ -777,7 +804,7 @@ func (c *v30Converter) convertCallbacks(n Node) map[string]Callback {
 func (c *v30Converter) convertCallback(n Node) Callback {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "callback", n)
+		c.warnTypeMismatch(n, "callback", "object")
 		return nil
 	}
 	cb := Callback{}
@@ -785,6 +812,9 @@ func (c *v30Converter) convertCallback(n Node) Callback {
 		if key == "$ref" {
 			ref := c.scalarString(value, "$ref")
 			cb["$ref"] = &PathItem{Ref: ref, SourceLocation: m.SourceLocation}
+			return
+		}
+		if isExtensionKey(key) {
 			return
 		}
 		cb[key] = c.convertPathItem(value)
@@ -795,7 +825,7 @@ func (c *v30Converter) convertCallback(n Node) Callback {
 func (c *v30Converter) convertLinks(n Node) map[string]*Link {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "links", n)
+		c.warnTypeMismatch(n, "links", "object")
 		return nil
 	}
 	out := make(map[string]*Link, len(m.Entries))
@@ -808,7 +838,7 @@ func (c *v30Converter) convertLinks(n Node) map[string]*Link {
 func (c *v30Converter) convertLink(n Node) *Link {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "link", n)
+		c.warnTypeMismatch(n, "link", "object")
 		return nil
 	}
 	l := &Link{SourceLocation: m.SourceLocation}
@@ -837,7 +867,7 @@ func (c *v30Converter) convertLink(n Node) *Link {
 func (c *v30Converter) convertComponents(n Node) *Components {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "components", n)
+		c.warnTypeMismatch(n, "components", "object")
 		return nil
 	}
 	comp := &Components{SourceLocation: m.SourceLocation}
@@ -861,6 +891,8 @@ func (c *v30Converter) convertComponents(n Node) *Components {
 			comp.Links = c.convertLinks(value)
 		case "callbacks":
 			comp.Callbacks = c.convertCallbackMap(value)
+		case "pathItems":
+			comp.PathItems = c.convertPathItems(value, "path items")
 		}
 	})
 	comp.Extensions = nodeExtensions(m)
@@ -870,14 +902,14 @@ func (c *v30Converter) convertComponents(n Node) *Components {
 func (c *v30Converter) convertSchemaMap(n Node) map[string]*Schema {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "schemas", n)
+		c.warnTypeMismatch(n, "schemas", "object")
 		return nil
 	}
 	out := make(map[string]*Schema, len(m.Entries))
 	forEachEntry(m, func(name string, value Node) {
 		// convertSchema returns nil on a type mismatch or budget exhaustion.
 		// Skip nil entries (matching convertParameters) so downstream consumers
-		// that do not nil-check do not panic (M-31).
+		// that do not nil-check do not panic.
 		if s := c.convertSchema(value); s != nil {
 			out[name] = s
 		}
@@ -888,7 +920,7 @@ func (c *v30Converter) convertSchemaMap(n Node) map[string]*Schema {
 func (c *v30Converter) convertResponseMap(n Node) map[string]*Response {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "responses", n)
+		c.warnTypeMismatch(n, "responses", "object")
 		return nil
 	}
 	out := make(map[string]*Response, len(m.Entries))
@@ -901,7 +933,7 @@ func (c *v30Converter) convertResponseMap(n Node) map[string]*Response {
 func (c *v30Converter) convertParameterMap(n Node) map[string]*Parameter {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "parameters", n)
+		c.warnTypeMismatch(n, "parameters", "object")
 		return nil
 	}
 	out := make(map[string]*Parameter, len(m.Entries))
@@ -914,7 +946,7 @@ func (c *v30Converter) convertParameterMap(n Node) map[string]*Parameter {
 func (c *v30Converter) convertRequestBodyMap(n Node) map[string]*RequestBody {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "request bodies", n)
+		c.warnTypeMismatch(n, "request bodies", "object")
 		return nil
 	}
 	out := make(map[string]*RequestBody, len(m.Entries))
@@ -927,7 +959,7 @@ func (c *v30Converter) convertRequestBodyMap(n Node) map[string]*RequestBody {
 func (c *v30Converter) convertSecuritySchemes(n Node) map[string]*SecurityScheme {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "security schemes", n)
+		c.warnTypeMismatch(n, "security schemes", "object")
 		return nil
 	}
 	out := make(map[string]*SecurityScheme, len(m.Entries))
@@ -940,7 +972,7 @@ func (c *v30Converter) convertSecuritySchemes(n Node) map[string]*SecurityScheme
 func (c *v30Converter) convertSecurityScheme(n Node) *SecurityScheme {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "security scheme", n)
+		c.warnTypeMismatch(n, "security scheme", "object")
 		return nil
 	}
 	ss := &SecurityScheme{SourceLocation: m.SourceLocation}
@@ -973,7 +1005,7 @@ func (c *v30Converter) convertSecurityScheme(n Node) *SecurityScheme {
 func (c *v30Converter) convertOAuthFlows(n Node) *OAuthFlows {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "OAuth flows", n)
+		c.warnTypeMismatch(n, "OAuth flows", "object")
 		return nil
 	}
 	flows := &OAuthFlows{SourceLocation: m.SourceLocation}
@@ -996,7 +1028,7 @@ func (c *v30Converter) convertOAuthFlows(n Node) *OAuthFlows {
 func (c *v30Converter) convertOAuthFlow(n Node) *OAuthFlow {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "OAuth flow", n)
+		c.warnTypeMismatch(n, "OAuth flow", "object")
 		return nil
 	}
 	flow := &OAuthFlow{SourceLocation: m.SourceLocation}
@@ -1019,7 +1051,7 @@ func (c *v30Converter) convertOAuthFlow(n Node) *OAuthFlow {
 func (c *v30Converter) convertCallbackMap(n Node) map[string]Callback {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "callbacks", n)
+		c.warnTypeMismatch(n, "callbacks", "object")
 		return nil
 	}
 	out := make(map[string]Callback, len(m.Entries))
@@ -1032,7 +1064,7 @@ func (c *v30Converter) convertCallbackMap(n Node) map[string]Callback {
 func (c *v30Converter) convertSecurityRequirements(n Node) []SecurityRequirement {
 	s, ok := n.(*SequenceNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "security", n)
+		c.warnTypeMismatch(n, "security", "array")
 		return nil
 	}
 	out := make([]SecurityRequirement, 0, len(s.Items))
@@ -1047,7 +1079,7 @@ func (c *v30Converter) convertSecurityRequirements(n Node) []SecurityRequirement
 func (c *v30Converter) convertSecurityRequirement(n Node) *SecurityRequirement {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "security requirement", n)
+		c.warnTypeMismatch(n, "security requirement", "object")
 		return nil
 	}
 	req := SecurityRequirement{
@@ -1063,7 +1095,7 @@ func (c *v30Converter) convertSecurityRequirement(n Node) *SecurityRequirement {
 func (c *v30Converter) convertTags(n Node) []Tag {
 	s, ok := n.(*SequenceNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "tags", n)
+		c.warnTypeMismatch(n, "tags", "array")
 		return nil
 	}
 	out := make([]Tag, 0, len(s.Items))
@@ -1078,7 +1110,7 @@ func (c *v30Converter) convertTags(n Node) []Tag {
 func (c *v30Converter) convertTag(n Node) *Tag {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "tag", n)
+		c.warnTypeMismatch(n, "tag", "object")
 		return nil
 	}
 	t := &Tag{SourceLocation: m.SourceLocation}
@@ -1099,7 +1131,7 @@ func (c *v30Converter) convertTag(n Node) *Tag {
 func (c *v30Converter) convertExternalDocs(n Node) *ExternalDocs {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "external docs", n)
+		c.warnTypeMismatch(n, "external docs", "object")
 		return nil
 	}
 	ed := &ExternalDocs{SourceLocation: m.SourceLocation}
@@ -1129,12 +1161,12 @@ func (c *v30Converter) convertSchema(n Node) *Schema {
 		// Boolean schemas (true/false) are valid in OpenAPI 3.1 but cannot be
 		// represented in the *Schema model. Surface a warning instead of
 		// dropping them silently: `true` accepts anything and `false` accepts
-		// nothing, so dropping changes semantics (C-3).
+		// nothing, so dropping changes semantics.
 		if _, isBool := nodeBool(n); isBool {
 			c.warn(nodeLoc(n), "boolean schema is not modeled",
 				"A boolean schema (true/false) is valid in OpenAPI 3.1 but cannot be represented in the generated provider; it is being dropped. Use an explicit object schema instead.")
 		} else {
-			c.warnTypeMismatch(nodeLoc(n), "schema", n)
+			c.warnTypeMismatch(n, "schema", "schema object")
 		}
 		return nil
 	}
@@ -1152,37 +1184,37 @@ func (c *v30Converter) convertSchema(n Node) *Schema {
 		case "description":
 			s.Description = c.scalarString(value, "description")
 		case "default":
-			s.Default = nodeToNative(value)
+			s.Default = schemaValueToNative(value, m)
 		case "multipleOf":
-			s.MultipleOf = c.scalarFloatPtr(value, "multipleOf")
+			s.MultipleOf = c.scalarNumber(value, "multipleOf")
 		case "maximum":
-			s.Maximum = c.scalarFloatPtr(value, "maximum")
+			s.Maximum = c.scalarNumber(value, "maximum")
 		case "exclusiveMaximum":
-			s.ExclusiveMaximum = nodeToNative(value)
+			s.ExclusiveMaximum = c.exclusiveBound(value, "exclusiveMaximum")
 		case "minimum":
-			s.Minimum = c.scalarFloatPtr(value, "minimum")
+			s.Minimum = c.scalarNumber(value, "minimum")
 		case "exclusiveMinimum":
-			s.ExclusiveMinimum = nodeToNative(value)
+			s.ExclusiveMinimum = c.exclusiveBound(value, "exclusiveMinimum")
 		case "maxLength":
-			s.MaxLength = c.scalarIntPtr(value, "maxLength")
+			s.MaxLength = c.scalarSize(value, "maxLength")
 		case "minLength":
-			s.MinLength = c.scalarIntPtr(value, "minLength")
+			s.MinLength = c.scalarSize(value, "minLength")
 		case "pattern":
 			s.Pattern = c.scalarString(value, "pattern")
 		case "maxItems":
-			s.MaxItems = c.scalarIntPtr(value, "maxItems")
+			s.MaxItems = c.scalarSize(value, "maxItems")
 		case "minItems":
-			s.MinItems = c.scalarIntPtr(value, "minItems")
+			s.MinItems = c.scalarSize(value, "minItems")
 		case "uniqueItems":
 			s.UniqueItems = c.scalarBool(value, "uniqueItems")
 		case "maxProperties":
-			s.MaxProperties = c.scalarInt(value, "maxProperties")
+			s.MaxProperties = c.scalarSize(value, "maxProperties")
 		case "minProperties":
-			s.MinProperties = c.scalarInt(value, "minProperties")
+			s.MinProperties = c.scalarSize(value, "minProperties")
 		case "required":
 			s.Required = c.scalarStringSlice(value, "required")
 		case "enum":
-			s.Enum = c.scalarAnySlice(value, "enum")
+			s.Enum = c.schemaValues(value, "enum", m)
 		case "allOf":
 			s.AllOf = c.convertSchemaSlice(value)
 		case "oneOf":
@@ -1206,9 +1238,9 @@ func (c *v30Converter) convertSchema(n Node) *Schema {
 		case "contains":
 			s.Contains = c.convertSchema(value)
 		case "minContains":
-			s.MinContains = c.scalarInt(value, "minContains")
+			s.MinContains = c.scalarSize(value, "minContains")
 		case "maxContains":
-			s.MaxContains = c.scalarInt(value, "maxContains")
+			s.MaxContains = c.scalarSize(value, "maxContains")
 		case "discriminator":
 			s.Discriminator = c.convertDiscriminator(value)
 		case "xml":
@@ -1216,17 +1248,16 @@ func (c *v30Converter) convertSchema(n Node) *Schema {
 		case "externalDocs":
 			s.ExternalDocs = c.convertExternalDocs(value)
 		case "example":
-			s.Example = nodeToNative(value)
+			s.Example = schemaValueToNative(value, m)
 		case "examples":
 			// The schema-level "examples" keyword has two legal forms: a map of
 			// Example objects (OpenAPI 3.0) and an array of raw values (OpenAPI
 			// 3.1 / JSON Schema 2020-12). Route by node type so a valid 3.1 spec
-			// is preserved instead of dropped with a self-contradictory warning
-			// (L-1).
+			// is preserved instead of dropped with a self-contradictory warning.
 			if seq, ok := value.(*SequenceNode); ok {
 				s.ExamplesArray = make([]any, 0, len(seq.Items))
 				for _, item := range seq.Items {
-					s.ExamplesArray = append(s.ExamplesArray, nodeToNative(item))
+					s.ExamplesArray = append(s.ExamplesArray, schemaValueToNative(item, m))
 				}
 			} else {
 				s.Examples = c.convertExamples(value)
@@ -1240,7 +1271,7 @@ func (c *v30Converter) convertSchema(n Node) *Schema {
 		case "deprecated":
 			s.Deprecated = c.scalarBool(value, "deprecated")
 		case "const":
-			s.Const = nodeToNative(value)
+			s.Const = schemaValueToNative(value, m)
 		case "contentMediaType":
 			s.ContentMediaType = c.scalarString(value, "contentMediaType")
 		case "contentEncoding":
@@ -1303,12 +1334,12 @@ func (c *v30Converter) convertSchemaType(n Node) any {
 		// 64-bit alias "long") are stored as their canonical primitive so the
 		// transformer maps them to a real Terraform type instead of degrading
 		// to Dynamic; the validator surfaces the rewrite as an Info
-		// diagnostic (§3.13).
+		// diagnostic.
 		return canonicalSchemaTypeName(str)
 	case *SequenceNode:
 		return c.convertSchemaTypeSlice(v)
 	default:
-		c.warnTypeMismatch(nodeLoc(n), "schema type", n)
+		c.warnTypeMismatch(n, "schema type", "string")
 		return nil
 	}
 }
@@ -1358,14 +1389,14 @@ func canonicalSchemaTypeName(str string) string {
 func (c *v30Converter) convertSchemaSlice(n Node) []*Schema {
 	s, ok := n.(*SequenceNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "schema list", n)
+		c.warnTypeMismatch(n, "schema list", "array of schemas")
 		return nil
 	}
 	out := make([]*Schema, 0, len(s.Items))
 	for _, item := range s.Items {
 		// Skip nil entries (convertSchema returns nil on type mismatch or
 		// budget exhaustion) so downstream consumers that do not nil-check do
-		// not panic (M-31).
+		// not panic.
 		if s := c.convertSchema(item); s != nil {
 			out = append(out, s)
 		}
@@ -1394,7 +1425,7 @@ func (c *v30Converter) convertItems(n Node) any {
 func (c *v30Converter) convertDiscriminator(n Node) *Discriminator {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "discriminator", n)
+		c.warnTypeMismatch(n, "discriminator", "object")
 		return nil
 	}
 	d := &Discriminator{SourceLocation: m.SourceLocation}
@@ -1407,11 +1438,7 @@ func (c *v30Converter) convertDiscriminator(n Node) *Discriminator {
 		}
 	})
 	if d.PropertyName == "" {
-		loc := nodeLoc(n)
-		if loc.Path == "" {
-			loc.Path = "/discriminator"
-		}
-		c.addError(loc, "Invalid discriminator", "discriminator propertyName must not be empty")
+		c.addError(nodeLoc(n), "Invalid discriminator", "discriminator propertyName must not be empty")
 	}
 	d.Extensions = nodeExtensions(m)
 	return d
@@ -1420,7 +1447,7 @@ func (c *v30Converter) convertDiscriminator(n Node) *Discriminator {
 func (c *v30Converter) convertXML(n Node) *XML {
 	m, ok := n.(*MapNode)
 	if !ok {
-		c.warnTypeMismatch(nodeLoc(n), "xml", n)
+		c.warnTypeMismatch(n, "xml", "object")
 		return nil
 	}
 	x := &XML{SourceLocation: m.SourceLocation}

@@ -1,0 +1,13 @@
+provider:
+    name: callback-example-api
+    display_name: terraform-provider-callback-example-api
+    version: 0.1.0
+    description: Demonstrates OpenAPI callback definitions.
+    protocol_version: 6
+servers:
+    - url: https://example.com
+action_overrides:
+    - operation: subscribeToStream
+      name: subscribe_to_stream
+      description: Subscribe to a callback stream
+generate_terraform_tests: false

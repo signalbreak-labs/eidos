@@ -1,0 +1,2 @@
+data "circular-references-api_list_departments" "example" {
+}

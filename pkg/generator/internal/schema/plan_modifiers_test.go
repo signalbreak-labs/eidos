@@ -63,14 +63,14 @@ func TestAddPlanModifiers_Emission(t *testing.T) {
 			t.Errorf("got %v, want %v", got, want)
 		}
 	})
-	t.Run("force_new leads the IR entries", func(t *testing.T) {
+	t.Run("state is kept before RequiresReplace compares it", func(t *testing.T) {
 		attr := planModifierAttr(
 			ir.PlanModifierIR{Type: "stringplanmodifier.UseStateForUnknown"},
 			ir.PlanModifierIR{Type: ir.PlanModifierTypeRequiresReplace},
 		)
 		attr.ForceNew = true
 		got := renderPlanModifiers(t, attr, "String")
-		want := []string{"PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace(), stringplanmodifier.UseStateForUnknown(), stringplanmodifier.RequiresReplace()}"}
+		want := []string{"PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), stringplanmodifier.RequiresReplace()}"}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("got %v, want %v", got, want)
 		}

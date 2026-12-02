@@ -1,0 +1,36 @@
+---
+page_title: "parameter-types-api_get_item Data Source - parameter-types-api"
+subcategory: ""
+description: |-
+  Get an item
+---
+
+# parameter-types-api_get_item Data Source
+
+Get an item
+
+~> **Note:** This data source is not yet wired to a remote API endpoint. Invoking it fails with an explicit "not wired" diagnostic instead of calling the API. The OpenAPI operations it was inferred from could not be resolved into a complete mapping; consult the eidos generation warnings for the exact cause.
+
+## Example Usage
+
+```terraform
+data "parameter-types-api_get_item" "example" {
+  include_deleted = true
+  item_id         = "example"
+  session         = "example"
+  x_request_id    = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `include_deleted` (Boolean, optional)
+* `item_id` (String, required)
+* `session` (String, optional)
+* `x_request_id` (String, optional)
+
+

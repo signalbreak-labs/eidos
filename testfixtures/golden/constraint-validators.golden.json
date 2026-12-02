@@ -3,145 +3,184 @@
     {
       "path": ".github/workflows/release.yml",
       "reason": "GitHub Actions release workflow",
-      "body_hash": "14eca6b1c51c64e2"
+      "sha256": "6d595880b574d454d10da87a95082eaaf59f9bd3c2ee538dd9ae4f5375146f7a",
+      "same_as": "mycloud"
     },
     {
       "path": ".goreleaser.yml",
       "reason": "GoReleaser release configuration",
-      "body_hash": "bee89ba75ee0f8dd"
+      "sha256": "890cb9c71b55972a0a49b12143d927a7f028a724148228cf6eb3ed300366a652",
+      "same_as": "mycloud"
     },
     {
       "path": "GNUmakefile",
       "reason": "build and test automation",
-      "body_hash": "771e0e9e2aefba94"
+      "sha256": "8ff8104d8cb16d7fd5f80861ce1f11f55241c54eb8361fb59f2f04912f7d2e88",
+      "same_as": "mycloud"
     },
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "f2cdb1df2ddc6625"
+      "sha256": "0da7641e7eae54b73b81ca46dca0f383a4b3da3970c5e04ccd201025f085226d"
     },
     {
       "path": "docs/index.md",
       "reason": "provider overview and authentication guide",
-      "body_hash": "ff7c1316bf2177c3"
+      "sha256": "d022e04e52626547a6aa53d935d0a4230f5f443f532c63535b619579c2982099"
     },
     {
       "path": "docs/resources/widget.md",
       "reason": "documentation for resource widget",
-      "body_hash": "d0aaedfb26d7523b"
+      "sha256": "469170a3cec03c6faa3621f3bef94e6916de5092a54b2da1a0ea2ebbcdb6e37c"
     },
     {
       "path": "examples/resources/widget/resource.tf",
       "reason": "example for resource widget",
-      "body_hash": "d0b935e06a14c426"
+      "sha256": "1a468e51f77a375180dca7e02bf404a16101eb62e809dd73de10fd50042bcec0"
     },
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "94074be5075592e4"
+      "sha256": "6c6479296fc23ad5f5e96d71247d4fef19c84098d6b4c8f4e3337bee21a61ac3"
     },
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "d469b9197a3c3756"
+      "sha256": "4c3617b029aa2440ba58ea8ca17f11fa6e84c3c1b038779c1165f602580169c0"
     },
     {
       "path": "internal/client/client.go",
       "reason": "generated HTTP client",
-      "body_hash": "859f3eb2e956d655"
+      "sha256": "5b271096654f0ba13d6907116b6e5e6f1878f3d52cf058ecbbec6048b79d9a49",
+      "same_as": "put-as-create"
     },
     {
       "path": "internal/client/client_test.go",
       "reason": "generated HTTP client unit tests",
-      "body_hash": "792da94d29afa509"
+      "sha256": "f383bed9e07eb92eb906f418e1bd864ed4f1fb949bbd024effffd99c7edb520b",
+      "same_as": "put-as-create"
     },
     {
       "path": "internal/client/errors.go",
       "reason": "typed API error helpers",
-      "body_hash": "7b69b0dda148a6d5"
+      "sha256": "0150e7fcdcb9e12c7e4106bf1a6ff6f33c20ea4f091d8038b1d63fc6777c2182",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging.go",
       "reason": "request/response trace logging",
-      "body_hash": "9defaf534cc08195"
+      "sha256": "b30898112ee5f5bad6513b73f2f13552b4036363b26b378b7e400922fa1605e1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging_test.go",
       "reason": "trace logging unit tests",
-      "body_hash": "3d1b897c8a09d762"
-    },
-    {
-      "path": "internal/client/models.go",
-      "reason": "request/response model structs",
-      "body_hash": "1efd23827e83c14f"
+      "sha256": "8551156e0f55dd5a9de7a2847cac35d26845989c2afbca4c5ab022a405554af2",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/pagination.go",
       "reason": "pagination helpers",
-      "body_hash": "6c9d24e71e7e339c"
+      "sha256": "efc5d309b5451f0d50fb6a8193ba51e9bf706033543dd64cc9a31beb73a9a1ae",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/retry.go",
       "reason": "retry logic with exponential backoff",
-      "body_hash": "bf53c919903fb008"
+      "sha256": "f5a0f1f5fd588e018cd4d2059e962a0a2bea581fb5f4e70849feedb088336252",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/field_rules.go",
+      "reason": "attributes with special treatment in requests and state",
+      "sha256": "3922da85037ef15b3d2c54c1f2cbf5762420b24d9eeb1d2412d16be5b03f8ee3"
     },
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "2e5c42d5708d0aa8"
+      "sha256": "8d93f3d0c343b447e49a6999236d95680add653ff1942cd52f422bc34dc6b6b4",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/json_state.go",
+      "reason": "request and state helpers for wired resources",
+      "sha256": "9b1a37b6ba7d0f31da9d177bb9b05b8bcbf35dd9bfa83c1a69096dfe014a9d13",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/mock_server_test.go",
+      "reason": "API that the acceptance tests run against",
+      "sha256": "8ff2c8411317333e7c04809b00f49bebd177bc14e31636f4af32c969199fda46",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/provider.go",
       "reason": "provider schema and registration",
-      "body_hash": "93b5236df23ae9bc"
+      "sha256": "16480076dc7931cc76614df030dbc7d1832165e408294c3db86eac44ef88c3ef"
     },
     {
       "path": "internal/provider/provider_test.go",
       "reason": "provider-level unit tests",
-      "body_hash": "d6efbf6b9f104561"
+      "sha256": "88a48bb3e98a8e053e37bb94cd6f219ef6628cce682fe7a9b611c1bc365dda33",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/request_check_test.go",
+      "reason": "checks of the requests in coverage tests",
+      "sha256": "58965a9e721b98f830ef83c37afeaf18da405a25bc90579e9900e49675f1fe25",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/resource_widget.go",
       "reason": "resource constraint-api_widget",
-      "body_hash": "c934feb2a889bf66"
+      "sha256": "292e856b55f76652711df4a3298a09223b774b81c1bd15d5d27d6317e4d9f944"
     },
     {
       "path": "internal/provider/resource_widget_acceptance_test.go",
       "reason": "acceptance tests for resource widget",
-      "body_hash": "5ca5fecc8e90d38d"
+      "sha256": "073dd3b11305c089f7d02d05fd6f50fc5851218990aaec1b40c8abbe61ff6979"
     },
     {
       "path": "internal/provider/resource_widget_remote_test.go",
       "reason": "coverage tests for resource widget remote helpers",
-      "body_hash": "ba96000479c4feaa"
+      "sha256": "d952f60b056382dd3f055ccc4fcba86f11167cfeda59ffb695a480ff2df1b7d8"
     },
     {
       "path": "internal/provider/resource_widget_test.go",
       "reason": "unit tests for resource widget",
-      "body_hash": "556840b6b745c4a5"
+      "sha256": "7dcec1a2e22de0b3bdfb80880b54e8ddd60ecee13f4785de59b6d883e18fde8f"
     },
     {
       "path": "internal/provider/testing_helpers_test.go",
       "reason": "shared httptest helpers for coverage tests",
-      "body_hash": "f1de2f9edaa34d7e"
+      "sha256": "2c49952be0becd50cec1c1073872fefb8b264d03abc1415f1407e6ea1adec155",
+      "same_as": "complex-polymorphism"
     },
     {
       "path": "internal/provider/validators.go",
       "reason": "custom schema validators",
-      "body_hash": "94a192299dab9088"
+      "sha256": "783c0b154279a6e9ef28c94686e5fdc3bea0b7ab4f64646a40ebbb3c20146f16",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/wire_names.go",
+      "reason": "API names of nested attributes",
+      "sha256": "0227e018d4fe958fe9ceea737345a7901990608a8b44da9c31e5b2bf621386b8"
     },
     {
       "path": "main.go",
       "reason": "provider server entrypoint",
-      "body_hash": "8e2740562f4fe9a4"
+      "sha256": "5c667a97fb7b2e304814cc621423637466f4da327614bc737ed0492090347c90",
+      "same_as": "complex-polymorphism"
     },
     {
       "path": "terraform-registry-manifest.json",
       "reason": "Terraform Registry manifest",
-      "body_hash": "76ac85aa7f3a523b"
+      "sha256": "f809ab383cca0a5f83072981c64208cbd7fa67e986a86ee02dd2c82333221e32",
+      "same_as": "mycloud"
     }
   ],
   "warnings": [
-    "import suppressed: import target is computed-only"
+    "The generated provider has no default base URL"
   ]
 }

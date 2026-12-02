@@ -50,44 +50,40 @@ builds:
         goarch: arm64
 
 # The Terraform Registry installs providers only from zip archives; a tar.gz
-# package fails terraform init with "zip: not a valid zip file". Embed the
-# generated terraform-registry-manifest.json in every archive so terraform and
-# the registry can learn the provider's supported protocol versions without
-# launching the binary.
+# package fails terraform init with "zip: not a valid zip file".
 archives:
   - formats:
       - zip
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    files:
-      - src: terraform-registry-manifest.json
-        dst: terraform-registry-manifest.json
 
+# The Registry reads the provider's protocol versions from a release asset with
+# this name, which must be in the checksums file too. Without it, it assumes
+# protocol 5, which this provider does not support.
 checksum:
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
   name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
   algorithm: sha256
 
 signs:
   - artifacts: checksum
+    # The passphrase comes from gpg-agent, which the release workflow gives it
+    # when it imports the key. As an argument, every process could read it.
     args:
       - --batch
-      # Headless GPG in CI has no agent/pinentry: --pinentry-mode loopback with
-      # the passphrase passed via GPG_PASSPHRASE is what makes --detach-sign
-      # succeed on GitHub Actions runners.
-      - --pinentry-mode
-      - loopback
-      - --passphrase
-      - "{{ .Env.GPG_PASSPHRASE }}"
       - --local-user
       - "{{ .Env.GPG_FINGERPRINT }}"
       - --output
       - "${signature}"
       - --detach-sign
       - "${artifact}"
-    env:
-      - GPG_TTY=/dev/null
 
 release:
   draft: false
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
 
 changelog:
   use: github

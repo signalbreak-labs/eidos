@@ -1,5 +1,7 @@
 package ir
 
+import "encoding/json"
+
 // ObjectSchemaIR describes the shape of an object-level schema, such as the
 // schema of a resource, data source, action, or nested block. It is intentionally
 // narrower than SchemaIR because it only represents object-like aggregates.
@@ -21,14 +23,18 @@ type AttributeIR struct {
 	// WireName is the original OpenAPI property/parameter name when it differs
 	// from the Terraform attribute Name (which is snake_case and reserved-name
 	// sanitized). Request bodies, response mapping, and query/header parameters
-	// use WireName so the wire format matches the API (G14/G18).
+	// use WireName so the wire format matches the API.
 	WireName string `json:"wire_name,omitempty"`
 	// WirePath is the one-level API object containing this attribute when a
 	// managed-resource path parameter is promoted from a nested response shape
 	// (for example, metadata.name). Generated JSON conversion nests and unwraps
 	// the value through this parent while Terraform keeps the path parameter as
 	// a top-level attribute. Empty for ordinary attributes.
-	WirePath            string   `json:"wire_path,omitempty"`
+	WirePath string `json:"wire_path,omitempty"`
+	// WireDirection is WireRequest or WireResponse if the attribute is only for
+	// the property in requests or only for the one in responses, because these
+	// have different types. It is empty for an attribute that is for both.
+	WireDirection       string   `json:"wire_direction,omitempty"`
 	Schema              SchemaIR `json:"schema"`
 	Description         string   `json:"description,omitempty"`
 	MarkdownDescription string   `json:"markdown_description,omitempty"`
@@ -44,7 +50,7 @@ type AttributeIR struct {
 	// computed_attributes override: making such an attribute Computed-only
 	// would leave the request sending a value the practitioner can never
 	// supply (e.g. a required clusterId query param), breaking create and
-	// import (G39).
+	// import.
 	RequestInput bool `json:"request_input,omitempty"`
 	// PathParam marks an attribute folded into the schema from an operation
 	// path parameter (child resources: ManagedResourceSchemaWithDiagnostics
@@ -52,7 +58,35 @@ type AttributeIR struct {
 	// state; it is not a request-body property, so the generator's JSON body
 	// omits it (delete on the marshaled map) even though modelToJSONMap
 	// encodes the whole model.
-	PathParam          bool             `json:"path_param,omitempty"`
+	PathParam bool `json:"path_param,omitempty"`
+	// VersionOf names the write-only attribute of the same object whose changes
+	// this attribute announces (<name>_wo_version). It only exists in
+	// Terraform: Terraform cannot see that a write-only value changed, so a new
+	// version is what causes the update that sends it. The API never sees it.
+	VersionOf string `json:"version_of,omitempty"`
+	// ReadPresence says whether the response of a managed resource's read
+	// operation has the attribute's property: ReadAlways, ReadOptional, or
+	// empty when the API does not describe it as part of the response. It
+	// decides what it means when the property is missing.
+	ReadPresence string `json:"read_presence,omitempty"`
+	// PathPlaceholder is the path placeholder (e.g. "id") this attribute
+	// supplies when the attribute is named differently: a parent path
+	// parameter whose own name collides with a server-assigned response
+	// property — /projects/{id}/members/{userId} with a member `id` — is
+	// exposed as project_id so it does not shadow the child's id. The
+	// generator resolves a placeholder to the attribute carrying it before
+	// any name match.
+	PathPlaceholder string `json:"path_placeholder,omitempty"`
+	// WholeBody marks an attribute whose value is a whole request or response
+	// body, instead of one of the properties of an object.
+	WholeBody bool `json:"whole_body,omitempty"`
+	// Parameter is the name of the operation parameter that the attribute was
+	// created for. It is empty for an attribute of a body property, even if a
+	// parameter shares it.
+	Parameter string `json:"parameter,omitempty"`
+	// AlsoRequires names the attributes of the same object that must be set
+	// when this one is (JSON Schema dependentRequired).
+	AlsoRequires       []string         `json:"also_requires,omitempty"`
 	Deprecated         bool             `json:"deprecated,omitempty"`
 	DeprecationMessage string           `json:"deprecation_message,omitempty"`
 	Default            *any             `json:"default,omitempty"`
@@ -60,10 +94,24 @@ type AttributeIR struct {
 	Validators         []ValidatorIR    `json:"validators,omitempty"`
 }
 
+// The values of AttributeIR.WireDirection.
+const (
+	WireRequest  = "request"
+	WireResponse = "response"
+)
+
+// AttributeIR.ReadPresence values.
+const (
+	// ReadAlways: the response schema requires the property.
+	ReadAlways = "always"
+	// ReadOptional: the response schema declares the property as optional.
+	ReadOptional = "optional"
+)
+
 // ComputedOnly reports whether the attribute is server-populated and not
 // practitioner-settable: Computed with neither Required nor Optional. An
 // import ID must never target such an attribute — the practitioner cannot
-// know its value before the first read (G39).
+// know its value before the first read.
 func (a AttributeIR) ComputedOnly() bool {
 	return a.Computed && !a.Required && !a.Optional
 }
@@ -104,15 +152,22 @@ type BlockIR struct {
 // When a SchemaIR is embedded in an AttributeIR, the AttributeIR is the single
 // source of truth for those flags and the embedded SchemaIR carries only the
 // shape fields (Type/Collection/Union/Attributes/Blocks/...); producers and
-// consumers never read the flag copies on an embedded SchemaIR (N-49).
+// consumers never read the flag copies on an embedded SchemaIR.
 type SchemaIR struct {
-	Name                  string               `json:"name"`
-	Description           string               `json:"description,omitempty"`
-	Type                  PrimitiveType        `json:"type,omitempty"`
-	Collection            *CollectionType      `json:"collection,omitempty"`
-	Union                 *UnionType           `json:"union,omitempty"`
-	Attributes            []AttributeIR        `json:"attributes,omitempty"`
-	Blocks                []BlockIR            `json:"blocks,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Type        PrimitiveType   `json:"type,omitempty"`
+	Collection  *CollectionType `json:"collection,omitempty"`
+	Union       *UnionType      `json:"union,omitempty"`
+	Attributes  []AttributeIR   `json:"attributes,omitempty"`
+	Blocks      []BlockIR       `json:"blocks,omitempty"`
+	// VariantUnion marks an object node whose Attributes are the alternatives
+	// of a nested oneOf/anyOf, one Optional attribute per variant in spec
+	// order. Exactly one is set; on the wire the node is the set variant's
+	// value itself (not an object holding it). This gives a typed shape to a
+	// union that would otherwise render as Dynamic — which the plugin
+	// framework rejects inside a collection.
+	VariantUnion          bool                 `json:"variant_union,omitempty"`
 	Required              bool                 `json:"required,omitempty"`
 	Optional              bool                 `json:"optional,omitempty"`
 	Computed              bool                 `json:"computed,omitempty"`
@@ -124,17 +179,18 @@ type SchemaIR struct {
 	Default               *any                 `json:"default,omitempty"`
 	Validators            []ValidatorIR        `json:"validators,omitempty"`
 	PlanModifiers         []PlanModifierIR     `json:"plan_modifiers,omitempty"`
-	Format                string               `json:"format,omitempty"` // OpenAPI format: date-time, email, uuid, etc.
+	Format                string               `json:"format,omitempty"`  // OpenAPI format: date-time, email, uuid, etc.
+	Example               any                  `json:"example,omitempty"` // a scalar value from the specification, for placeholders
 	Pattern               string               `json:"pattern,omitempty"`
 	EnumValues            []any                `json:"enum_values,omitempty"`
 	Const                 *any                 `json:"const,omitempty"` // JSON Schema const: exact value match
 	MinLength             *int                 `json:"min_length,omitempty"`
 	MaxLength             *int                 `json:"max_length,omitempty"`
-	Minimum               *float64             `json:"minimum,omitempty"`
-	Maximum               *float64             `json:"maximum,omitempty"`
-	ExclusiveMinimum      *float64             `json:"exclusive_minimum,omitempty"` // JSON Schema 2020-12: strict > bound
-	ExclusiveMaximum      *float64             `json:"exclusive_maximum,omitempty"` // JSON Schema 2020-12: strict < bound
-	MultipleOf            *float64             `json:"multiple_of,omitempty"`       // JSON Schema: value must be divisible by this
+	Minimum               *json.Number         `json:"minimum,omitempty"`
+	Maximum               *json.Number         `json:"maximum,omitempty"`
+	ExclusiveMinimum      *json.Number         `json:"exclusive_minimum,omitempty"` // JSON Schema 2020-12: strict > bound
+	ExclusiveMaximum      *json.Number         `json:"exclusive_maximum,omitempty"` // JSON Schema 2020-12: strict < bound
+	MultipleOf            *json.Number         `json:"multiple_of,omitempty"`       // JSON Schema: value must be divisible by this
 	MinItems              *int                 `json:"min_items,omitempty"`
 	MaxItems              *int                 `json:"max_items,omitempty"`
 	MinProperties         *int                 `json:"min_properties,omitempty"`         // JSON Schema: min object property count
@@ -148,8 +204,7 @@ type SchemaIR struct {
 	PatternProperties     map[string]*SchemaIR `json:"pattern_properties,omitempty"`     // JSON Schema: regex-matched property schemas
 	PropertyNames         *SchemaIR            `json:"property_names,omitempty"`         // JSON Schema: validates property names
 	UnevaluatedProperties *SchemaIR            `json:"unevaluated_properties,omitempty"` // JSON Schema 2020-12: controls unevaluated properties
-	OriginalRef           string               `json:"original_ref,omitempty"`
-	// Source position tracking for schema nodes was removed (N-47): no producer
+	// Source position tracking for schema nodes was removed: no producer
 	// ever set SourceLocation, and its JSON tag diverged from
 	// diagnostics.SourceLocation (col vs column). Source traceability for
 	// diagnostics lives on the parser's Schema and the diagnostics themselves.

@@ -71,17 +71,10 @@ type DiscriminatorIR struct {
 	Mapping      map[string]string `json:"mapping"` // discriminator value → schema name
 }
 
-// Validate reports a single error describing the structural inconsistencies it
-// checks. It is a partial, top-level sanity check, not an exhaustive validator:
-// it verifies that the mutually exclusive shape fields (Type, Collection, Union)
-// are not set together and that Required and Optional are not both set. It does
-// NOT check every framework invariant — for example it does not flag
-// Required && Computed (invalid for a managed-resource attribute), it does not
-// flag Type set alongside Attributes/Blocks (an object shape should not also
-// carry a primitive Type), and it does not recurse into Collection.ElementType,
-// Union.Variants, or nested Attributes/Blocks. Callers that need deeper
-// validation must do so themselves (L-64: the prior doc overpromised "all
-// structural inconsistencies").
+// Validate reports whether the node itself is consistent: its shape fields
+// (Type, Collection, Union, and Attributes or Blocks) exclude each other, and
+// Required and Optional are not both set. It looks at this node only;
+// ValidateProviderIR walks the whole tree and checks the attributes and blocks.
 func (s SchemaIR) Validate() error {
 	var errs []string
 	if s.Type != "" && s.Collection != nil {
@@ -92,6 +85,9 @@ func (s SchemaIR) Validate() error {
 	}
 	if s.Collection != nil && s.Union != nil {
 		errs = append(errs, fmt.Sprintf("schema %q has both Collection and Union", s.Name))
+	}
+	if s.Type != "" && len(s.Attributes)+len(s.Blocks) > 0 {
+		errs = append(errs, fmt.Sprintf("schema %q has both Type=%q and attributes or blocks", s.Name, s.Type))
 	}
 	if s.Required && s.Optional {
 		errs = append(errs, fmt.Sprintf("schema %q has both Required and Optional set", s.Name))

@@ -31,15 +31,15 @@ func TestTerraformTestFile_Render(t *testing.T) {
 	got := buf.String()
 
 	wantSubstrings := []string{
-		`run "create_pet" {`,
-		"command = apply",
+		`run "plan_pet" {`,
+		"command = plan",
 		`module {`,
 		`source = "./tests/modules/pet"`,
 		"variables {",
 		`name = "example"`,
 		"assert {",
-		`condition     = output.id == "generated"`,
-		`error_message = "unexpected id"`,
+		`condition     = output.name == var.name`,
+		`error_message = "unexpected name"`,
 	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(got, want) {
@@ -85,8 +85,8 @@ func TestTerraformTestModuleFile_Render(t *testing.T) {
 		"type = string",
 		`resource "mycloud_pet" "example" {`,
 		"name = var.name",
-		`output "id" {`,
-		"value = mycloud_pet.example.id",
+		`output "name" {`,
+		"value = mycloud_pet.example.name",
 	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(got, want) {
@@ -96,7 +96,7 @@ func TestTerraformTestModuleFile_Render(t *testing.T) {
 }
 
 // TestTerraformTestModuleFile_NestedRequiredPrimitivesNotVarReferenced locks in
-// the M-55 fix: required primitives nested inside object attributes, blocks,
+// the fix: required primitives nested inside object attributes, blocks,
 // or collection elements are rendered with inline placeholder values, never as
 // var.<name> references. Only direct top-level required primitives get a variable
 // declaration, so a nested var.<name> would be an undeclared-variable error in
@@ -154,7 +154,7 @@ func TestTerraformTestModuleFile_NestedRequiredPrimitivesNotVarReferenced(t *tes
 	if !strings.Contains(got, `variable "name" {`) {
 		t.Errorf("expected a variable declaration for the top-level name, missing from:\n%s", got)
 	}
-	// Nested primitives must NOT be var.-referenced (M-55).
+	// Nested primitives must NOT be var.-referenced.
 	for _, bad := range []string{"inner = var.inner", "mode = var.mode"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("nested primitive rendered as %q (undeclared variable); should use an inline value. content:\n%s", bad, got)
@@ -241,33 +241,6 @@ func TestSchemaExampleLiteral_UnconstrainedMatchesPrimitiveExampleValue(t *testi
 	}
 }
 
-// TestTerraformTestExpectedIDValue_MatchesCreateIDPlaceholder asserts that the
-// .tftest.hcl expected id value matches the placeholder produced by the generated
-// provider's stub Create implementation.
-func TestTerraformTestExpectedIDValue_MatchesCreateIDPlaceholder(t *testing.T) {
-	cases := []struct {
-		typ  ir.PrimitiveType
-		want string
-	}{
-		{ir.TypeString, `"generated"`},
-		{ir.TypeInt, "1"},
-		{ir.TypeFloat, "1.0"},
-		{ir.TypeBool, "true"},
-		{ir.TypeDynamic, "null"},
-		{"unknown", `"generated"`},
-	}
-	for _, tc := range cases {
-		t.Run(string(tc.typ), func(t *testing.T) {
-			if got := terraformTestExpectedIDValue(tc.typ); got != tc.want {
-				t.Errorf("terraformTestExpectedIDValue(%q) = %q, want %q", tc.typ, got, tc.want)
-			}
-			if got := terraformTestExpectedIDValue(tc.typ); got != createIDPlaceholder(tc.typ) {
-				t.Errorf("terraformTestExpectedIDValue(%q) = %q, createIDPlaceholder(%q) = %q; want equal", tc.typ, got, tc.typ, createIDPlaceholder(tc.typ))
-			}
-		})
-	}
-}
-
 // TestWriteTerraformCLIConfig verifies the generated .terraformrc content and
 // ensures the provider source address and binary path are properly quoted.
 func TestWriteTerraformCLIConfig(t *testing.T) {
@@ -298,14 +271,14 @@ func TestWriteTerraformCLIConfig(t *testing.T) {
 
 // TestTerraformTestFiles_Integration generates a minimal provider module with a
 // managed resource and its Terraform test files, then runs terraform test
-// against the generated provider. The fixture resource has a complete CRUD
-// mapping, so its Create body is wired to the generated API client; with no
-// servers in the fixture IR the client's base URL is empty and the apply fails
-// with a clear runtime HTTP error. The test verifies that the generated HCL is
-// valid and that the failure surfaces the wired operation's diagnostic.
+// against the generated provider. The tests only plan, so they pass without an
+// API.
 func TestTerraformTestFiles_Integration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping terraform test integration in short mode")
+	}
+	if os.Getenv("EIDOS_RUN_NETWORK_TESTS") != "1" {
+		t.Skip("set EIDOS_RUN_NETWORK_TESTS=1 to run terraform init and terraform test")
 	}
 	if _, err := exec.LookPath("terraform"); err != nil {
 		t.Skip("terraform binary not found in PATH")
@@ -360,11 +333,8 @@ func TestTerraformTestFiles_Integration(t *testing.T) {
 	testCmd.Env = append(os.Environ(), "TF_CLI_CONFIG_FILE="+filepath.Join(tmp, ".terraformrc"))
 	out, err := testCmd.CombinedOutput()
 	output := string(out)
-	if err == nil {
-		t.Fatalf("expected terraform test to fail because the fixture provider has no reachable API endpoint; got success:\n%s", output)
-	}
-	if !strings.Contains(output, "Error creating mycloud_pet") {
-		t.Fatalf("expected terraform test output to contain the wired create diagnostic; got:\n%s", output)
+	if err != nil || !strings.Contains(output, "1 passed, 0 failed") {
+		t.Fatalf("terraform test failed: %v\n%s", err, output)
 	}
 }
 

@@ -93,11 +93,11 @@ paths:
 	content := string(data)
 	for _, want := range []string{
 		"provider:",
-		"name: generated",
+		"name: test-api",
 		"version: 0.1.0",
 		"spec:",
 		"format: openapi3",
-		spec,
+		"path: " + filepath.Base(spec),
 	} {
 		if !strings.Contains(content, want) {
 			t.Errorf("expected generated config to contain %q, got:\n%s", want, content)
@@ -108,8 +108,8 @@ paths:
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		t.Fatalf("generated config is not valid YAML: %v\n%s", err, content)
 	}
-	if cfg.Provider.Name != "generated" {
-		t.Errorf("expected provider name generated, got %q", cfg.Provider.Name)
+	if cfg.Provider.Name != "test-api" {
+		t.Errorf("expected provider name test-api, got %q", cfg.Provider.Name)
 	}
 	if cfg.Provider.Version != "0.1.0" {
 		t.Errorf("expected provider version 0.1.0, got %q", cfg.Provider.Version)
@@ -117,8 +117,8 @@ paths:
 	if cfg.Spec.Format != "openapi3" {
 		t.Errorf("expected spec format openapi3, got %q", cfg.Spec.Format)
 	}
-	if cfg.Spec.Path != spec {
-		t.Errorf("expected spec path %q, got %q", spec, cfg.Spec.Path)
+	if want := filepath.Base(spec); cfg.Spec.Path != want {
+		t.Errorf("expected spec path %q, got %q", want, cfg.Spec.Path)
 	}
 
 	stdout := out.String()
@@ -326,7 +326,7 @@ paths:
 			wantFormat: "openapi31",
 		},
 		{
-			// N-57: error-severity diagnostics (duplicate operationIds) must
+			// Error-severity diagnostics (duplicate operationIds) must
 			// withhold the starter config, mirroring the MCP generate-config tool.
 			name: "duplicate operationIds refuses write",
 			specContent: `openapi: 3.0.0

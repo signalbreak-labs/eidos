@@ -12,19 +12,17 @@ package ir
 // HasRenew and HasClose are convenience flags that duplicate the nil-ness of
 // RenewMapping/CloseMapping. The invariant is HasRenew == (RenewMapping != nil)
 // and HasClose == (CloseMapping != nil): producers (transformer, api handler)
-// set the pointer and the flag together, and the generator keys the
-// WithRenew/WithClose interface assertion off the flag. The mapping pointer is
-// the source of truth; a hand-constructed IR that sets HasRenew without a
-// non-nil RenewMapping violates the contract and would emit a WithRenew
-// assertion whose Renew method has no backing mapping (L-62: this redundancy is
-// documented rather than mechanically enforced because the generator's Renew
-// body is an honest scaffold either way; keep the two consistent when
-// constructing the IR by hand).
+// set the pointer and the flag together. The generator implements Renew and
+// Close when there is a mapping whose request it can send. The mapping pointer
+// is the source of truth, and ValidateProviderIR reports a flag that disagrees
+// with it.
 type EphemeralResourceIR struct {
-	Name            string              `json:"name"`
-	FullName        string              `json:"full_name,omitempty"`
-	TypeName        string              `json:"type_name,omitempty"`
-	Description     string              `json:"description,omitempty"`
+	Name        string `json:"name"`
+	FullName    string `json:"full_name,omitempty"`
+	TypeName    string `json:"type_name,omitempty"`
+	Description string `json:"description,omitempty"`
+	// Docs is what else the documentation page says.
+	Docs            DocsIR              `json:"docs,omitzero"`
 	ConfigSchema    ObjectSchemaIR      `json:"config_schema"`
 	ResultSchema    ObjectSchemaIR      `json:"result_schema"`
 	OpenMapping     OperationMappingIR  `json:"open_mapping"`
@@ -32,6 +30,5 @@ type EphemeralResourceIR struct {
 	CloseMapping    *OperationMappingIR `json:"close_mapping,omitempty"`
 	HasRenew        bool                `json:"has_renew,omitempty"`
 	HasClose        bool                `json:"has_close,omitempty"`
-	Tags            []string            `json:"tags,omitempty"`
 	SourceOperation string              `json:"source_operation,omitempty"`
 }

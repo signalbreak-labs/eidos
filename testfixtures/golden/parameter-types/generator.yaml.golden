@@ -1,0 +1,30 @@
+provider:
+    name: parameter-types-api
+    display_name: terraform-provider-parameter-types-api
+    version: 0.1.0
+    description: Spec exercising path, query, header, and cookie parameter types.
+    protocol_version: 6
+servers:
+    - url: https://example.com
+datasource_overrides:
+    - operation: listItems
+      datasource_name: list_items
+      description: List items
+    - operation: getItem
+      datasource_name: get_item
+      description: Get an item
+action_overrides:
+    - operation: deleteItem
+      name: delete_item
+      description: Delete an item
+list_resource_overrides:
+    - resource: ""
+      operation: listItems
+      config_schema:
+        - name: page
+          type: integer
+          optional: true
+        - name: per_page
+          type: integer
+          optional: true
+generate_terraform_tests: false

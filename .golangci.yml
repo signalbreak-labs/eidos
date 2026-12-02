@@ -103,7 +103,7 @@ linters:
       # used `text: "Error return value.*is not checked"` whose `.*` matched
       # errcheck's message for every finding (both unchecked function calls and
       # unchecked type assertions), silently disabling errcheck for all test
-      # files (M-60). The narrowed pattern below excludes only unchecked type
+      # files. The narrowed pattern below excludes only unchecked type
       # assertions — a wrong type panics as a loud test failure, so it is not a
       # silent issue — while keeping errcheck active for unchecked function calls,
       # which fail silently. Test code that intentionally ignores a function's

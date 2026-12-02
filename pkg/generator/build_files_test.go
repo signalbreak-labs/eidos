@@ -3,7 +3,7 @@ package generator
 import (
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -127,7 +127,7 @@ func TestGNUmakefile(t *testing.T) {
 		t.Errorf("GNUmakefile must start with %q so make defaults to help; got:\n%s", "default: help", content)
 	}
 	if strings.Contains(content, "tools/ directory not found") {
-		t.Errorf("GNUmakefile should not hard-fail when tools/ is absent (M-9):\n%s", content)
+		t.Errorf("GNUmakefile should not hard-fail when tools/ is absent:\n%s", content)
 	}
 
 	// Recipe lines must be tab-indented or Make will refuse to parse the file.
@@ -177,9 +177,6 @@ func TestGoreleaser(t *testing.T) {
 		"\"386\"",
 		"formats:",
 		"- zip",
-		"files:",
-		"- src: terraform-registry-manifest.json",
-		"  dst: terraform-registry-manifest.json",
 		"name_template: \"{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}\"",
 		"name_template: \"{{ .ProjectName }}_{{ .Version }}_SHA256SUMS\"",
 		"algorithm: sha256",
@@ -215,8 +212,13 @@ func TestGoreleaser(t *testing.T) {
 	if len(gr.Archives) == 0 || len(gr.Archives[0].Formats) == 0 || gr.Archives[0].Formats[0] != "zip" {
 		t.Errorf("goreleaser archives[0].formats = %v, want [zip]", gr.Archives[0].Formats)
 	}
-	if len(gr.Archives[0].Files) == 0 || gr.Archives[0].Files[0].Src != "terraform-registry-manifest.json" {
-		t.Errorf("goreleaser archives[0].files = %+v, want embedded terraform-registry-manifest.json", gr.Archives[0].Files)
+	// The Registry reads the manifest from a checksummed release asset.
+	manifest := []goreleaserExtraFile{{
+		Glob:         "terraform-registry-manifest.json",
+		NameTemplate: "{{ .ProjectName }}_{{ .Version }}_manifest.json",
+	}}
+	if !slices.Equal(gr.Checksum.ExtraFiles, manifest) || !slices.Equal(gr.Release.ExtraFiles, manifest) {
+		t.Errorf("extra files = %v (checksum), %v (release), want %v in both", gr.Checksum.ExtraFiles, gr.Release.ExtraFiles, manifest)
 	}
 	if len(gr.Signs) != 0 {
 		t.Errorf("unsigned .goreleaser.yml signs = %+v, want empty", gr.Signs)
@@ -241,14 +243,13 @@ func TestGoreleaser_Signed(t *testing.T) {
 		"artifacts: checksum",
 		"GPG_FINGERPRINT",
 		"--detach-sign",
-		"--pinentry-mode",
-		"loopback",
-		"GPG_PASSPHRASE",
-		"GPG_TTY=/dev/null",
 	} {
 		if !strings.Contains(content, want) {
 			t.Errorf("signed .goreleaser.yml missing %q\ncontent:\n%s", want, content)
 		}
+	}
+	if strings.Contains(content, "PASSPHRASE") {
+		t.Errorf("the passphrase must not be an argument of gpg:\n%s", content)
 	}
 
 	var gr goreleaserConfig
@@ -267,6 +268,11 @@ func TestGoreleaser_Signed(t *testing.T) {
 	}
 }
 
+type goreleaserExtraFile struct {
+	Glob         string `yaml:"glob"`
+	NameTemplate string `yaml:"name_template"`
+}
+
 type goreleaserConfig struct {
 	Version int `yaml:"version"`
 	Before  struct {
@@ -279,14 +285,14 @@ type goreleaserConfig struct {
 	} `yaml:"builds"`
 	Archives []struct {
 		Formats []string `yaml:"formats"`
-		Files   []struct {
-			Src string `yaml:"src"`
-			Dst string `yaml:"dst"`
-		} `yaml:"files"`
 	} `yaml:"archives"`
 	Checksum struct {
-		Algorithm string `yaml:"algorithm"`
+		Algorithm  string                `yaml:"algorithm"`
+		ExtraFiles []goreleaserExtraFile `yaml:"extra_files"`
 	} `yaml:"checksum"`
+	Release struct {
+		ExtraFiles []goreleaserExtraFile `yaml:"extra_files"`
+	} `yaml:"release"`
 	Signs []struct {
 		Artifacts string   `yaml:"artifacts"`
 		Args      []string `yaml:"args"`
@@ -310,11 +316,8 @@ func TestReleaseWorkflow(t *testing.T) {
 		"on:",
 		"tags:",
 		"jobs:",
-		"actions/checkout@v4",
-		"actions/setup-go@v5",
-		"goreleaser/goreleaser-action@v6",
 		"GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
-		"Configure GPG_PRIVATE_KEY",
+		"remove sign_release: false from generator.yaml",
 	} {
 		if !strings.Contains(content, want) {
 			t.Errorf("release workflow missing %q\ncontent:\n%s", want, content)
@@ -323,8 +326,7 @@ func TestReleaseWorkflow(t *testing.T) {
 
 	for _, unwanted := range []string{
 		"Import GPG key",
-		"crazy-max/ghaction-import-gpg@v6",
-		"GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}",
+		"GPG_",
 	} {
 		if strings.Contains(content, unwanted) {
 			t.Errorf("unsigned release workflow unexpectedly contains %q\ncontent:\n%s", unwanted, content)
@@ -352,8 +354,8 @@ func TestReleaseWorkflow_Signed(t *testing.T) {
 	content := readFile(t, h.OutputDir, ".github/workflows/release.yml")
 	for _, want := range []string{
 		"Import GPG key",
-		"crazy-max/ghaction-import-gpg@v6",
 		"GPG_PRIVATE_KEY",
+		"set sign_release to false in",
 		"GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}",
 		"GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}",
 	} {
@@ -570,7 +572,7 @@ func TestBuildConfig_Validate(t *testing.T) {
 			wantErr: "ProtocolVersions[0] cannot be whitespace-only",
 		},
 		{
-			name: "provider name with space (M-10)",
+			name: "provider name with space",
 			cfg: BuildConfig{
 				ProviderName: "my cloud",
 				Namespace:    "acme",
@@ -578,7 +580,7 @@ func TestBuildConfig_Validate(t *testing.T) {
 			wantErr: `ProviderName "my cloud" must match`,
 		},
 		{
-			name: "provider name with colon (M-10)",
+			name: "provider name with colon",
 			cfg: BuildConfig{
 				ProviderName: "my:cloud",
 				Namespace:    "acme",
@@ -586,7 +588,7 @@ func TestBuildConfig_Validate(t *testing.T) {
 			wantErr: `ProviderName "my:cloud" must match`,
 		},
 		{
-			name: "namespace with slash (M-10)",
+			name: "namespace with slash",
 			cfg: BuildConfig{
 				ProviderName: "mycloud",
 				Namespace:    "ac/me",
@@ -594,7 +596,7 @@ func TestBuildConfig_Validate(t *testing.T) {
 			wantErr: `Namespace "ac/me" must match`,
 		},
 		{
-			name: "namespace with hyphen accepted (M-10)",
+			name: "namespace with hyphen accepted",
 			cfg: BuildConfig{
 				ProviderName: "mycloud",
 				Namespace:    "ac-me-org",
@@ -603,7 +605,7 @@ func TestBuildConfig_Validate(t *testing.T) {
 		{
 			// Terraform v1.14.7 rejects dots in the provider namespace
 			// ("Invalid provider namespace"), matching registrySegmentPattern.
-			name: "namespace with dot rejected (M-10)",
+			name: "namespace with dot rejected",
 			cfg: BuildConfig{
 				ProviderName: "mycloud",
 				Namespace:    "ac.me-org",
@@ -675,21 +677,61 @@ func sliceContains(haystack []string, needle string) bool {
 	return false
 }
 
-func TestDefaultGoVersionMatchesRuntime(t *testing.T) {
-	// runtime.Version returns strings like "go1.26.5" or "devel ...".
-	// For released toolchains, the major.minor prefix must match DefaultGoVersion
-	// so generated providers do not drift from the generator's own Go version.
-	ver := runtime.Version()
-	if !strings.HasPrefix(ver, "go") {
-		t.Skipf("non-release Go runtime %q; cannot verify version drift", ver)
+// TestGoMod_GoVersionIsFixed checks that the go directive does not follow the Go
+// version eidos is built with.
+func TestGoMod_GoVersionIsFixed(t *testing.T) {
+	h := Harness{OutputDir: t.TempDir()}
+	if err := h.Generate([]File{GoMod(BuildConfig{ProviderName: "mycloud", Namespace: "acme"})}); err != nil {
+		t.Fatalf("Generate() error = %v", err)
 	}
-	parts := strings.Split(strings.TrimPrefix(ver, "go"), ".")
-	if len(parts) < 2 {
-		t.Fatalf("unexpected runtime version %q", ver)
+	if got := readFile(t, h.OutputDir, "go.mod"); !strings.Contains(got, "\ngo 1.26.0\n") {
+		t.Errorf("go.mod does not have the go directive of every eidos build:\n%s", got)
 	}
-	want := parts[0] + "." + parts[1]
-	if DefaultGoVersion != want {
-		t.Errorf("DefaultGoVersion = %q, want %q (from runtime %s); update DefaultGoVersion or the CI toolchain", DefaultGoVersion, want, ver)
+}
+
+// TestGoMod_FloorsAndOverrides pins the indirect security floors and the
+// go_module overrides: toolchain line, a direct pin replaced, a floor raised,
+// and a new module added as indirect.
+func TestGoMod_FloorsAndOverrides(t *testing.T) {
+	render := func(cfg BuildConfig) string {
+		t.Helper()
+		h := Harness{OutputDir: t.TempDir()}
+		if err := h.Generate([]File{GoMod(cfg)}); err != nil {
+			t.Fatalf("Generate() error = %v", err)
+		}
+		return readFile(t, h.OutputDir, "go.mod")
+	}
+	base := BuildConfig{ProviderName: "mycloud", Namespace: "acme"}
+	got := render(base)
+	for path, v := range IndirectRequirementFloors {
+		if want := "\t" + path + " " + v + " // indirect\n"; !strings.Contains(got, want) {
+			t.Errorf("go.mod missing floor %q\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "toolchain") {
+		t.Errorf("no toolchain line expected by default\n%s", got)
+	}
+
+	base.GoVersion = "1.26.3"
+	base.Toolchain = "go1.26.11"
+	base.Requires = map[string]string{
+		"github.com/hashicorp/terraform-plugin-go": "v0.32.0",
+		"golang.org/x/net":                         "v0.63.0",
+		"golang.org/x/crypto":                      "v0.59.0",
+	}
+	got = render(base)
+	for _, want := range []string{
+		"go 1.26.3\n\ntoolchain go1.26.11\n",
+		"\tgithub.com/hashicorp/terraform-plugin-go v0.32.0\n",
+		"\tgolang.org/x/net v0.63.0 // indirect\n",
+		"\tgolang.org/x/crypto v0.59.0 // indirect\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("go.mod missing %q\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "golang.org/x/net v0.62.0") || strings.Contains(got, "terraform-plugin-go "+TerraformPluginGoVersion) {
+		t.Errorf("overridden pins must replace the defaults\n%s", got)
 	}
 }
 
@@ -708,7 +750,7 @@ func TestDynamicReleaseWorkflow_Defaults(t *testing.T) {
 		"release:",
 		"needs: generate-and-tag",
 		"container:",
-		"image: " + defaultDynamicReleaseImage,
+		"image: \"ghcr.io/signalbreak-labs/eidos:latest\"",
 		// Regeneration is config-driven (keeps generator.yaml overrides) and is
 		// not passed a --spec unless the user overrides it.
 		"eidos generate --config generator.yaml --skip-build --output . --force",
@@ -720,16 +762,13 @@ func TestDynamicReleaseWorkflow_Defaults(t *testing.T) {
 		"go test -buildvcs=false ./...",
 		// Only the tag is pushed; the generated provider code is force-added
 		// because .gitignore marks it as ignored on the default branch.
-		"git add -f go.mod go.sum main.go internal/ docs/ examples/ README.md .eidos-generated.json",
+		"git add -f",
 		"git push origin \"${VERSION}\"",
-		"setup-go@v5",
 		"go-version-file: 'go.mod'",
-		"goreleaser/goreleaser-action@v6",
 		"GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
 		// Signed-by-default: the release job imports a GPG key and forwards the
-		// fingerprint and passphrase to GoReleaser.
+		// fingerprint to GoReleaser.
 		"Import GPG key",
-		"crazy-max/ghaction-import-gpg@v6",
 		"GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}",
 		"GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}",
 	} {
@@ -764,9 +803,8 @@ func TestDynamicReleaseWorkflow_Unsigned(t *testing.T) {
 	content := readFile(t, h.OutputDir, ".github/workflows/regenerate-and-release.yml")
 	for _, unwanted := range []string{
 		"Import GPG key",
-		"crazy-max/ghaction-import-gpg@v6",
-		"GPG_FINGERPRINT:",
-		"GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}",
+		"import_gpg",
+		"secrets.GPG_",
 	} {
 		if strings.Contains(content, unwanted) {
 			t.Errorf("unsigned dynamic workflow unexpectedly contains %q\ncontent:\n%s", unwanted, content)
@@ -780,11 +818,11 @@ func TestDynamicReleaseWorkflow_Overrides(t *testing.T) {
 		t.Fatalf("Generate() error = %v", err)
 	}
 	content := readFile(t, h.OutputDir, ".github/workflows/regenerate-and-release.yml")
-	if !strings.Contains(content, "image: ghcr.io/example/eidos:v0.4.2") {
+	if !strings.Contains(content, `image: "ghcr.io/example/eidos:v0.4.2"`) {
 		t.Errorf("expected overridden image, got:\n%s", content)
 	}
 	// An explicit spec_path is appended as a --spec override on top of --config.
-	if !strings.Contains(content, "eidos generate --config generator.yaml --skip-build --output . --force --spec openapi.yaml") {
+	if !strings.Contains(content, "eidos generate --config generator.yaml --skip-build --output . --force --spec \"$SPEC_PATH\"") || !strings.Contains(content, `SPEC_PATH: "openapi.yaml"`) {
 		t.Errorf("expected overridden spec path, got:\n%s", content)
 	}
 }

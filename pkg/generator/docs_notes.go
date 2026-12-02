@@ -9,9 +9,7 @@ import (
 
 // Doc-page admonitions. The honest-body invariant (AGENTS.md) requires unwired
 // constructs to fail loud at runtime; these notes extend it to the generated
-// documentation so an unwired construct never looks fully functional on paper
-// (the gigavuecore audit's grep for "not wired" under docs/ returned zero hits
-// while 87 scaffolded bodies shipped, §3.4).
+// documentation so an unwired construct never looks fully functional on paper.
 
 // docsNotWired is the admonition for a construct whose generated body is an
 // honest scaffold: it fails with the "not wired to a remote API endpoint"
@@ -102,7 +100,7 @@ func dataSourceDocsNotes(ds ir.DataSourceIR) []string {
 // Sensitive in the action schema.
 func actionDocsNotes(a ir.ActionIR) []string {
 	notes := []string{docsActionTFVersionNote}
-	if !planActionWiring(a).wired {
+	if planActionWiring(a).invoke == nil {
 		notes = append(notes, docsNotWired("action"))
 	}
 	if secret := docsUnmarkableSecretNote("action", a.UnmarkableSensitiveAttrs); secret != "" {
@@ -113,20 +111,32 @@ func actionDocsNotes(a ir.ActionIR) []string {
 
 // ephemeralResourceDocsNotes returns the admonitions to render on an ephemeral
 // resource's doc page: the not-wired note when its Open keeps the honest
-// scaffold.
+// scaffold, and otherwise what the provider does not do although the API can.
 func ephemeralResourceDocsNotes(er ir.EphemeralResourceIR) []string {
-	if !planEphemeralWiring(er).wired {
+	plan := planEphemeralWiring(er)
+	if !plan.wired {
 		return []string{docsNotWired("ephemeral resource")}
 	}
-	return nil
+	var notes []string
+	if plan.closeReason != "" {
+		notes = append(notes, "~> **Note:** The provider does not close this ephemeral resource in the API after use. What it opens stays valid until it expires.")
+	}
+	if plan.renewReason != "" || (plan.renew != nil && plan.expiry == nil) {
+		notes = append(notes, "~> **Note:** The provider does not renew this ephemeral resource. It can expire during long Terraform runs.")
+	}
+	return notes
 }
 
 // listResourceDocsNotes returns the admonitions to render on a list resource's
 // doc page: the Terraform 1.14 requirement note (`terraform query` does not
-// exist in older CLI versions), plus the unmarkable-secret note when a
-// secret-named attribute cannot be marked Sensitive in the list schema.
+// exist in older CLI versions), the not-wired note when its List keeps the
+// honest scaffold, and the unmarkable-secret note when a secret-named attribute
+// cannot be marked Sensitive in the list schema.
 func listResourceDocsNotes(lr ir.ListResourceIR) []string {
 	notes := []string{docsListResourceTFVersionNote}
+	if !planListResourceWiring(lr).wired {
+		notes = append(notes, docsNotWired("list resource"))
+	}
 	if secret := docsUnmarkableSecretNote("list resource", lr.UnmarkableSensitiveAttrs); secret != "" {
 		notes = append(notes, secret)
 	}
@@ -150,5 +160,5 @@ func docsUnmarkableSecretNote(kind string, attrs []string) string {
 // Provider-defined functions are never wired to remote API endpoints by eidos
 // (F4), so every function page carries the not-wired note.
 func functionDocsNotes() []string {
-	return []string{docsNotWired("function")}
+	return []string{"~> **Note:** This function is not wired to a remote API endpoint. " + functionUnwiredReason + ". Calling it returns an error until its Run method is written by hand."}
 }

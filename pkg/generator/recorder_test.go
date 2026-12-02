@@ -6,59 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/signalbreak-labs/eidos/pkg/config"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
-
-func TestRecorderCollectsEntries(t *testing.T) {
-	rec := NewRecorder()
-	rec.Record("main.go", "entrypoint")
-	rec.Record("provider.go", "provider schema")
-
-	if rec.Len() != 2 {
-		t.Fatalf("expected 2 entries, got %d", rec.Len())
-	}
-
-	entries := rec.Entries()
-	if entries[0].Path != "main.go" || entries[0].Reason != "entrypoint" {
-		t.Fatalf("unexpected first entry: %+v", entries[0])
-	}
-	if entries[1].Path != "provider.go" || entries[1].Reason != "provider schema" {
-		t.Fatalf("unexpected second entry: %+v", entries[1])
-	}
-}
-
-func TestRecorderDeduplicatesByPath(t *testing.T) {
-	rec := NewRecorder()
-	rec.Record("main.go", "first reason")
-	rec.Record("main.go", "second reason")
-
-	if rec.Len() != 1 {
-		t.Fatalf("expected duplicate path to be ignored, got %d entries", rec.Len())
-	}
-	if rec.Entries()[0].Reason != "first reason" {
-		t.Fatalf("expected first reason to be retained, got %q", rec.Entries()[0].Reason)
-	}
-}
-
-func TestRecorderIgnoresEmptyPath(t *testing.T) {
-	rec := NewRecorder()
-	rec.Record("", "no path")
-	if rec.Len() != 0 {
-		t.Fatalf("expected empty path to be ignored, got %d entries", rec.Len())
-	}
-}
-
-func TestRecorderNilSafe(t *testing.T) {
-	var rec *Recorder
-	rec.Record("main.go", "should not panic")
-	if rec.Len() != 0 {
-		t.Fatalf("nil recorder should report 0 entries")
-	}
-	if rec.Entries() != nil {
-		t.Fatalf("nil recorder should return nil entries")
-	}
-	rec.Sort()
-}
 
 func TestRecorderSort(t *testing.T) {
 	rec := NewRecorder()
@@ -94,7 +44,6 @@ func TestCollectFromProviderIR_Nil(t *testing.T) {
 	paths := pathsFrom(entries)
 	want := []string{
 		"internal/client/client.go",
-		"internal/client/models.go",
 		"internal/client/errors.go",
 		"internal/client/retry.go",
 		"internal/client/pagination.go",
@@ -112,7 +61,7 @@ func TestCollectFromProviderIR_Nil(t *testing.T) {
 	}
 	assertContainsPaths(t, paths, want)
 	// A nil provider has no security schemes, so auth.go must not be recorded
-	// (H-13: record mode previously invented auth.go for auth-less APIs).
+	// (record mode previously invented auth.go for auth-less APIs).
 	assertNotContains(t, paths, "internal/client/auth.go")
 	assertNotContains(t, paths, "Makefile")
 }
@@ -172,11 +121,10 @@ func TestCollectFromProviderIR_FullProvider(t *testing.T) {
 	assertContains(t, paths, "docs/index.md")
 	assertContains(t, paths, "generator.yaml")
 	// This provider declares no security schemes, so auth.go is not emitted
-	// (H-13) and the writer's full client set must be present without it.
+	// and the writer's full client set must be present without it.
 	assertNotContains(t, paths, "internal/client/auth.go")
 	assertContainsPaths(t, paths, []string{
 		"internal/client/client.go",
-		"internal/client/models.go",
 		"internal/client/errors.go",
 		"internal/client/retry.go",
 		"internal/client/pagination.go",
@@ -273,6 +221,7 @@ func TestFileName(t *testing.T) {
 
 func TestRun_RecordMode(t *testing.T) {
 	provider := &ir.ProviderIR{
+		Name:      "petstore",
 		Resources: []ir.ResourceIR{{Name: "pet"}},
 	}
 
@@ -286,8 +235,8 @@ func TestRun_RecordMode(t *testing.T) {
 	assertContains(t, paths, "internal/provider/resource_pet.go")
 }
 
-// TestRecordMatchesWriteMode is the central regression test for H-11, H-12,
-// H-13, and H-14: the file list produced by record mode (dry-run) must exactly
+// TestRecordMatchesWriteMode is the central regression test for dry runs. The
+// file list produced by record mode (dry-run) must exactly
 // match the file list produced by write mode for the same provider and options.
 // Before the fixes, the recorder used a different snake_case implementation,
 // recorded "Makefile" while the writer wrote "GNUmakefile", recorded the wrong
@@ -500,8 +449,8 @@ func TestDynamicReleaseOptIn(t *testing.T) {
 // TestOnlyBuildWithDynamicRelease verifies that --only-build honors
 // IncludeDynamicRelease: the regenerate-and-release workflow is emitted in both
 // record and write paths alongside the static scaffolding, and record/write
-// parity holds. Without M-78, OnlyBuild short-circuited before the dynamic
-// workflow and the flag was silently dropped (regression guard for M-78).
+// parity holds. Without this, OnlyBuild short-circuited before the dynamic
+// workflow and the flag was silently dropped (regression guard).
 func TestOnlyBuildWithDynamicRelease(t *testing.T) {
 	provider := &ir.ProviderIR{Name: "mycloud", Version: "0.1.0"}
 	cfg := BuildConfigFromIR(provider)
@@ -583,7 +532,7 @@ func TestRun_WriteMode(t *testing.T) {
 	assertContains(t, pathsFrom(entries), "internal/provider/provider.go")
 }
 
-// TestRun_WriteModeReturnsFilesActuallyWritten locks in the N-30 fix: the
+// TestRun_WriteModeReturnsFilesActuallyWritten checks that the
 // write-mode return value is built from the files actually written to disk,
 // not re-run through the record-mode collector. Every returned entry must have
 // a real file on disk, and every file written must appear in the returned
@@ -612,12 +561,12 @@ func TestRun_WriteModeReturnsFilesActuallyWritten(t *testing.T) {
 	for _, p := range onDisk {
 		if p == manifestName {
 			// .eidos-generated.json is write-mode bookkeeping, not a provider
-			// deliverable, so it is deliberately outside the returned plan
-			// (N-70). Every other written file must appear in the plan.
+			// deliverable, so it is deliberately outside the returned plan.
+			// Every other written file must appear in the plan.
 			continue
 		}
 		if _, ok := returned[p]; !ok {
-			t.Errorf("file %q was written to disk but is missing from the write-mode plan (N-30)", p)
+			t.Errorf("file %q was written to disk but is missing from the write-mode plan", p)
 		}
 	}
 }
@@ -648,7 +597,7 @@ func TestRun_WriteModeForceOverwrites(t *testing.T) {
 	}
 }
 
-// TestRun_WriteModeForceRemovesStaleFiles locks in the N-70 fix: a forced
+// TestRun_WriteModeForceRemovesStaleFiles checks that a forced
 // regeneration deletes the files a previous write-mode run generated that the
 // current spec no longer produces (a renamed/removed resource), prunes the
 // now-empty directories (the removed resource's example subdir), and never
@@ -689,7 +638,7 @@ func TestRun_WriteModeForceRemovesStaleFiles(t *testing.T) {
 	}
 
 	if _, err := os.Stat(filepath.Join(out, filepath.FromSlash(oldFile))); !os.IsNotExist(err) {
-		t.Errorf("stale %q was not removed by the forced regeneration (N-70)", oldFile)
+		t.Errorf("stale %q was not removed by the forced regeneration", oldFile)
 	}
 	if _, err := os.Stat(oldExampleDir); !os.IsNotExist(err) {
 		t.Errorf("empty example directory %q was not pruned after stale removal", oldExampleDir)
@@ -721,7 +670,7 @@ func TestRun_WriteModeForceRemovesStaleFiles(t *testing.T) {
 }
 
 // TestRun_WriteModeOnlyBuildKeepsProviderCode locks in the mode scoping of
-// N-70: an --only-build forced run writes only the build/CI/release scaffolding
+// An --only-build forced run writes only the build/CI/release scaffolding
 // and must not delete the provider files a previous full run recorded — the two
 // workflows write disjoint file sets on purpose.
 func TestRun_WriteModeOnlyBuildKeepsProviderCode(t *testing.T) {
@@ -743,18 +692,18 @@ func TestRun_WriteModeOnlyBuildKeepsProviderCode(t *testing.T) {
 		t.Fatalf("only-build write run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(out, filepath.FromSlash(providerFile))); err != nil {
-		t.Errorf("only-build forced run deleted provider file %q (N-70 mode scoping)", providerFile)
+		t.Errorf("only-build forced run deleted provider file %q (mode scoping)", providerFile)
 	}
 	if _, err := os.Stat(filepath.Join(out, "GNUmakefile")); err != nil {
 		t.Errorf("only-build run did not write GNUmakefile: %v", err)
 	}
 }
 
-// TestFilePathsUseForwardSlashes locks in the M-4 contract: every File.Path the
+// TestFilePathsUseForwardSlashes checks that every File.Path the
 // generator emits is a relative path spelled with forward slashes, as
 // documented in harness.go. Before the fix the emitters built paths with
 // filepath.Join, which produces backslashes on Windows — breaking record/write
-// matching (the record plan is forward-slash-keyed), the N-30 lockstep, and
+// matching (the record plan is forward-slash-keyed), the lockstep, and
 // byte-identical cross-OS output. The test exercises every emitter family
 // (resource, data source, action, ephemeral, list resource, function, examples,
 // tftest modules, coverage tests) and asserts the forward-slash contract plus
@@ -803,24 +752,24 @@ func TestFilePathsUseForwardSlashes(t *testing.T) {
 			continue
 		}
 		if strings.ContainsRune(f.Path, '\\') {
-			t.Errorf("File.Path %q contains a backslash; must use forward slashes (M-4)", f.Path)
+			t.Errorf("File.Path %q contains a backslash; must use forward slashes", f.Path)
 		}
 		if filepath.IsAbs(f.Path) || filepath.VolumeName(f.Path) != "" {
-			t.Errorf("File.Path %q is absolute; must be relative (M-4)", f.Path)
+			t.Errorf("File.Path %q is absolute; must be relative", f.Path)
 		}
 		if round := filepath.ToSlash(filepath.FromSlash(f.Path)); round != f.Path {
-			t.Errorf("File.Path %q does not round-trip through filepath.FromSlash/ToSlash (got %q) (M-4)", f.Path, round)
+			t.Errorf("File.Path %q does not round-trip through filepath.FromSlash/ToSlash (got %q)", f.Path, round)
 		}
 	}
 
 	// Record/write lockstep: the write-mode path set must equal the record-mode
-	// plan exactly, so a Windows-spelled path can never silently diverge (M-4).
+	// plan exactly, so a Windows-spelled path can never silently diverge.
 	// Compared as sets because the two collectors are not required to agree on
 	// ordering — only on the exact set of paths.
 	record := pathsFrom(CollectFromProviderIR(provider, opts))
 	write := pathsFromFile(files)
 	if len(record) != len(write) {
-		t.Fatalf("record/write path sets differ in size: record=%d write=%d (M-4)", len(record), len(write))
+		t.Fatalf("record/write path sets differ in size: record=%d write=%d", len(record), len(write))
 	}
 	writeSet := make(map[string]struct{}, len(write))
 	for _, p := range write {
@@ -828,12 +777,12 @@ func TestFilePathsUseForwardSlashes(t *testing.T) {
 	}
 	for _, p := range record {
 		if _, ok := writeSet[p]; !ok {
-			t.Errorf("record path %q missing from write set (M-4)", p)
+			t.Errorf("record path %q missing from write set", p)
 		}
 	}
 }
 
-// TestRun_WriteModeOnlyBuildPreservesFullManifest locks in the M-3 fix: an
+// TestRun_WriteModeOnlyBuildPreservesFullManifest checks that an
 // --only-build refresh must not clobber the full-mode manifest, so a later full
 // run can still delete the stale provider files the first full run recorded.
 // Before the fix the only-build run overwrote the manifest with its four build
@@ -855,20 +804,20 @@ func TestRun_WriteModeOnlyBuildPreservesFullManifest(t *testing.T) {
 	}
 
 	// An --only-build --force refresh in between must not delete the provider
-	// file (N-70 mode scoping) and must not clobber the full-mode manifest.
+	// file (mode scoping) and must not clobber the full-mode manifest.
 	onlyBuildOpts := Options{Mode: ModeWrite, OutputDir: out, Force: true, CollectOptions: CollectOptions{OnlyBuild: true}}
 	if _, err := Run(pet, onlyBuildOpts); err != nil {
 		t.Fatalf("only-build write run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(out, filepath.FromSlash(oldFile))); err != nil {
-		t.Fatalf("only-build run deleted provider file %q (N-70 mode scoping)", oldFile)
+		t.Fatalf("only-build run deleted provider file %q (mode scoping)", oldFile)
 	}
 	prev, err := readGenerationManifest(out)
 	if err != nil {
 		t.Fatalf("read manifest after only-build: %v", err)
 	}
 	if !containsStr(prev.ByMode[generationModeFull], oldFile) {
-		t.Errorf("only-build run clobbered the full-mode manifest: %q missing from ByMode[full] = %v (M-3)", oldFile, prev.ByMode[generationModeFull])
+		t.Errorf("only-build run clobbered the full-mode manifest: %q missing from ByMode[full] = %v", oldFile, prev.ByMode[generationModeFull])
 	}
 	if len(prev.ByMode[generationModeOnlyBuild]) == 0 {
 		t.Errorf("only-build run did not record its own bookkeeping: ByMode[only-build] = %v", prev.ByMode[generationModeOnlyBuild])
@@ -884,7 +833,7 @@ func TestRun_WriteModeOnlyBuildPreservesFullManifest(t *testing.T) {
 		t.Fatalf("second full write run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(out, filepath.FromSlash(oldFile))); !os.IsNotExist(err) {
-		t.Errorf("stale %q was not removed by the second full run (M-3: only-build clobbered the full manifest)", oldFile)
+		t.Errorf("stale %q was not removed by the second full run (only-build clobbered the full manifest)", oldFile)
 	}
 	if _, err := os.Stat(filepath.Join(out, "internal", "provider", "resource_cat.go")); err != nil {
 		t.Errorf("second full run did not write resource_cat.go: %v", err)
@@ -963,5 +912,42 @@ func assertNotContains(t *testing.T, paths []string, unwanted string) {
 		if p == unwanted {
 			t.Fatalf("unexpected path %q in %v", unwanted, paths)
 		}
+	}
+}
+
+// TestRun_RecordModeFailsLikeWriteMode checks that a dry run fails for every
+// reason that makes writing fail before it touches the output directory.
+func TestRun_RecordModeFailsLikeWriteMode(t *testing.T) {
+	badPattern := "(?=x)"
+	withPattern := ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+		{Name: "code", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString, Pattern: badPattern}},
+	}}
+	tests := map[string]struct {
+		provider ir.ProviderIR
+		opts     Options
+	}{
+		"provider name":  {provider: ir.ProviderIR{Name: "my_things"}},
+		"namespace":      {provider: ir.ProviderIR{Name: "things"}, opts: Options{CollectOptions: CollectOptions{RegistryNamespace: "a/b"}}},
+		"render error":   {provider: ir.ProviderIR{Name: "things", Resources: []ir.ResourceIR{{Name: "pet", TypeName: "things_pet", Schema: withPattern}}}},
+		"duplicate path": {provider: ir.ProviderIR{Name: "things", DataSources: []ir.DataSourceIR{{Name: "pet"}, {Name: "Pet"}}}},
+		"docs size": {
+			provider: ir.ProviderIR{Name: "things", Description: strings.Repeat("long ", 100)},
+			opts:     Options{CollectOptions: CollectOptions{IncludeDocs: true}, Limits: &config.LimitsConfig{MaxDocsFileBytes: 200}},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			tc.opts.Mode = ModeRecord
+			_, recordErr := Run(&tc.provider, tc.opts)
+			tc.opts.Mode, tc.opts.OutputDir = ModeWrite, t.TempDir()
+			_, writeErr := Run(&tc.provider, tc.opts)
+			if recordErr == nil || writeErr == nil {
+				t.Fatalf("record mode error = %v, write mode error = %v, want both to fail", recordErr, writeErr)
+			}
+			_, cause, _ := strings.Cut(recordErr.Error(), ": ")
+			if !strings.HasSuffix(writeErr.Error(), cause) {
+				t.Errorf("record mode: %v\nwrite mode:  %v\nwant the same cause", recordErr, writeErr)
+			}
+		})
 	}
 }

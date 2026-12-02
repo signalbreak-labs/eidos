@@ -1,0 +1,39 @@
+---
+page_title: "search_users Function - search-api"
+subcategory: ""
+description: |-
+  Search users
+---
+
+# search_users Function
+
+Search users
+
+~> **Note:** This function is not wired to a remote API endpoint. Terraform requires functions to be pure: the same arguments have to give the same result, without access to the network or the provider configuration, so a function cannot call the API. Calling it returns an error until its Run method is written by hand.
+
+## Example Usage
+
+```terraform
+# Example: provider::search-api::search_users("<query>", 0)
+output "example" {
+  value = provider::search-api::search_users("<query>", 0)
+}
+```
+
+## Signature
+
+```text
+search_users(query: String, limit: Number) -> Object
+```
+
+## Arguments
+
+The following arguments are supported:
+
+* `query` (String)
+* `limit` (Number)
+
+
+## Return
+
+The function returns a value of type `Object`.

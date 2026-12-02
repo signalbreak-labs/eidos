@@ -5,26 +5,6 @@ import (
 	"testing"
 )
 
-// TestParseHex4Short drives the len != 4 guard of parseHex4.
-func TestParseHex4Short(t *testing.T) {
-	if _, ok := parseHex4("ab"); ok {
-		t.Error("parseHex4(\"ab\") = ok, want false for a 2-char slice")
-	}
-	if _, ok := parseHex4("abcde"); ok {
-		t.Error("parseHex4(\"abcde\") = ok, want false for a 5-char slice")
-	}
-}
-
-// TestParseHexNShort drives the len != n guard of parseHexN.
-func TestParseHexNShort(t *testing.T) {
-	if _, ok := parseHexN("ab", 4); ok {
-		t.Error("parseHexN(\"ab\", 4) = ok, want false")
-	}
-	if _, ok := parseHexN("abcdef", 4); ok {
-		t.Error("parseHexN(\"abcdef\", 4) = ok, want false")
-	}
-}
-
 // TestJSONMalformedInputs drives the error branches of the JSON lexer with
 // malformed documents. Each case must fail with a parse error.
 func TestJSONMalformedInputs(t *testing.T) {
@@ -48,7 +28,7 @@ func TestJSONMalformedInputs(t *testing.T) {
 		{"unicode escape too short", `"\u12"`, "invalid unicode escape"},
 		{"unicode escape bad hex", `"\uZZZZ"`, "invalid unicode escape"},
 		{"empty literal", `{"a": }`, "expected literal value"},
-		{"unterminated single quote literal", `{"a": 'x}`, "invalid literal"},
+		{"unterminated single quote literal", `{"a": 'x}`, "invalid JSON literal"},
 		{"plus number", `{"a": +1}`, "invalid JSON literal"},
 		{"leading zero number", `{"a": 01}`, "invalid JSON literal"},
 		{"bare minus", `{"a": -}`, "invalid JSON literal"},

@@ -5,11 +5,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 )
 
 // TestValidateNestedRequired flags spec-mandated required fields below the
 // document root: operation responses, parameter name/in, path-parameter
-// required, and response description (M-1).
+// required, and response description.
 func TestValidateNestedRequired(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
 info:
@@ -62,72 +64,69 @@ paths:
 	diags := Validate(root, spec, version)
 	all := slices.Concat(convertDiags, diags)
 
-	var missing []string
-	for _, d := range all {
-		if d.Severity == SeverityError && d.Summary == "Missing required field" {
-			missing = append(missing, d.Detail)
+	// What generation can recover from is a warning: a path parameter is always
+	// required, and nothing depends on a response description. A parameter
+	// without a location cannot be sent, so it stays an error.
+	for _, want := range []struct {
+		severity Severity
+		detail   string
+	}{
+		{SeverityWarning, "Response \"200\" in GET /pets is missing the required 'description' field."},
+		{SeverityWarning, "Path parameter \"petId\" in GET /pets must set required: true."},
+		{SeverityError, "Parameter \"noIn\" in PUT /broken is missing the required 'in' field."},
+	} {
+		if !hasDiag(all, want.severity, "Missing required field", want.detail) {
+			t.Errorf("missing %s %q; got %v", want.severity, want.detail, all)
 		}
 	}
-	// Expected: GET /pets response missing description; GET /pets path param
-	// petId not required; PUT /broken parameter noIn missing 'in'.
-	for _, want := range []string{
-		"Response in GET /pets is missing the required 'description' field.",
-		"Path parameter \"petId\" in GET /pets must set required: true.",
-		"Parameter \"noIn\" in PUT /broken is missing the required 'in' field.",
-	} {
-		found := false
-		for _, m := range missing {
-			if m == want {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("missing expected diagnostic %q; got %v", want, missing)
-		}
+	if !spec.Paths["/pets"].Get.Parameters[1].Required {
+		t.Error("a path parameter must be required even when the spec does not say so")
 	}
 }
 
-// TestValidateNestedRequiredV31ResponseDescriptionOptional verifies that OpenAPI
-// 3.1 does not require response descriptions (JSON Schema 2020-12 relaxation).
-func TestValidateNestedRequiredV31ResponseDescriptionOptional(t *testing.T) {
-	data := []byte(`openapi: 3.1.0
-info:
-  title: Test API
-  version: "1.0"
+// Responses became optional in OpenAPI 3.1; the description of a response did
+// not. An empty description is a description.
+func TestValidateResponseRequirementsByVersion(t *testing.T) {
+	const body = `
+info: {title: Test API, version: "1.0"}
 paths:
+  /none:
+    post: {operationId: none}
   /pets:
     get:
       operationId: listPets
       responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                type: array
-`)
-	root, err := LoadFile("nested31.yaml", data)
-	if err != nil {
-		t.Fatalf("LoadFile: %v", err)
-	}
-
-	version, _ := DetectVersion(root)
-	spec, convertDiags, err := ConvertV31(root)
-	if err != nil {
-		t.Fatalf("ConvertV31: %v", err)
-	}
-
-	diags := Validate(root, spec, version)
-	all := slices.Concat(convertDiags, diags)
-	for _, d := range all {
-		if d.Severity == SeverityError && d.Summary == "Missing required field" {
-			t.Errorf("unexpected missing-required diagnostic in 3.1: %s", d.Detail)
-		}
+        "200": {description: ""}
+        "404": {content: {}}
+`
+	for _, tc := range []struct {
+		version       string
+		wantResponses bool
+	}{
+		{`openapi: 3.0.3`, true},
+		{`openapi: 3.1.0`, false},
+		{`swagger: "2.0"`, true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			diags := validateSource(t, tc.version+body)
+			if got := hasDiag(diags, SeverityWarning, "Missing required field", "Operation POST /none is missing the required 'responses' object."); got != tc.wantResponses {
+				t.Errorf("missing responses reported = %v, want %v", got, tc.wantResponses)
+			}
+			if !hasDiag(diags, SeverityWarning, "Missing required field", "Response \"404\" in GET /pets is missing the required 'description' field.") {
+				t.Errorf("missing description not reported: %v", diags)
+			}
+			if hasDiag(diags, SeverityWarning, "Missing required field", "Response \"200\"") {
+				t.Errorf("an empty description counts as missing: %v", diags)
+			}
+			if diagnostics.Diagnostics(diags).HasErrors() {
+				t.Errorf("recoverable omissions must not block generation: %v", diags)
+			}
+		})
 	}
 }
 
 // TestNonSequenceEnumWarnsV30 verifies that a non-sequence enum value under a
-// 3.x schema emits a warning instead of being silently dropped (M-2).
+// 3.x schema emits a warning instead of being silently dropped.
 func TestNonSequenceEnumWarnsV30(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
 info:
@@ -172,7 +171,7 @@ components:
 
 // TestNonSequenceEnumWarnsV2 verifies that a non-sequence enum value under a
 // Swagger 2.0 schema or parameter emits a warning instead of being silently
-// dropped (M-2).
+// dropped.
 func TestNonSequenceEnumWarnsV2(t *testing.T) {
 	data := []byte(`swagger: "2.0"
 info:
@@ -224,7 +223,7 @@ definitions:
 
 // TestSchemaExamplesArrayV31 verifies that the OpenAPI 3.1 schema-level
 // "examples" keyword (an array of raw values) is preserved rather than dropped
-// with a self-contradictory warning (L-1).
+// with a self-contradictory warning.
 func TestSchemaExamplesArrayV31(t *testing.T) {
 	data := []byte(`openapi: 3.1.0
 info:
@@ -310,7 +309,7 @@ components:
 }
 
 // TestValidateDuplicateKeys warns on duplicate mapping keys and verifies that
-// $ref resolution and conversion agree on the last occurrence (H-2).
+// $ref resolution and conversion agree on the last occurrence.
 func TestValidateDuplicateKeys(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
 info:
@@ -363,7 +362,7 @@ components:
 	}
 
 	// $ref resolution agrees with conversion (last-wins), not the first entry.
-	refNode, refDiags := ResolveLocalRef(root, "#/components/schemas/Pet/properties/name", SourceLocation{})
+	refNode, _, refDiags := resolveLocalRef(root, "#/components/schemas/Pet/properties/name", SourceLocation{}, lookupMapEntry)
 	if len(refDiags) > 0 {
 		t.Fatalf("unexpected ref diagnostics: %v", refDiags)
 	}
@@ -674,7 +673,8 @@ components:
 	}
 
 	diags := Validate(root, spec, version)
-	if !hasDiag(diags, SeverityError, "Type mismatch", "schema type as an array is only supported in OpenAPI 3.1") {
+	// A list of types has one reading, so it does not block generation.
+	if !hasDiag(diags, SeverityWarning, "Type mismatch", "schema type as an array is only supported in OpenAPI 3.1") {
 		t.Fatalf("expected schema array type mismatch diagnostic, got %v", diags)
 	}
 }
@@ -712,7 +712,7 @@ components:
 }
 
 // TestValidateV31ConditionalAndDependencyKeywords is a regression test for
-// H-17: OpenAPI 3.1 (JSON Schema 2020-12) conditional, dependency, and content
+// OpenAPI 3.1 (JSON Schema 2020-12) conditional, dependency, and content
 // keywords — if/then/else, dependentSchemas, dependentRequired,
 // unevaluatedItems, and contentSchema — must be recognized as schema keywords
 // (no "Unsupported keyword" warning) and validation must descend into their
@@ -771,7 +771,7 @@ components:
 
 	// Validation must descend into the new schema subtrees: a bad keyword
 	// inside `then` (a schema) is still flagged, proving the descent table
-	// reaches it (H-17).
+	// reaches it.
 	badData := []byte(`openapi: 3.1.0
 info:
   title: Test API
@@ -832,7 +832,7 @@ components:
 
 // TestValidateSchemaTypeNullByVersion asserts that `type: null` is a recognized
 // JSON Schema primitive only in OpenAPI 3.1. In 3.0 the mechanism is
-// `nullable: true`, so a standalone `type: null` is flagged (L-89).
+// `nullable: true`, so a standalone `type: null` is flagged.
 func TestValidateSchemaTypeNullByVersion(t *testing.T) {
 	mk := func(ver string) []byte {
 		return []byte(fmt.Sprintf(`openapi: %s
@@ -881,7 +881,7 @@ components:
 }
 
 // TestValidateWebhooks30 warns that `webhooks` is non-standard at the OpenAPI
-// 3.0 root, matching the ConvertV30 warning (L-89: previously Validate silently
+// 3.0 root, matching the ConvertV30 warning (previously Validate silently
 // accepted it while ConvertV30 warned).
 func TestValidateWebhooks30(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
@@ -1507,7 +1507,7 @@ func hasDiag(diags []Diagnostic, severity Severity, summary, detailSubstr string
 // TestCanonicalSchemaType verifies the capitalization-variant and informal-type
 // normalization table: exact primitives pass through, case variants fold to
 // lowercase, "long" maps to "integer", and genuinely unknown names are
-// rejected (§3.13).
+// rejected.
 func TestCanonicalSchemaType(t *testing.T) {
 	cases := []struct {
 		raw  string
@@ -1532,7 +1532,7 @@ func TestCanonicalSchemaType(t *testing.T) {
 // TestValidateSchemaTypeVariantNormalized asserts that recognized noncanonical
 // type spellings ("String", "Boolean", "long") surface as Info normalization
 // diagnostics instead of Warnings, and that the converter stores the canonical
-// primitive so the transformer maps a real Terraform type (§3.13).
+// primitive so the transformer maps a real Terraform type.
 func TestValidateSchemaTypeVariantNormalized(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
 info:

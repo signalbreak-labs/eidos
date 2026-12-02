@@ -4,15 +4,22 @@ import (
 	"context"
 	"testing"
 )
-import "github.com/hashicorp/terraform-plugin-framework/datasource"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
 
 // TestGetCommitDataSource_Read_Happy exercises GetCommitDataSource.readRemote against an httptest mock: happy path returns the success status with no errors.
 func TestGetCommitDataSource_Read_Happy(t *testing.T) {
-	r := &GetCommitDataSource{client: newMockClientStatus(t, 200, "{}")}
-	m := GetCommitDataSourceModel{}
+	r := &GetCommitDataSource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/organizations/example-id/projects/example-id/commits/example-id"}, 200, "{\"author_name\":\"value of author_name\",\"committed_at\":\"value of committed_at\",\"message\":\"value of message\",\"sha\":\"value of sha\"}"))}
+	m := GetCommitDataSourceModel{Organization: types.StringValue("example-id"), Project: types.StringValue("example-id"), Ref: types.StringValue("example-id")}
 	resp := &datasource.ReadResponse{}
 	r.readRemote(context.Background(), &m, resp)
 	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "author_name", m.AuthorName, types.StringValue("value of author_name"))
+	requireValue(t, "committed_at", m.CommittedAt, types.StringValue("value of committed_at"))
+	requireValue(t, "message", m.Message, types.StringValue("value of message"))
+	requireValue(t, "sha", m.Sha, types.StringValue("value of sha"))
 }
 
 // TestGetCommitDataSource_Read_NilClient exercises GetCommitDataSource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.

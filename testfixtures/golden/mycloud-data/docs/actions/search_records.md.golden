@@ -1,0 +1,39 @@
+---
+page_title: "mycloud-data_search_records Action - mycloud-data"
+subcategory: ""
+description: |-
+  Search records in a data set
+---
+
+# mycloud-data_search_records Action
+
+Search records in a data set
+
+-> **Note:** This action requires Terraform 1.14 or later. Standalone actions are invoked with `terraform apply -invoke=action.<type>.<name>` (or attached to a resource lifecycle `action_trigger`); a plain `terraform apply` does not invoke a standalone action block.
+
+## Example Usage
+
+```terraform
+action "mycloud-data_search_records" "example" {
+  config {
+    criteria = "example"
+    dataset  = "example"
+    rows     = 0
+    start    = 0
+    version  = "example"
+  }
+}
+```
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `criteria` (String, optional)
+* `dataset` (String, required)
+* `rows` (Number, optional)
+* `start` (Number, optional)
+* `version` (String, required)
+
+

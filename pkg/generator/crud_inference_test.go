@@ -11,12 +11,11 @@ import (
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
-// TestMyCloudPetsGroupedResourceWired is the §3 regression guard: the mycloud-pets spec
-// (POST /pets, GET /pets/{petId}, DELETE /pets/{petId}, GET /pets) must group into
-// a single managed `pet` resource whose Create/Read/Delete are wired to the
-// generated API client, with a schema reconciled against the NewPet request body
-// (id Computed, name Required, tag Optional). Before §3, mycloud-pets yielded two
-// separate partial resources (create_pets, delete_pet) and no wiring fired.
+// TestMyCloudPetsGroupedResourceWired checks that the mycloud-pets spec (POST
+// /pets, GET /pets/{petId}, DELETE /pets/{petId}, GET /pets) is grouped into a
+// single managed `pet` resource whose Create/Read/Delete are wired to the
+// generated API client, with a schema reconciled against the NewPet request
+// body (id Computed, name Required, tag Optional).
 func TestMyCloudPetsGroupedResourceWired(t *testing.T) {
 	data, err := os.ReadFile("../../test/specs/mycloud-pets.yaml")
 	if err != nil {

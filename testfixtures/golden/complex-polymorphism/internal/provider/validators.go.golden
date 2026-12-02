@@ -1,0 +1,55 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+import (
+	validator "github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	types "github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// discriminatorValidator validates that an object's discriminator property matches one of the allowed variant keys.
+type discriminatorValidator struct {
+	propertyName string
+	allowed      []string
+}
+
+func DiscriminatorValidator(propertyName string, allowed ...string) validator.Object {
+	return discriminatorValidator{propertyName: propertyName, allowed: allowed}
+}
+func (v discriminatorValidator) Description(_ context.Context) string {
+	return fmt.Sprintf("discriminator property %q must be one of [%s]", v.propertyName, strings.Join(v.allowed, ", "))
+}
+func (v discriminatorValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+func (v discriminatorValidator) ValidateObject(ctx context.Context, req validator.ObjectRequest, resp *validator.ObjectResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	attr, ok := req.ConfigValue.Attributes()[v.propertyName]
+	if !ok {
+		resp.Diagnostics.AddAttributeError(req.Path.AtName(v.propertyName), "Missing Discriminator", fmt.Sprintf("discriminator property %q is required", v.propertyName))
+		return
+	}
+	if attr.IsNull() || attr.IsUnknown() {
+		return
+	}
+	str, ok := attr.(types.String)
+	if !ok {
+		resp.Diagnostics.AddAttributeError(req.Path.AtName(v.propertyName), "Invalid Discriminator", "discriminator value must be a string")
+		return
+	}
+	value := str.ValueString()
+	if len(v.allowed) == 0 {
+		return
+	}
+	for _, allowed := range v.allowed {
+		if allowed == value {
+			return
+		}
+	}
+	resp.Diagnostics.AddAttributeError(req.Path.AtName(v.propertyName), "Invalid Discriminator", fmt.Sprintf("value %q is not one of the allowed discriminators: [%s]", value, strings.Join(v.allowed, ", ")))
+}

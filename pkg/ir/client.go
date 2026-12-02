@@ -8,14 +8,20 @@ import "time"
 // Duration fields (RetryWaitMin, RetryWaitMax, Timeout) serialize as
 // nanosecond integers, matching Go's json.Marshal convention for time.Duration.
 type ClientIR struct {
-	BaseURLTemplate string        `json:"base_url_template,omitempty"`
-	UserAgent       string        `json:"user_agent,omitempty"`
-	RetryMax        int           `json:"retry_max,omitempty"`
-	RetryWaitMin    time.Duration `json:"retry_wait_min,omitempty"`
-	RetryWaitMax    time.Duration `json:"retry_wait_max,omitempty"`
-	Timeout         time.Duration `json:"timeout,omitempty"`
-	Pagination      *PaginationIR `json:"pagination,omitempty"`
-	Logging         *LoggingIR    `json:"logging,omitempty"`
+	// BaseURL is the absolute URL that requests are sent to by default. It is
+	// empty when there is none, in which case the endpoint argument is
+	// required.
+	BaseURL   string `json:"base_url,omitempty"`
+	UserAgent string `json:"user_agent,omitempty"`
+	// RetryMax is the number of retries; 0 disables them and nil means the
+	// default.
+	RetryMax     *int          `json:"retry_max,omitempty"`
+	RetryWaitMin time.Duration `json:"retry_wait_min,omitempty"`
+	RetryWaitMax time.Duration `json:"retry_wait_max,omitempty"`
+	// Timeout bounds each attempt; 0 disables it and nil means the default.
+	Timeout    *time.Duration `json:"timeout,omitempty"`
+	Pagination *PaginationIR  `json:"pagination,omitempty"`
+	Logging    *LoggingIR     `json:"logging,omitempty"`
 }
 
 // LoggingIR carries the generator.yaml HTTP trace-logging settings into the IR

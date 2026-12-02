@@ -33,11 +33,7 @@ func ConvertV31(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		}}, fmt.Errorf("document root is %T, expected *MapNode", root)
 	}
 
-	cfg := defaultConvertConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-	budget := NewBudget(cfg.limits)
+	budget := newBudget(opts)
 
 	c := &v30Converter{version: Version3_1, budget: budget}
 	spec := &Spec{SourceLocation: m.SourceLocation}
@@ -58,9 +54,9 @@ func ConvertV31(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		case "servers":
 			spec.Servers = c.convertServers(value)
 		case "paths":
-			spec.Paths = c.convertPathItems(value)
+			spec.Paths = c.convertPaths(value)
 		case "webhooks":
-			spec.Webhooks = c.convertPathItems(value)
+			spec.Webhooks = c.convertPathItems(value, "webhooks")
 		case "components":
 			spec.Components = c.convertComponents(value)
 		case "security":
@@ -72,10 +68,5 @@ func ConvertV31(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		}
 	})
 
-	circularRefs, circularDiags := DetectCircularSchemaRefs(root)
-	c.diags = append(c.diags, circularDiags...)
-	markCircularSchemaRefs(spec, circularRefs)
-
-	spec.Extensions = nodeExtensions(root)
-	return spec, c.diags, nil
+	return spec, c.finish(root, spec), nil
 }

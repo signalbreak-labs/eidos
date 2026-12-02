@@ -319,13 +319,13 @@ func TestManagedResourceSchema_ChildRead(t *testing.T) {
 		}
 	})
 
-	t.Run("without childRead the read shape wins and path params stay out", func(t *testing.T) {
+	t.Run("without childRead the read shape wins", func(t *testing.T) {
 		schema, _ := ManagedResourceSchemaWithDiagnostics(childCRUD(), nil, false, false)
 		if _, ok := findAttr(schema.Attributes, "rule_count"); !ok {
 			t.Errorf("rule_count from the read response expected, got %+v", schema.Attributes)
 		}
-		if attr, ok := findAttr(schema.Attributes, "port_id"); ok && attr.PathParam {
-			t.Errorf("port_id must not be a folded PathParam without childRead, got %+v", attr)
+		if attr, ok := findAttr(schema.Attributes, "port_id"); !ok || !attr.Required || attr.PathPlaceholder != "portId" {
+			t.Errorf("a Required port_id attribute has to fill {portId}, got %+v", attr)
 		}
 	})
 }

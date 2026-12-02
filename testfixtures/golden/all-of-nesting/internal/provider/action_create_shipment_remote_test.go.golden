@@ -1,0 +1,64 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/action"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestCreateShipmentAction_Invoke_Happy exercises CreateShipmentAction.invokeRemote against an httptest mock: happy path returns the success status with no errors; the response body is not decoded.
+func TestCreateShipmentAction_Invoke_Happy(t *testing.T) {
+	r := &CreateShipmentAction{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/shipment", body: "{\"createdAt\":\"value of created_at\",\"id\":\"value of id\"}"}, 200, "{}"))}
+	m := CreateShipmentActionModel{CreatedAt: types.StringValue("value of created_at"), Id: types.StringValue("value of id")}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestCreateShipmentAction_Invoke_NilClient exercises CreateShipmentAction.invokeRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestCreateShipmentAction_Invoke_NilClient(t *testing.T) {
+	r := &CreateShipmentAction{}
+	m := CreateShipmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestCreateShipmentAction_Invoke_BuildError exercises CreateShipmentAction.invokeRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestCreateShipmentAction_Invoke_BuildError(t *testing.T) {
+	r := &CreateShipmentAction{client: newMalformedBaseURLClient(t)}
+	m := CreateShipmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestCreateShipmentAction_Invoke_SendError exercises CreateShipmentAction.invokeRemote against an httptest mock: transport error surfaces Could not send request.
+func TestCreateShipmentAction_Invoke_SendError(t *testing.T) {
+	r := &CreateShipmentAction{client: newTransportErrorClient(t)}
+	m := CreateShipmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestCreateShipmentAction_Invoke_APIError exercises CreateShipmentAction.invokeRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestCreateShipmentAction_Invoke_APIError(t *testing.T) {
+	r := &CreateShipmentAction{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := CreateShipmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error invoking all-of-nesting-api_create_shipment")
+}
+
+// TestCreateShipmentAction_Invoke_APIErrorReadBody exercises CreateShipmentAction.invokeRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestCreateShipmentAction_Invoke_APIErrorReadBody(t *testing.T) {
+	r := &CreateShipmentAction{client: newMockClientReadErrorBody(t, 500)}
+	m := CreateShipmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

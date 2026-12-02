@@ -1,0 +1,64 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/action"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestSearchRecordsAction_Invoke_Happy exercises SearchRecordsAction.invokeRemote against an httptest mock: happy path returns the success status with no errors; the response body is not decoded.
+func TestSearchRecordsAction_Invoke_Happy(t *testing.T) {
+	r := &SearchRecordsAction{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/example-id/example-id/records", body: "{\"criteria\":\"value of criteria\",\"rows\":1,\"start\":1}"}, 200, "{}"))}
+	m := SearchRecordsActionModel{Criteria: types.StringValue("value of criteria"), Dataset: types.StringValue("example-id"), Rows: types.Int64Value(1), Start: types.Int64Value(1), Version: types.StringValue("example-id")}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestSearchRecordsAction_Invoke_NilClient exercises SearchRecordsAction.invokeRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestSearchRecordsAction_Invoke_NilClient(t *testing.T) {
+	r := &SearchRecordsAction{}
+	m := SearchRecordsActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestSearchRecordsAction_Invoke_BuildError exercises SearchRecordsAction.invokeRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestSearchRecordsAction_Invoke_BuildError(t *testing.T) {
+	r := &SearchRecordsAction{client: newMalformedBaseURLClient(t)}
+	m := SearchRecordsActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestSearchRecordsAction_Invoke_SendError exercises SearchRecordsAction.invokeRemote against an httptest mock: transport error surfaces Could not send request.
+func TestSearchRecordsAction_Invoke_SendError(t *testing.T) {
+	r := &SearchRecordsAction{client: newTransportErrorClient(t)}
+	m := SearchRecordsActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestSearchRecordsAction_Invoke_APIError exercises SearchRecordsAction.invokeRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestSearchRecordsAction_Invoke_APIError(t *testing.T) {
+	r := &SearchRecordsAction{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := SearchRecordsActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error invoking mycloud-data_search_records")
+}
+
+// TestSearchRecordsAction_Invoke_APIErrorReadBody exercises SearchRecordsAction.invokeRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestSearchRecordsAction_Invoke_APIErrorReadBody(t *testing.T) {
+	r := &SearchRecordsAction{client: newMockClientReadErrorBody(t, 500)}
+	m := SearchRecordsActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

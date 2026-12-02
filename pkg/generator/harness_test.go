@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
+	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
 func sampleGoFile() *astgen.File {
@@ -261,7 +262,7 @@ func TestHarness_Generate_AtomicRender(t *testing.T) {
 	}
 }
 
-func TestHarness_Generate_WritePhasePartialOutput(t *testing.T) {
+func TestHarness_Generate_BlockedTargetWritesNothing(t *testing.T) {
 	tmp := t.TempDir()
 	h := Harness{OutputDir: tmp}
 
@@ -282,7 +283,7 @@ func TestHarness_Generate_WritePhasePartialOutput(t *testing.T) {
 		},
 	}
 
-	// Pre-create b.txt's target as a directory so the write phase fails.
+	// Pre-create b.txt's target as a directory so it cannot be written.
 	if err := os.MkdirAll(filepath.Join(tmp, "b.txt"), 0o750); err != nil {
 		t.Fatalf("mkdir b.txt: %v", err)
 	}
@@ -292,12 +293,8 @@ func TestHarness_Generate_WritePhasePartialOutput(t *testing.T) {
 		t.Fatal("expected write error, got nil")
 	}
 
-	// The implementation is not atomic across the write phase: a.txt is written
-	// before b.txt fails. This test documents the current behavior; callers
-	// that need all-or-nothing writes should render to a temp directory and
-	// rename on success.
-	if _, statErr := os.Stat(filepath.Join(tmp, "a.txt")); errors.Is(statErr, os.ErrNotExist) {
-		t.Errorf("expected a.txt to be written before the write error, but it was absent: %v", statErr)
+	if _, statErr := os.Stat(filepath.Join(tmp, "a.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("a.txt must not be written when b.txt cannot be, got: %v", statErr)
 	}
 }
 
@@ -480,7 +477,7 @@ func TestHarness_Generate_RecoversRendererPanic(t *testing.T) {
 	}
 }
 
-// TestRenderEntitySafely_RecoversConstructionPanic locks in the N-23 contract
+// TestRenderEntitySafely_RecoversConstructionPanic locks in the contract
 // for every entity file (resource, data source, action, ephemeral, list
 // resource, provider, function): AST construction is routed through
 // renderEntitySafely so a renderer panic is surfaced as an error the caller can
@@ -532,7 +529,7 @@ func TestRenderEntitySafely_RecoversConstructionPanic(t *testing.T) {
 	})
 }
 
-// TestRenderFileSafely_PreservesErrorChain locks in the N-32 fix: renderFileSafely
+// TestRenderFileSafely_PreservesErrorChain checks that renderFileSafely
 // wraps an error-valued panic with %w so errors.Is/errors.As work through the
 // render boundary (previously %v flattened it, so the same panic that
 // errors.Is-matched through the construction wrappers failed to match through
@@ -554,29 +551,20 @@ func TestRenderFileSafely_PreservesErrorChain(t *testing.T) {
 		t.Errorf("expected error to mention renderer panic, got %v", err)
 	}
 	if !errors.Is(err, sentinel) {
-		t.Errorf("expected %v to wrap sentinel %v (N-32)", err, sentinel)
+		t.Errorf("expected %v to wrap sentinel %v", err, sentinel)
 	}
 }
 
-func TestClearTemplateCache(t *testing.T) {
-	// Render a template to populate the cache, then clear it.
-	file := Template("cached.txt", "value: {{.V}}", map[string]int{"V": 1})
-	var buf strings.Builder
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	if buf.String() != "value: 1" {
-		t.Errorf("unexpected render output: %q", buf.String())
-	}
-
-	ClearTemplateCache()
-
-	// Re-render after clearing; it should still succeed and use the same output.
-	var buf2 strings.Builder
-	if err := file.Render(&buf2); err != nil {
-		t.Fatalf("Render() after clear error = %v", err)
-	}
-	if buf2.String() != "value: 1" {
-		t.Errorf("unexpected render output after clear: %q", buf2.String())
+// TestSafeFile_NamesTheFile checks that a panic while the content of a file is
+// put together, before it is rendered, is reported with the name of the file.
+func TestSafeFile_NamesTheFile(t *testing.T) {
+	file := safeFile("docs/resources/pet.md", func() File {
+		var schema *ir.SchemaIR
+		return staticFile("docs/resources/pet.md", schema.Name)
+	})
+	h := Harness{OutputDir: t.TempDir()}
+	err := h.Generate([]File{file})
+	if err == nil || !strings.Contains(err.Error(), `render "docs/resources/pet.md": renderer panic: `) {
+		t.Errorf("error = %v", err)
 	}
 }

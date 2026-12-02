@@ -133,14 +133,20 @@ import (
 	tfresource "github.com/hashicorp/terraform-plugin-framework/resource"
 )
 
-type %sProvider struct{}
+type %sProvider struct {
+	version string
+}
 
-func New() tfprovider.Provider {
-	return &%sProvider{}
+// New matches the signature the generated main.go calls.
+func New(version string) func() tfprovider.Provider {
+	return func() tfprovider.Provider {
+		return &%sProvider{version: version}
+	}
 }
 
 func (p *%sProvider) Metadata(ctx context.Context, _ tfprovider.MetadataRequest, resp *tfprovider.MetadataResponse) {
 	resp.TypeName = %q
+	resp.Version = p.version
 }
 
 func (p *%sProvider) Schema(ctx context.Context, _ tfprovider.SchemaRequest, resp *tfprovider.SchemaResponse) {

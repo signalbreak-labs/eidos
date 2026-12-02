@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -25,7 +29,7 @@ func TestRunEidosWith_WritesError(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	code := runEidosWith(cmd, &buf)
+	code := runEidosWith(context.Background(), cmd, &buf)
 	if code != 1 {
 		t.Errorf("expected exit code 1, got %d", code)
 	}
@@ -40,7 +44,7 @@ func TestRunEidosWith_FallingBackToStderr(t *testing.T) {
 			return errors.New("fallback")
 		},
 	}
-	code := runEidosWith(cmd, failingWriter{})
+	code := runEidosWith(context.Background(), cmd, failingWriter{})
 	if code != 1 {
 		t.Errorf("expected exit code 1, got %d", code)
 	}
@@ -56,7 +60,7 @@ func TestRunEidosWith_Success(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	code := runEidosWith(cmd, &buf)
+	code := runEidosWith(context.Background(), cmd, &buf)
 	if code != 0 {
 		t.Errorf("expected exit code 0, got %d", code)
 	}
@@ -88,5 +92,50 @@ func TestMainFunction(t *testing.T) {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("main() subprocess exited with error: %v; stderr: %s", err, stderr.String())
+	}
+}
+
+// An interrupt must reach the running command as a canceled context, so it can
+// stop before it writes anything.
+func TestMain_InterruptCancelsCommandContext(t *testing.T) {
+	if os.Getenv("EIDOS_TEST_INTERRUPT") == "1" {
+		rootCmd = &cobra.Command{RunE: func(cmd *cobra.Command, _ []string) error {
+			fmt.Println("ready")
+			<-cmd.Context().Done()
+			return errors.New("stopped cleanly")
+		}}
+		rootCmd.SetArgs([]string{})
+		main()
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Interrupt cannot be sent to another process on Windows")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMain_InterruptCancelsCommandContext$") //nolint:gosec // re-executing the test binary
+	cmd.Env = append(os.Environ(), "EIDOS_TEST_INTERRUPT=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+		t.Fatalf("wait for the command to start: %v", err)
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("interrupt: %v", err)
+	}
+	err = cmd.Wait()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Errorf("exit = %v, want code 1", err)
+	}
+	if !bytes.Contains(stderr.Bytes(), []byte("stopped cleanly")) {
+		t.Errorf("stderr = %q, want the command's own error", stderr.String())
 	}
 }

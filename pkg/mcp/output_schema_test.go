@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/signalbreak-labs/eidos/pkg/api"
+	"github.com/signalbreak-labs/eidos/pkg/config"
+	"github.com/signalbreak-labs/eidos/pkg/pipeline"
 )
 
 // These tests guard against the MCP output-schema violations an LLM hit against
@@ -247,10 +250,9 @@ func TestHandleInspect_ErrorPathValidatesAgainstOutputSchema(t *testing.T) {
 // returns, a recovered panic left the structured return as a zero-value
 // InspectResult{} (nil slices → null), which the SDK rejected.
 func TestHandleInspect_PanicPathValidatesAgainstOutputSchema(t *testing.T) {
-	setValidateContextForTest(func(context.Context, []byte) api.ValidateResponse {
+	setValidateSpecForTest(t, func(context.Context, pipeline.Source, *config.Config) api.ValidateResponse {
 		panic("boom from pipeline")
 	})
-	t.Cleanup(func() { setValidateContextForTest(api.ValidateContext) })
 
 	res, out, err := HandleInspect(context.Background(), nil, InspectArgs{Spec: emptySpec})
 	if err != nil {
@@ -259,7 +261,31 @@ func TestHandleInspect_PanicPathValidatesAgainstOutputSchema(t *testing.T) {
 	body := toolBody(t, res)
 	assertOutputValidates(t, InspectTool(), body)
 	assertStructuredOutputValidates(t, InspectTool(), out)
-	if !strings.Contains(string(body), "panic in eidos/inspect handler") {
+	if !strings.Contains(string(body), "panic in eidos_inspect handler") {
 		t.Errorf("expected panic summary in body, got %s", body)
 	}
+	if !res.IsError {
+		t.Error("a panic must set isError")
+	}
+
+	// The panic must not keep the pipeline slot, or every later call hangs.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	release, err := acquirePipeline(ctx)
+	if err != nil {
+		t.Fatalf("the pipeline slot was not released: %v", err)
+	}
+	release()
+}
+
+// setValidateSpecForTest replaces the pipeline run until the test ends.
+func setValidateSpecForTest(t *testing.T, fn func(context.Context, pipeline.Source, *config.Config) api.ValidateResponse) {
+	t.Helper()
+	set := func(fn func(context.Context, pipeline.Source, *config.Config) api.ValidateResponse) {
+		validateSpecMu.Lock()
+		defer validateSpecMu.Unlock()
+		validateSpecFn = fn
+	}
+	set(fn)
+	t.Cleanup(func() { set(api.ValidateSpec) })
 }

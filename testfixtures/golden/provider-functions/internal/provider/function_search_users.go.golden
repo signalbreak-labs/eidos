@@ -1,0 +1,30 @@
+package provider
+
+import "context"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/function"
+	types "github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+var _ function.Function = (*SearchUsersFunction)(nil)
+
+// SearchUsersFunction is the generated Terraform provider-defined function implementation.
+type SearchUsersFunction struct {
+	SourceOperation string
+}
+
+// Metadata returns the function name.
+func (f *SearchUsersFunction) Metadata(_ context.Context, _ function.MetadataRequest, resp *function.MetadataResponse) {
+	resp.Name = "search_users"
+}
+
+// Definition returns the function signature.
+func (f *SearchUsersFunction) Definition(_ context.Context, _ function.DefinitionRequest, resp *function.DefinitionResponse) {
+	resp.Definition = function.Definition{Summary: "search-api_search_users", Description: "Search users", Parameters: []function.Parameter{function.StringParameter{Name: "query"}, function.Int64Parameter{Name: "limit"}}, Return: function.ObjectReturn{AttributeTypes: map[string]attr.Type{"query": types.StringType, "total": types.Int64Type}}}
+}
+
+// Run executes the function logic.
+func (f *SearchUsersFunction) Run(ctx context.Context, req function.RunRequest, resp *function.RunResponse) {
+	resp.Error = function.NewFuncError("Run is not wired to a remote API endpoint. Terraform requires functions to be pure: the same arguments have to give the same result, without access to the network or the provider configuration, so a function cannot call the API.")
+}

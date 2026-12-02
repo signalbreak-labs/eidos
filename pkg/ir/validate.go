@@ -5,67 +5,126 @@ import (
 	"sort"
 )
 
-// ValidateProviderIR checks the IR invariants enforced by SchemaIR.Validate
-// (Type/Collection/Union exclusivity, Required && Optional) across every schema
-// node reachable from a provider: the config schema, resources, data sources,
-// actions, ephemeral resources, list resources, and function signatures. It
-// returns one error per offending node, keyed by a dotted path so the offending
-// construct is identifiable.
+// ValidateProviderIR checks the invariants the generator relies on, across
+// every construct and schema node of a provider. It returns one error per
+// violation, with a dotted path that identifies where it is:
+//   - every construct has a name, and every one but a function has a type name;
+//   - attributes and blocks have names that are unique among their siblings;
+//   - an attribute is not Required as well as Optional or Computed;
+//   - a block has a known nesting mode;
+//   - an ephemeral resource's HasRenew and HasClose agree with its mappings;
+//   - every schema node has one shape (see SchemaIR.Validate).
 //
-// This is the production enforcement site that makes SchemaIR.Validate
-// reachable (N-48). Previously the method had zero production callers, so a
-// transformer bug producing e.g. both Type and Collection on one node passed
-// silently until the generated provider failed to compile. The API layer calls
-// this after the provider is fully assembled (post-overrides) and surfaces any
-// violation as a fail-loud Error diagnostic.
+// It runs on the fully assembled provider, after overrides, so a bug in the
+// transformer or an override is reported here instead of as generated code that
+// does not compile or that Terraform rejects.
 func ValidateProviderIR(provider *ProviderIR) []error {
 	if provider == nil {
 		return nil
 	}
 	var errs []error
-	errs = append(errs, validateObjectSchema(provider.ConfigSchema, "config_schema")...)
-	for i := range provider.Resources {
-		errs = append(errs, validateObjectSchema(provider.Resources[i].Schema, fmt.Sprintf("resources[%d].schema", i))...)
-		if provider.Resources[i].IdentitySchema != nil {
-			errs = append(errs, validateObjectSchema(*provider.Resources[i].IdentitySchema, fmt.Sprintf("resources[%d].identity_schema", i))...)
+	names := func(path, name, typeName string) {
+		if name == "" {
+			errs = append(errs, fmt.Errorf("%s has no name", path))
 		}
+		if typeName == "" {
+			errs = append(errs, fmt.Errorf("%s has no type name", path))
+		}
+	}
+	object := func(typeName, path string, schema *ObjectSchemaIR) {
+		if schema == nil {
+			return
+		}
+		for _, err := range validateObjectSchema(*schema, path) {
+			errs = append(errs, fmt.Errorf("%w (in %s)", err, typeName))
+		}
+	}
+
+	object("the provider configuration", "config_schema", &provider.ConfigSchema)
+	for i := range provider.Resources {
+		r, path := &provider.Resources[i], fmt.Sprintf("resources[%d]", i)
+		names(path, r.Name, r.TypeName)
+		object(r.TypeName, path+".schema", &r.Schema)
+		object(r.TypeName, path+".identity_schema", r.IdentitySchema)
 	}
 	for i := range provider.DataSources {
-		errs = append(errs, validateObjectSchema(provider.DataSources[i].Schema, fmt.Sprintf("data_sources[%d].schema", i))...)
+		ds, path := &provider.DataSources[i], fmt.Sprintf("data_sources[%d]", i)
+		names(path, ds.Name, ds.TypeName)
+		object(ds.TypeName, path+".schema", &ds.Schema)
 	}
 	for i := range provider.Actions {
-		errs = append(errs, validateObjectSchema(provider.Actions[i].ConfigSchema, fmt.Sprintf("actions[%d].config_schema", i))...)
+		a, path := &provider.Actions[i], fmt.Sprintf("actions[%d]", i)
+		names(path, a.Name, a.TypeName)
+		object(a.TypeName, path+".config_schema", &a.ConfigSchema)
 	}
 	for i := range provider.EphemeralResources {
-		errs = append(errs, validateObjectSchema(provider.EphemeralResources[i].ConfigSchema, fmt.Sprintf("ephemeral_resources[%d].config_schema", i))...)
-		errs = append(errs, validateObjectSchema(provider.EphemeralResources[i].ResultSchema, fmt.Sprintf("ephemeral_resources[%d].result_schema", i))...)
+		e, path := &provider.EphemeralResources[i], fmt.Sprintf("ephemeral_resources[%d]", i)
+		names(path, e.Name, e.TypeName)
+		if e.HasRenew != (e.RenewMapping != nil) {
+			errs = append(errs, fmt.Errorf("%s: has_renew is %v, but whether it has a renew mapping is %v", path, e.HasRenew, e.RenewMapping != nil))
+		}
+		if e.HasClose != (e.CloseMapping != nil) {
+			errs = append(errs, fmt.Errorf("%s: has_close is %v, but whether it has a close mapping is %v", path, e.HasClose, e.CloseMapping != nil))
+		}
+		object(e.TypeName, path+".config_schema", &e.ConfigSchema)
+		object(e.TypeName, path+".result_schema", &e.ResultSchema)
 	}
 	for i := range provider.ListResources {
-		errs = append(errs, validateObjectSchema(provider.ListResources[i].ConfigSchema, fmt.Sprintf("list_resources[%d].config_schema", i))...)
-		errs = append(errs, validateObjectSchema(provider.ListResources[i].IdentitySchema, fmt.Sprintf("list_resources[%d].identity_schema", i))...)
-		if provider.ListResources[i].ResourceSchema != nil {
-			errs = append(errs, validateObjectSchema(*provider.ListResources[i].ResourceSchema, fmt.Sprintf("list_resources[%d].resource_schema", i))...)
-		}
+		l, path := &provider.ListResources[i], fmt.Sprintf("list_resources[%d]", i)
+		names(path, l.Name, l.TypeName)
+		object(l.TypeName, path+".config_schema", &l.ConfigSchema)
+		object(l.TypeName, path+".identity_schema", &l.IdentitySchema)
+		object(l.TypeName, path+".resource_schema", l.ResourceSchema)
 	}
 	for i := range provider.Functions {
-		fn := &provider.Functions[i]
-		for j := range fn.Arguments {
-			errs = append(errs, validateSchemaNode(fn.Arguments[j].Schema, fmt.Sprintf("functions[%d].arguments[%d].schema", i, j))...)
+		fn, path := &provider.Functions[i], fmt.Sprintf("functions[%d]", i)
+		if fn.Name == "" {
+			errs = append(errs, fmt.Errorf("%s has no name", path))
 		}
-		errs = append(errs, validateSchemaNode(fn.ReturnType, fmt.Sprintf("functions[%d].return_type", i))...)
+		for j := range fn.Arguments {
+			errs = append(errs, validateSchemaNode(fn.Arguments[j].Schema, fmt.Sprintf("%s.arguments[%d].schema", path, j))...)
+		}
+		errs = append(errs, validateSchemaNode(fn.ReturnType, path+".return_type")...)
 	}
 	return errs
 }
 
-// validateObjectSchema validates the schema nodes reachable from an
-// object-level schema (attributes plus blocks).
+// validateObjectSchema validates an object-level schema and everything in it.
 func validateObjectSchema(obj ObjectSchemaIR, path string) []error {
-	errs := make([]error, 0, len(obj.Attributes)+len(obj.Blocks))
-	for i := range obj.Attributes {
-		errs = append(errs, validateSchemaNode(obj.Attributes[i].Schema, fmt.Sprintf("%s.attributes[%d].schema", path, i))...)
+	return validateMembers(obj.Attributes, obj.Blocks, path)
+}
+
+// validateMembers validates the attributes and blocks of one object, which
+// share a namespace.
+func validateMembers(attributes []AttributeIR, blocks []BlockIR, path string) []error {
+	errs := make([]error, 0, len(attributes)+len(blocks))
+	seen := make(map[string]bool, len(attributes)+len(blocks))
+	checkName := func(name, memberPath string) {
+		switch {
+		case name == "":
+			errs = append(errs, fmt.Errorf("%s has no name", memberPath))
+		case seen[name]:
+			errs = append(errs, fmt.Errorf("%s: the name %q is already used in the same object", memberPath, name))
+		}
+		seen[name] = true
 	}
-	for i := range obj.Blocks {
-		errs = append(errs, validateObjectSchema(obj.Blocks[i].Schema, fmt.Sprintf("%s.blocks[%d].schema", path, i))...)
+	for i := range attributes {
+		a, memberPath := &attributes[i], fmt.Sprintf("%s.attributes[%d]", path, i)
+		checkName(a.Name, memberPath)
+		if a.Required && (a.Optional || a.Computed) {
+			errs = append(errs, fmt.Errorf("%s: attribute %q is required, so it cannot also be optional or computed", memberPath, a.Name))
+		}
+		errs = append(errs, validateSchemaNode(a.Schema, memberPath+".schema")...)
+	}
+	for i := range blocks {
+		b, memberPath := &blocks[i], fmt.Sprintf("%s.blocks[%d]", path, i)
+		checkName(b.Name, memberPath)
+		switch b.NestingMode {
+		case NestingSingle, NestingList, NestingSet:
+		default:
+			errs = append(errs, fmt.Errorf("%s: block %q has the unknown nesting mode %q", memberPath, b.Name, b.NestingMode))
+		}
+		errs = append(errs, validateObjectSchema(b.Schema, memberPath+".schema")...)
 	}
 	return errs
 }
@@ -78,12 +137,7 @@ func validateSchemaNode(s SchemaIR, path string) []error {
 	if err := s.Validate(); err != nil {
 		errs = append(errs, fmt.Errorf("%s: %w", path, err))
 	}
-	for i := range s.Attributes {
-		errs = append(errs, validateSchemaNode(s.Attributes[i].Schema, fmt.Sprintf("%s.attributes[%d].schema", path, i))...)
-	}
-	for i := range s.Blocks {
-		errs = append(errs, validateObjectSchema(s.Blocks[i].Schema, fmt.Sprintf("%s.blocks[%d].schema", path, i))...)
-	}
+	errs = append(errs, validateMembers(s.Attributes, s.Blocks, path)...)
 	if s.Collection != nil {
 		errs = append(errs, validateSchemaNode(s.Collection.ElementType, path+".collection.element_type")...)
 	}
@@ -98,7 +152,7 @@ func validateSchemaNode(s SchemaIR, path string) []error {
 		}
 	}
 	// Maps are iterated in sorted key order so the emitted errors (when several
-	// children are invalid) are deterministic across runs (N-42).
+	// children are invalid) are deterministic across runs.
 	for _, name := range sortedSchemaKeys(s.DependentSchemas) {
 		errs = append(errs, validateSchemaNode(*s.DependentSchemas[name], fmt.Sprintf("%s.dependent_schemas[%q]", path, name))...)
 	}

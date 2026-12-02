@@ -18,7 +18,7 @@ func renderDocs(t *testing.T, f File) string {
 	return buf.String()
 }
 
-// TestResourceDocsNotes_WiredResourceHasNoNotes locks in §3.4: a fully wired
+// TestResourceDocsNotes_WiredResourceHasNoNotes checks that a fully wired
 // resource's doc page carries no admonition, so the note only appears where
 // the honest-scaffold invariant applies.
 func TestResourceDocsNotes_WiredResourceHasNoNotes(t *testing.T) {
@@ -86,8 +86,7 @@ func TestDataSourceDocsNotes(t *testing.T) {
 // action page states the Terraform 1.14 requirement, and an unwired action
 // additionally carries the not-wired note.
 func TestActionDocsNotes_TFVersionAndNotWired(t *testing.T) {
-	wired := sampleActionIR()
-	notes := actionDocsNotes(wired)
+	notes := actionDocsNotes(wiredActionIR())
 	if len(notes) != 1 || !strings.Contains(notes[0], "requires Terraform 1.14 or later") {
 		t.Fatalf("actionDocsNotes(wired) = %v, want only the TF-version note", notes)
 	}
@@ -121,6 +120,13 @@ func TestEphemeralResourceDocsNotes(t *testing.T) {
 	// optional so the Open resolves and the resource wires.
 	wired.ConfigSchema.Attributes[0].Required = false
 	wired.ConfigSchema.Attributes[0].Optional = true
+	wired.RenewMapping = &ir.OperationMappingIR{Method: "POST", PathTemplate: "/renew/{other}"}
+	wired.CloseMapping = &ir.OperationMappingIR{Method: "DELETE", PathTemplate: "/close/{other}"}
+	if notes := ephemeralResourceDocsNotes(wired); len(notes) != 2 ||
+		!strings.Contains(notes[0], "does not close") || !strings.Contains(notes[1], "does not renew") {
+		t.Errorf("ephemeralResourceDocsNotes(open only) = %v, want notes about Close and Renew", notes)
+	}
+	wired.RenewMapping, wired.CloseMapping = nil, nil
 	if notes := ephemeralResourceDocsNotes(wired); len(notes) != 0 {
 		t.Errorf("ephemeralResourceDocsNotes(wired) = %v, want no notes", notes)
 	}
@@ -137,7 +143,10 @@ func TestEphemeralResourceDocsNotes(t *testing.T) {
 // documented list resource states the Terraform 1.14 / `terraform query`
 // requirement.
 func TestListResourceDocsNotes_TFVersion(t *testing.T) {
-	notes := listResourceDocsNotes(sampleListResourceIR())
+	if notes := listResourceDocsNotes(sampleListResourceIR()); len(notes) != 2 || !strings.Contains(notes[1], "This list resource is not yet wired") {
+		t.Errorf("listResourceDocsNotes(scaffold) = %v, want TF-version + not-wired notes", notes)
+	}
+	notes := listResourceDocsNotes(wiredListResourceIR())
 	if len(notes) != 1 || !strings.Contains(notes[0], "requires Terraform 1.14 or later") {
 		t.Fatalf("listResourceDocsNotes() = %v, want the TF-version note", notes)
 	}
@@ -152,12 +161,12 @@ func TestListResourceDocsNotes_TFVersion(t *testing.T) {
 // not-wired note: eidos never wires provider-defined functions (F4).
 func TestFunctionDocsNotes_NotWired(t *testing.T) {
 	got := renderDocs(t, FunctionDocsFile(sampleFunctionIR(), "mycloud"))
-	if !strings.Contains(got, "This function is not yet wired") {
+	if !strings.Contains(got, "This function is not wired to a remote API endpoint. Terraform requires functions to be pure") {
 		t.Errorf("function docs missing the not-wired note\ncontent:\n%s", got)
 	}
 }
 
-// TestMinTerraformVersionForIR locks in §3.10: the README's stated minimum
+// TestMinTerraformVersionForIR checks that the README's stated minimum
 // Terraform version rises to the highest CLI version the provider's construct
 // mix requires instead of always claiming 1.0.
 func TestMinTerraformVersionForIR(t *testing.T) {
@@ -181,6 +190,22 @@ func TestMinTerraformVersionForIR(t *testing.T) {
 			want: "1.10",
 		},
 		{
+			name:     "functions raise to 1.8",
+			provider: &ir.ProviderIR{Functions: []ir.FunctionIR{{Name: "lookup"}}},
+			want:     "1.8",
+		},
+		{
+			name: "write-only arguments raise to 1.11",
+			provider: &ir.ProviderIR{
+				Resources: []ir.ResourceIR{{Name: "pet", Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{{
+					Name:   "owner",
+					Schema: ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "pin_wo", WriteOnly: true}}},
+				}}}}},
+				EphemeralResources: []ir.EphemeralResourceIR{{Name: "credential"}},
+			},
+			want: "1.11",
+		},
+		{
 			name: "actions raise to 1.14",
 			provider: &ir.ProviderIR{
 				Resources: []ir.ResourceIR{{Name: "pet"}},
@@ -191,10 +216,18 @@ func TestMinTerraformVersionForIR(t *testing.T) {
 		{
 			name: "list resources raise to 1.14",
 			provider: &ir.ProviderIR{
-				Resources:     []ir.ResourceIR{{Name: "pet"}},
-				ListResources: []ir.ListResourceIR{{Name: "pets"}},
+				Resources:     []ir.ResourceIR{{Name: "pet", TypeName: "mycloud_pet"}},
+				ListResources: []ir.ListResourceIR{{Name: "pet", TypeName: "mycloud_pet"}},
 			},
 			want: "1.14",
+		},
+		{
+			name: "list resources without a managed resource are not generated",
+			provider: &ir.ProviderIR{
+				Resources:     []ir.ResourceIR{{Name: "pet", TypeName: "mycloud_pet"}},
+				ListResources: []ir.ListResourceIR{{Name: "toys", TypeName: "mycloud_toys"}},
+			},
+			want: DefaultTerraformVersion,
 		},
 	}
 	for _, tc := range cases {
@@ -209,11 +242,12 @@ func TestMinTerraformVersionForIR(t *testing.T) {
 // TestReadmeStatesTerraformVersion verifies the README renders the derived
 // minimum Terraform version in its Requirements section.
 func TestReadmeStatesTerraformVersion(t *testing.T) {
-	got := renderDocs(t, Readme(BuildConfigFromIR(&ir.ProviderIR{
+	provider := ir.ProviderIR{
 		Name:     "mycloud",
 		TypeName: "mycloud",
 		Actions:  []ir.ActionIR{{Name: "reboot"}},
-	})))
+	}
+	got := renderDocs(t, Readme(BuildConfigFromIR(&provider), provider, true))
 	if !strings.Contains(got, "[Terraform](https://www.terraform.io/downloads.html) >= 1.14") {
 		t.Errorf("README missing \">= 1.14\" requirement\ncontent:\n%s", got)
 	}
@@ -221,7 +255,7 @@ func TestReadmeStatesTerraformVersion(t *testing.T) {
 
 // TestDocsUnmarkableSecretNote covers the admonition for secret-named
 // attributes that the action/list schema kinds cannot mark Sensitive: names
-// are listed, an empty attribute list renders no note (§3.6).
+// are listed, an empty attribute list renders no note.
 func TestDocsUnmarkableSecretNote(t *testing.T) {
 	if got := docsUnmarkableSecretNote("action", nil); got != "" {
 		t.Errorf("docsUnmarkableSecretNote(nil) = %q, want empty", got)

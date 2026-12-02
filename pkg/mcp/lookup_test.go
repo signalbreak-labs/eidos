@@ -310,7 +310,7 @@ func TestRecoverHandler_LookupPanicPath(t *testing.T) {
 		out LookupResult
 	)
 	func() {
-		defer recoverHandler("eidos/lookup", lookupErrorResult, &res, &out)
+		defer recoverHandler("eidos_lookup", lookupErrorResult, &res, &out)
 		panic("kaboom")
 	}()
 	if res == nil {
@@ -321,7 +321,7 @@ func TestRecoverHandler_LookupPanicPath(t *testing.T) {
 	}
 	body := toolBody(t, res)
 	assertOutputValidates(t, LookupTool(), body)
-	if !strings.Contains(string(body), "panic in eidos/lookup handler") {
+	if !strings.Contains(string(body), "panic in eidos_lookup handler") {
 		t.Errorf("expected panic summary in body, got %s", body)
 	}
 }
@@ -330,8 +330,8 @@ func TestRecoverHandler_LookupPanicPath(t *testing.T) {
 // SDK relies on, so a rename or schema typo is caught without a live server.
 func TestLookupTool_RegistrationSanity(t *testing.T) {
 	tool := LookupTool()
-	if tool.Name != "eidos/lookup" {
-		t.Errorf("tool name = %q, want eidos/lookup", tool.Name)
+	if tool.Name != "eidos_lookup" {
+		t.Errorf("tool name = %q, want eidos_lookup", tool.Name)
 	}
 	if tool.InputSchema == nil || tool.OutputSchema == nil {
 		t.Fatal("tool must declare both input and output schemas")

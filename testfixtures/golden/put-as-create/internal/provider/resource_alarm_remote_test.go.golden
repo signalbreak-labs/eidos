@@ -1,0 +1,329 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestAlarmResource_Create_Happy exercises AlarmResource.createRemote against an httptest mock: happy path returns the success status and an identifier in the body.
+func TestAlarmResource_Create_Happy(t *testing.T) {
+	r := &AlarmResource{client: newMockClient(t, respondTo(t, wantRequest{method: "PUT", path: "/alarms/example-id", body: "{\"name\":\"value of name\"}"}, 200, "{\"id\":\"example-id\",\"name\":\"value of name\"}"))}
+	m := AlarmResourceModel{Id: types.StringValue("example-id"), Name: types.StringValue("value of name")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestAlarmResource_Create_NilClient exercises AlarmResource.createRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestAlarmResource_Create_NilClient(t *testing.T) {
+	r := &AlarmResource{}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestAlarmResource_Create_BuildError exercises AlarmResource.createRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestAlarmResource_Create_BuildError(t *testing.T) {
+	r := &AlarmResource{client: newMalformedBaseURLClient(t)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestAlarmResource_Create_SendError exercises AlarmResource.createRemote against an httptest mock: transport error surfaces Could not send request.
+func TestAlarmResource_Create_SendError(t *testing.T) {
+	r := &AlarmResource{client: newTransportErrorClient(t)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestAlarmResource_Create_APIError exercises AlarmResource.createRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestAlarmResource_Create_APIError(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error creating upsert-api_alarm")
+}
+
+// TestAlarmResource_Create_APIErrorReadBody exercises AlarmResource.createRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestAlarmResource_Create_APIErrorReadBody(t *testing.T) {
+	r := &AlarmResource{client: newMockClientReadErrorBody(t, 500)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestAlarmResource_Create_InvalidJSON exercises AlarmResource.createRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestAlarmResource_Create_InvalidJSON(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 200, "{{")}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.CreateResponse{}
+	created := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestAlarmResource_Create_MissingPathValue exercises AlarmResource.createRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestAlarmResource_Create_MissingPathValue(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 404, "")}
+	m := AlarmResourceModel{}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestAlarmResource_Read_Happy exercises AlarmResource.readRemote against an httptest mock: happy path returns the success status and reports removed=false with no errors.
+func TestAlarmResource_Read_Happy(t *testing.T) {
+	r := &AlarmResource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/alarms/example-id"}, 200, "{\"id\":\"example-id\",\"name\":\"value of name\"}"))}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed := r.readRemote(context.Background(), &m, resp)
+	if removed {
+		t.Fatalf("expected removed=false on happy path")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "name", m.Name, types.StringValue("value of name"))
+}
+
+// TestAlarmResource_Read_NilClient exercises AlarmResource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestAlarmResource_Read_NilClient(t *testing.T) {
+	r := &AlarmResource{}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestAlarmResource_Read_BuildError exercises AlarmResource.readRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestAlarmResource_Read_BuildError(t *testing.T) {
+	r := &AlarmResource{client: newMalformedBaseURLClient(t)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestAlarmResource_Read_SendError exercises AlarmResource.readRemote against an httptest mock: transport error surfaces Could not send request.
+func TestAlarmResource_Read_SendError(t *testing.T) {
+	r := &AlarmResource{client: newTransportErrorClient(t)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestAlarmResource_Read_NotFound exercises AlarmResource.readRemote against an httptest mock: 404 reports removed=true with no error so the framework drops the resource from state.
+func TestAlarmResource_Read_NotFound(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 404, "")}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed := r.readRemote(context.Background(), &m, resp)
+	if !removed {
+		t.Fatalf("expected removed=true on 404")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestAlarmResource_Read_APIError exercises AlarmResource.readRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestAlarmResource_Read_APIError(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error reading upsert-api_alarm")
+}
+
+// TestAlarmResource_Read_APIErrorReadBody exercises AlarmResource.readRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestAlarmResource_Read_APIErrorReadBody(t *testing.T) {
+	r := &AlarmResource{client: newMockClientReadErrorBody(t, 500)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestAlarmResource_Read_InvalidJSON exercises AlarmResource.readRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestAlarmResource_Read_InvalidJSON(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 200, "{{")}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestAlarmResource_Read_MapError exercises AlarmResource.readRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestAlarmResource_Read_MapError(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 200, "{\"id\":12345}")}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestAlarmResource_Read_MissingPathValue exercises AlarmResource.readRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestAlarmResource_Read_MissingPathValue(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 404, "")}
+	m := AlarmResourceModel{}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestAlarmResource_Update_MissingPathValue exercises AlarmResource.updateRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestAlarmResource_Update_MissingPathValue(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 404, "")}
+	m := AlarmResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &AlarmResourceModel{}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestAlarmResource_Update_Happy exercises AlarmResource.updateRemote against an httptest mock: happy path returns the success status with no errors.
+func TestAlarmResource_Update_Happy(t *testing.T) {
+	r := &AlarmResource{client: newMockClient(t, respondTo(t, wantRequest{method: "PUT", path: "/alarms/example-id", body: "{\"name\":\"value of name\"}"}, 200, "{\"id\":\"example-id\",\"name\":\"value of name\"}"))}
+	m := AlarmResourceModel{Name: types.StringValue("value of name")}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &AlarmResourceModel{Id: types.StringValue("example-id")}, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestAlarmResource_Update_NilClient exercises AlarmResource.updateRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestAlarmResource_Update_NilClient(t *testing.T) {
+	r := &AlarmResource{}
+	m := AlarmResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &AlarmResourceModel{Id: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestAlarmResource_Update_BuildError exercises AlarmResource.updateRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestAlarmResource_Update_BuildError(t *testing.T) {
+	r := &AlarmResource{client: newMalformedBaseURLClient(t)}
+	m := AlarmResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &AlarmResourceModel{Id: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestAlarmResource_Update_SendError exercises AlarmResource.updateRemote against an httptest mock: transport error surfaces Could not send request.
+func TestAlarmResource_Update_SendError(t *testing.T) {
+	r := &AlarmResource{client: newTransportErrorClient(t)}
+	m := AlarmResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &AlarmResourceModel{Id: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestAlarmResource_Update_APIError exercises AlarmResource.updateRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestAlarmResource_Update_APIError(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := AlarmResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &AlarmResourceModel{Id: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error updating upsert-api_alarm")
+}
+
+// TestAlarmResource_Update_APIErrorReadBody exercises AlarmResource.updateRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestAlarmResource_Update_APIErrorReadBody(t *testing.T) {
+	r := &AlarmResource{client: newMockClientReadErrorBody(t, 500)}
+	m := AlarmResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &AlarmResourceModel{Id: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestAlarmResource_Update_InvalidJSON exercises AlarmResource.updateRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestAlarmResource_Update_InvalidJSON(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 200, "{{")}
+	m := AlarmResourceModel{}
+	resp := &resource.UpdateResponse{}
+	updated := r.updateRemote(context.Background(), &m, &AlarmResourceModel{Id: types.StringValue("example-id")}, resp)
+	if !updated {
+		t.Fatalf("the API accepted the request, so updated must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestAlarmResource_Delete_MissingPathValue exercises AlarmResource.deleteRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestAlarmResource_Delete_MissingPathValue(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 404, "")}
+	m := AlarmResourceModel{}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestAlarmResource_Delete_Happy exercises AlarmResource.deleteRemote against an httptest mock: happy path returns the success status with no errors.
+func TestAlarmResource_Delete_Happy(t *testing.T) {
+	r := &AlarmResource{client: newMockClient(t, respondTo(t, wantRequest{method: "DELETE", path: "/alarms/example-id"}, 200, "{\"id\":\"example-id\"}"))}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestAlarmResource_Delete_NilClient exercises AlarmResource.deleteRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestAlarmResource_Delete_NilClient(t *testing.T) {
+	r := &AlarmResource{}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestAlarmResource_Delete_BuildError exercises AlarmResource.deleteRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestAlarmResource_Delete_BuildError(t *testing.T) {
+	r := &AlarmResource{client: newMalformedBaseURLClient(t)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestAlarmResource_Delete_SendError exercises AlarmResource.deleteRemote against an httptest mock: transport error surfaces Could not send request.
+func TestAlarmResource_Delete_SendError(t *testing.T) {
+	r := &AlarmResource{client: newTransportErrorClient(t)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestAlarmResource_Delete_NotFoundSuccess exercises AlarmResource.deleteRemote against an httptest mock: 404 is treated as already deleted and surfaces no error.
+func TestAlarmResource_Delete_NotFoundSuccess(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 404, "")}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestAlarmResource_Delete_APIError exercises AlarmResource.deleteRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestAlarmResource_Delete_APIError(t *testing.T) {
+	r := &AlarmResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error deleting upsert-api_alarm")
+}
+
+// TestAlarmResource_Delete_APIErrorReadBody exercises AlarmResource.deleteRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestAlarmResource_Delete_APIErrorReadBody(t *testing.T) {
+	r := &AlarmResource{client: newMockClientReadErrorBody(t, 500)}
+	m := AlarmResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

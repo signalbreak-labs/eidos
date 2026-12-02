@@ -1,193 +1,142 @@
 package generator
 
 import (
-	"fmt"
+	"go/ast"
+	"go/token"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
-// goString returns v formatted as a quoted Go string literal (via strconv.Quote).
-// It is used when interpolating spec-derived strings into generated Go source so
-// that a hostile value cannot break out of the surrounding string literal and
-// inject arbitrary Go code. Empty input renders as the empty Go string literal
-// `""`.
-func goString(v string) string { return strconv.Quote(v) }
-
 // ClientFiles returns the generated internal/client package files for a provider.
-// It emits client.go, auth.go, models.go, errors.go, retry.go, and pagination.go
-// using the provider-level client and security configuration from the IR.
+// It emits client.go, auth.go, errors.go, retry.go, pagination.go and logging.go
+// (and their tests) using the provider-level client and security configuration from the IR.
 func ClientFiles(p ir.ProviderIR) []File {
 	cfg := clientConfigFromIR(p)
 	files := []File{
 		clientGoFile(cfg),
-		modelsGoFile(cfg),
-		errorsGoFile(cfg),
+		GoSource("internal/client/errors.go", errorsGoSource),
 		retryGoFile(cfg),
-		paginationGoFile(cfg),
-		loggingGoFile(cfg),
+		GoSource("internal/client/pagination.go", paginationGoSource),
+		LoggingFile(),
 		clientTestGoFile(cfg),
-		loggingTestGoFile(cfg),
+		loggingTestGoFile(),
 	}
 	// Only generate auth middleware when the provider declares security schemes.
 	if len(p.SecurityIR.Schemes) > 0 {
-		files = append(files, authGoFile(cfg), authTestGoFile(cfg))
+		files = append(files, GoSource("internal/client/auth.go", authGoSource), authTestGoFile())
 	}
 	return files
 }
 
-// clientConfig carries the interpolated values used by the client templates.
+// clientConfig has the settings of the generated client that differ between
+// providers.
 type clientConfig struct {
-	BaseURL         string
-	UserAgent       string
-	Timeout         string
-	RetryMax        int
-	RetryWaitMin    string
-	RetryWaitMax    string
-	PaginationStyle string
-	PageParam       string
-	PerPageParam    string
-	NextLinkRel     string
-	CursorField     string
-
-	// Struct tags injected into generated model structs.
-	DataTag         string
-	MessageTag      string
-	CodeTag         string
-	AccessTokenTag  string
-	TokenTypeTag    string
-	ExpiresInTag    string
-	RefreshTokenTag string
+	BaseURL      string
+	UserAgent    string
+	Timeout      time.Duration
+	RetryMax     int
+	RetryWaitMin time.Duration
+	RetryWaitMax time.Duration
 }
+
+// Default bounds of the wait between attempts.
+const (
+	shortestDefaultWait = time.Second
+	longestDefaultWait  = 30 * time.Second
+)
 
 func clientConfigFromIR(p ir.ProviderIR) clientConfig {
 	cfg := clientConfig{
-		BaseURL:         goString(""),
-		UserAgent:       goString("eidos-generated-client"),
-		Timeout:         goDurationExpr(30 * time.Second),
-		RetryMax:        3,
-		RetryWaitMin:    goDurationExpr(1 * time.Second),
-		RetryWaitMax:    goDurationExpr(30 * time.Second),
-		PaginationStyle: goString("none"),
-		PageParam:       goString("page"),
-		PerPageParam:    goString("per_page"),
-		NextLinkRel:     goString("next"),
-		CursorField:     goString("cursor"),
-		DataTag:         jsonTag("data"),
-		MessageTag:      jsonTag("message"),
-		CodeTag:         jsonTag("code"),
-		AccessTokenTag:  jsonTag("access_token"),
-		TokenTypeTag:    jsonTag("token_type"),
-		ExpiresInTag:    jsonTag("expires_in"),
-		RefreshTokenTag: jsonTag("refresh_token"),
-	}
-
-	if p.ClientIR.BaseURLTemplate != "" {
-		cfg.BaseURL = goString(p.ClientIR.BaseURLTemplate)
-	} else if len(p.Servers) > 0 && p.Servers[0].URL != "" {
-		cfg.BaseURL = goString(p.Servers[0].URL)
+		BaseURL:   p.ClientIR.BaseURL,
+		UserAgent: "eidos-generated-client",
+		Timeout:   30 * time.Second,
+		RetryMax:  3,
 	}
 
 	if p.ClientIR.UserAgent != "" {
-		cfg.UserAgent = goString(p.ClientIR.UserAgent)
+		// The provider replaces this default with one that has its version.
+		cfg.UserAgent = strings.ReplaceAll(p.ClientIR.UserAgent, "{version}", "dev")
 	}
-	if p.ClientIR.Timeout > 0 {
-		cfg.Timeout = goDurationExpr(p.ClientIR.Timeout)
+	if p.ClientIR.Timeout != nil {
+		cfg.Timeout = *p.ClientIR.Timeout
 	}
-	if p.ClientIR.RetryMax > 0 {
-		cfg.RetryMax = p.ClientIR.RetryMax
+	if p.ClientIR.RetryMax != nil {
+		cfg.RetryMax = *p.ClientIR.RetryMax
+	}
+	// Only one of the waits may be configured, so either default may have to
+	// give way to the configured value of the other.
+	minWait, maxWait := shortestDefaultWait, longestDefaultWait
+	if p.ClientIR.RetryWaitMax > 0 {
+		maxWait = p.ClientIR.RetryWaitMax
+		minWait = min(minWait, maxWait)
 	}
 	if p.ClientIR.RetryWaitMin > 0 {
-		cfg.RetryWaitMin = goDurationExpr(p.ClientIR.RetryWaitMin)
+		minWait = p.ClientIR.RetryWaitMin
+		maxWait = max(minWait, maxWait)
 	}
-	if p.ClientIR.RetryWaitMax > 0 {
-		cfg.RetryWaitMax = goDurationExpr(p.ClientIR.RetryWaitMax)
-	}
-
-	if p.ClientIR.Pagination != nil {
-		if p.ClientIR.Pagination.Style != "" {
-			cfg.PaginationStyle = goString(p.ClientIR.Pagination.Style)
-		}
-		if p.ClientIR.Pagination.PageParam != "" {
-			cfg.PageParam = goString(p.ClientIR.Pagination.PageParam)
-		}
-		if p.ClientIR.Pagination.PerPageParam != "" {
-			cfg.PerPageParam = goString(p.ClientIR.Pagination.PerPageParam)
-		}
-		if p.ClientIR.Pagination.NextLinkHeader != "" {
-			cfg.NextLinkRel = goString(p.ClientIR.Pagination.NextLinkHeader)
-		}
-		if p.ClientIR.Pagination.CursorField != "" {
-			cfg.CursorField = goString(p.ClientIR.Pagination.CursorField)
-		}
-	}
+	cfg.RetryWaitMin, cfg.RetryWaitMax = minWait, maxWait
 
 	return cfg
 }
 
-func jsonTag(name string) string {
-	return fmt.Sprintf("`json:%q`", name)
-}
-
-// goDurationExpr renders a time.Duration as a Go source expression (e.g.
-// "3 * time.Second") for interpolation into generated client code. It is
-// distinct from pkg/config's formatDuration, which renders a round-trip YAML
-// duration string ("3s"); the two are named differently so an edit to one
-// cannot silently affect the other (N-38).
-func goDurationExpr(d time.Duration) string {
+// durationExpr returns a time.Duration as an expression in the largest unit
+// that keeps it a whole number, such as 3 * time.Second.
+func durationExpr(d time.Duration) ast.Expr {
+	unit, name := time.Nanosecond, "Nanosecond"
 	switch {
 	case d == 0:
-		return "0"
-	case d%time.Hour == 0 && d >= time.Hour:
-		return fmt.Sprintf("%d * time.Hour", d/time.Hour)
-	case d%time.Minute == 0 && d >= time.Minute:
-		return fmt.Sprintf("%d * time.Minute", d/time.Minute)
-	case d%time.Second == 0 && d >= time.Second:
-		return fmt.Sprintf("%d * time.Second", d/time.Second)
-	case d%time.Millisecond == 0 && d >= time.Millisecond:
-		return fmt.Sprintf("%d * time.Millisecond", d/time.Millisecond)
-	case d%time.Microsecond == 0 && d >= time.Microsecond:
-		return fmt.Sprintf("%d * time.Microsecond", d/time.Microsecond)
-	default:
-		return fmt.Sprintf("%d * time.Nanosecond", d.Nanoseconds())
+		return astgen.IntLit(0)
+	case d%time.Hour == 0:
+		unit, name = time.Hour, "Hour"
+	case d%time.Minute == 0:
+		unit, name = time.Minute, "Minute"
+	case d%time.Second == 0:
+		unit, name = time.Second, "Second"
+	case d%time.Millisecond == 0:
+		unit, name = time.Millisecond, "Millisecond"
+	case d%time.Microsecond == 0:
+		unit, name = time.Microsecond, "Microsecond"
 	}
+	return astgen.Binary(astgen.BasicLit(token.INT, strconv.FormatInt(int64(d/unit), 10)), token.MUL, astgen.QualExpr("time", name))
 }
 
+// clientGoFile returns internal/client/client.go with the settings of cfg.
 func clientGoFile(cfg clientConfig) File {
-	return Template("internal/client/client.go", clientGoTemplate, cfg)
+	return GoSource("internal/client/client.go", clientGoSource, documented("What New uses without options.", astgen.ConstDecl(
+		astgen.VarSpec("defaultBaseURL", nil, astgen.Lit(cfg.BaseURL)),
+		astgen.VarSpec("defaultUserAgent", nil, astgen.Lit(cfg.UserAgent)),
+		astgen.VarSpec("defaultTimeout", nil, durationExpr(cfg.Timeout)),
+		astgen.VarSpec("defaultMaxRetries", nil, astgen.IntLit(cfg.RetryMax)),
+	)))
 }
 
-func authGoFile(cfg clientConfig) File {
-	return Template("internal/client/auth.go", authGoTemplate, cfg)
-}
-
-func modelsGoFile(cfg clientConfig) File {
-	return Template("internal/client/models.go", modelsGoTemplate, cfg)
-}
-
-func errorsGoFile(cfg clientConfig) File {
-	return Template("internal/client/errors.go", errorsGoTemplate, cfg)
-}
-
+// retryGoFile returns internal/client/retry.go with the waits of cfg.
 func retryGoFile(cfg clientConfig) File {
-	return Template("internal/client/retry.go", retryGoTemplate, cfg)
+	return GoSource("internal/client/retry.go", retryGoSource, documented("Bounds of the computed wait between attempts.", astgen.ConstDecl(
+		astgen.VarSpec("minRetryWait", nil, durationExpr(cfg.RetryWaitMin)),
+		astgen.VarSpec("maxRetryWait", nil, durationExpr(cfg.RetryWaitMax)),
+	)))
 }
 
-func paginationGoFile(cfg clientConfig) File {
-	return Template("internal/client/pagination.go", paginationGoTemplate, cfg)
+// documented returns decl with a one-line comment.
+func documented(comment string, decl *ast.GenDecl) *ast.GenDecl {
+	decl.Doc = &ast.CommentGroup{List: []*ast.Comment{{Text: "// " + comment}}}
+	return decl
 }
 
-func loggingGoFile(_ clientConfig) File {
-	return LoggingFile()
-}
-
-const clientGoTemplate = `package client
+// clientGoSource is internal/client/client.go. clientGoFile replaces its
+// constants.
+const clientGoSource = `package client
 
 import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -199,6 +148,13 @@ import (
 // RequestInterceptor can inspect or modify an outgoing request before it is sent.
 type RequestInterceptor func(*http.Request) error
 
+const (
+	defaultBaseURL    = ""
+	defaultUserAgent  = ""
+	defaultTimeout    = 0
+	defaultMaxRetries = 0
+)
+
 // Client wraps net/http with a configured base URL, user agent, request interceptors,
 // optional retry policy, and optional trace logging.
 //
@@ -207,11 +163,10 @@ type RequestInterceptor func(*http.Request) error
 // WithSchemeInterceptor are keyed by OpenAPI security scheme name and apply
 // selectively: by default every configured scheme interceptor applies
 // (inheriting the global security requirement), but a per-operation
-// client.WithSchemes(...) request option (REMAINING_GAPS §1) restricts the
-// applied set to the named schemes so an operation declaring a single
-// security requirement authenticates with exactly that requirement's schemes
-// (AND resolution). schemeOrder preserves registration order so interceptor
-// application is deterministic.
+// client.WithSchemes(...) request option restricts the applied set to the named
+// schemes so an operation declaring a single security requirement authenticates
+// with exactly that requirement's schemes (AND resolution). schemeOrder
+// preserves registration order so interceptor application is deterministic.
 type Client struct {
 	httpClient        *http.Client
 	baseURL           string
@@ -219,10 +174,13 @@ type Client struct {
 	interceptors       []RequestInterceptor
 	schemeInterceptors map[string]RequestInterceptor
 	schemeOrder       []string
+	defaultSecurity   [][]string
 	retryPolicy       RetryPolicy
 	maxRetries        int
 	backoff           BackoffFunc
+	maxResponseBytes  int64
 	logging           LoggingConfig
+	trace             func(context.Context, RequestTrace)
 	tlsSkipVerify     bool
 }
 
@@ -280,12 +238,17 @@ type requestOptions struct {
 	// operation as unauthenticated and applies no scheme interceptors.
 	schemes    []string
 	schemesSet bool
+	// alternatives is the operation's list of OR'd security requirements,
+	// each the AND'd scheme names of one requirement (see
+	// WithSecurityAlternatives).
+	alternatives    [][]string
+	alternativesSet bool
 }
 
 // WithSchemes restricts the request to the named security scheme interceptors
-// (per-operation AND resolution, REMAINING_GAPS §1). Pass no names to mark the
-// operation unauthenticated. When no WithSchemes option is passed the request
-// inherits the global default and applies every configured scheme interceptor.
+// (per-operation AND resolution). Pass no names to mark the operation
+// unauthenticated. When no WithSchemes option is passed the request inherits
+// the global default and applies every configured scheme interceptor.
 func WithSchemes(names ...string) RequestOption {
 	return func(ro *requestOptions) {
 		ro.schemes = names
@@ -293,7 +256,31 @@ func WithSchemes(names ...string) RequestOption {
 	}
 }
 
-// WithRetry sets the retry policy and backoff for idempotent requests.
+// WithSecurityAlternatives selects the request's security from OR'd
+// alternatives: OpenAPI lists an operation's security requirements as
+// alternatives (any one suffices), each requirement naming the schemes that
+// must all be applied together. The first alternative whose schemes are all
+// configured is applied — and only its schemes. An empty alternative allows
+// unauthenticated access and is used only when no other alternative is
+// configured. When none is satisfied the configured schemes of the first
+// alternative are applied, so the API reports the missing credential.
+func WithSecurityAlternatives(alternatives ...[]string) RequestOption {
+	return func(ro *requestOptions) {
+		ro.alternatives = alternatives
+		ro.alternativesSet = true
+	}
+}
+
+// WithDefaultSecurity sets the global OR'd security alternatives applied to
+// requests that pass no per-operation selection (see WithSecurityAlternatives
+// for the resolution rule). Without it every configured scheme applies.
+func WithDefaultSecurity(alternatives ...[]string) ClientOption {
+	return func(c *Client) { c.defaultSecurity = alternatives }
+}
+
+// WithRetry sets how often a failed request is retried (maxRetries is in
+// addition to the first attempt), which failures are retried and how long to
+// wait in between. See DefaultRetryPolicy for what is safe to retry.
 func WithRetry(maxRetries int, policy RetryPolicy, backoff BackoffFunc) ClientOption {
 	return func(c *Client) {
 		c.maxRetries = maxRetries
@@ -307,8 +294,32 @@ func WithLogging(cfg LoggingConfig) ClientOption {
 	return func(c *Client) { c.logging = cfg }
 }
 
+// RequestTrace describes one attempt to send a request. URL has its
+// credentials and query values removed.
+type RequestTrace struct {
+	Method     string
+	URL        string
+	Attempt    int
+	StatusCode int
+	Duration   time.Duration
+	Err        error
+}
+
+// WithTrace calls trace after every attempt to send a request, including the
+// ones that fail or are retried.
+func WithTrace(trace func(context.Context, RequestTrace)) ClientOption {
+	return func(c *Client) { c.trace = trace }
+}
+
+// WithMaxResponseBytes changes how large a response body may be. Reading past
+// the limit fails with an error; zero or less removes the limit.
+func WithMaxResponseBytes(limit int64) ClientOption {
+	return func(c *Client) { c.maxResponseBytes = limit }
+}
+
 // WithTLSSkipVerify disables TLS certificate and hostname verification for all
-// requests when skip is true. Enable it only against endpoints using
+// requests, including OAuth2 token and OpenID Connect discovery requests, when
+// skip is true. Enable it only against endpoints using
 // self-signed or otherwise untrusted certificates; leaving verification on is
 // the default and the safe choice.
 func WithTLSSkipVerify(skip bool) ClientOption {
@@ -340,56 +351,112 @@ func tlsSkipVerifyTransport(base http.RoundTripper) http.RoundTripper {
 // New creates a new Client with the supplied options.
 func New(opts ...ClientOption) *Client {
 	c := &Client{
-		httpClient:  &http.Client{Timeout: {{.Timeout}}},
-		baseURL:     {{.BaseURL}},
-		userAgent:   {{.UserAgent}},
-		maxRetries:  {{.RetryMax}},
+		httpClient:  &http.Client{Timeout: defaultTimeout},
+		baseURL:     defaultBaseURL,
+		userAgent:   defaultUserAgent,
+		maxRetries:  defaultMaxRetries,
 		retryPolicy: DefaultRetryPolicy,
 		backoff:     DefaultBackoff,
+
+		maxResponseBytes: defaultMaxResponseBytes,
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
+	// The caller may use its http.Client for other requests too, so configure
+	// a copy.
+	httpClient := *c.httpClient
 	if c.tlsSkipVerify {
-		c.httpClient.Transport = tlsSkipVerifyTransport(c.httpClient.Transport)
+		httpClient.Transport = tlsSkipVerifyTransport(httpClient.Transport)
 	}
 	if c.logging.LogFile != "" {
-		c.httpClient.Transport = NewLoggingRoundTripper(c.httpClient.Transport, c.logging)
+		httpClient.Transport = NewLoggingRoundTripper(httpClient.Transport, c.logging)
 	}
+	httpClient.CheckRedirect = withoutCrossOriginCredentials(httpClient.CheckRedirect)
+	c.httpClient = &httpClient
 	return c
 }
 
 // BaseURL returns the client's configured base URL.
 func (c *Client) BaseURL() string { return c.baseURL }
 
-// NewRequest builds an HTTP request relative to the client's base URL. The
-// variadic opts configure per-request behavior; the generated CRUD bodies pass
-// client.WithSchemes(...) for per-operation security (AND resolution), so an
-// operation declaring a single security requirement authenticates with exactly
-// that requirement's scheme interceptors. With no opts every configured scheme
-// interceptor applies (the global default).
+// ValidateBaseURL reports why baseURL cannot be used to reach the API, or nil
+// when it can: it must be an absolute http or https URL. The error never
+// repeats the URL, which may contain a password.
+func ValidateBaseURL(baseURL string) error {
+	_, err := parseBaseURL(baseURL)
+	return err
+}
+
+func parseBaseURL(baseURL string) (*url.URL, error) {
+	if baseURL == "" {
+		return nil, errors.New("no API base URL is configured")
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return nil, fmt.Errorf("the API base URL is not a valid URL: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, errors.New("the API base URL must be an absolute http or https URL, such as https://api.example.com/v1")
+	}
+	return u, nil
+}
+
+// DefaultSecuritySatisfied reports whether the configured credentials meet one
+// of the API's default security alternatives. It is true when the API has no
+// default security.
+func (c *Client) DefaultSecuritySatisfied() bool {
+	for _, alternative := range c.defaultSecurity {
+		if c.configured(alternative) {
+			return true
+		}
+	}
+	return len(c.defaultSecurity) == 0
+}
+
+// configured reports whether every named scheme has an interceptor. A scheme
+// gets one only when its credentials are configured.
+func (c *Client) configured(schemes []string) bool {
+	for _, name := range schemes {
+		if _, ok := c.schemeInterceptors[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// httpClientKey is the context key under which NewRequest hands the API's HTTP
+// client to the interceptors, so that the token requests they make share its
+// TLS settings, redirect policy and trace log.
+type httpClientKey struct{}
+
+// NewRequest builds an HTTP request relative to the client's base URL and
+// applies the request interceptors. Pass client.WithSchemes(...) or
+// client.WithSecurityAlternatives(...) for an operation that declares its own
+// security; without either the API's default security applies (see
+// WithDefaultSecurity).
 func (c *Client) NewRequest(ctx context.Context, method, path string, body io.Reader, opts ...RequestOption) (*http.Request, error) {
-	fullURL, err := url.JoinPath(c.baseURL, path)
-	if err != nil {
-		return nil, fmt.Errorf("join base URL and path: %w", err)
-	}
-	// Guard against dot-segment traversal: url.JoinPath cleans ".." segments,
-	// so a path-param value of ".." could escape the base URL's path prefix
-	// (L-4). Reject any request whose resolved path is not under the base path.
-	base, err := url.Parse(c.baseURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse base URL: %w", err)
-	}
-	joined, err := url.Parse(fullURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse joined URL: %w", err)
-	}
-	if !pathWithin(base.Path, joined.Path) {
-		return nil, fmt.Errorf("request path %q escapes the base URL path %q", joined.Path, base.Path)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
+	base, err := parseBaseURL(c.baseURL)
 	if err != nil {
 		return nil, err
+	}
+	// JoinPath resolves "." and ".." segments, so a path parameter with one of
+	// these values would address another object. No URL can address an object
+	// with such a name, so reject them.
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return nil, fmt.Errorf("request path %q contains the segment %q", path, segment)
+		}
+	}
+	full := base.JoinPath(path)
+	ctx = context.WithValue(ctx, httpClientKey{}, c.httpClient)
+	req, err := http.NewRequestWithContext(ctx, method, full.String(), body)
+	if err != nil {
+		return nil, redactRequestError(method, full, err)
 	}
 	if c.userAgent != "" {
 		req.Header.Set("User-Agent", c.userAgent)
@@ -402,28 +469,15 @@ func (c *Client) NewRequest(ctx context.Context, method, path string, body io.Re
 	return req, nil
 }
 
-// pathWithin reports whether p is base or a descendant of base, comparing path
-// segments so a sibling prefix like "/v1pets" is not treated as being under
-// "/v1". An empty or root base path contains every path.
-func pathWithin(base, p string) bool {
-	if base == "" || base == "/" {
-		return true
-	}
-	if p == base {
-		return true
-	}
-	return strings.HasPrefix(p, base+"/")
-}
-
 // resolveInterceptors selects the request interceptors to apply. With no
 // per-operation scheme selection (the default) every configured scheme
 // interceptor applies, in registration order, followed by any flat
 // interceptors added via WithInterceptors. When a caller passes WithSchemes
-// (per-operation AND resolution, REMAINING_GAPS §1) only the named scheme
-// interceptors apply, in registration order; an empty set marks the operation
-// as unauthenticated and applies no scheme interceptors. Flat interceptors
-// added via WithInterceptors always apply regardless of a per-operation scheme
-// selection, so non-auth middleware is never silently dropped.
+// (per-operation AND resolution) only the named scheme interceptors apply, in
+// registration order; an empty set marks the operation as unauthenticated and
+// applies no scheme interceptors. Flat interceptors added via WithInterceptors
+// always apply regardless of a per-operation scheme selection, so non-auth
+// middleware is never silently dropped.
 func (c *Client) resolveInterceptors(opts []RequestOption) []RequestInterceptor {
 	var ro requestOptions
 	for _, opt := range opts {
@@ -444,6 +498,12 @@ func (c *Client) resolveInterceptors(opts []RequestOption) []RequestInterceptor 
 // interceptor applies in schemeOrder; with a selection only the named
 // interceptors apply, iterated in schemeOrder so the result is deterministic.
 func (c *Client) schemeInterceptorsFor(ro requestOptions) []RequestInterceptor {
+	if !ro.schemesSet && ro.alternativesSet {
+		ro.schemes, ro.schemesSet = c.selectAlternative(ro.alternatives), true
+	}
+	if !ro.schemesSet && len(c.defaultSecurity) > 0 {
+		ro.schemes, ro.schemesSet = c.selectAlternative(c.defaultSecurity), true
+	}
 	if !ro.schemesSet {
 		out := make([]RequestInterceptor, 0, len(c.schemeOrder))
 		for _, name := range c.schemeOrder {
@@ -468,43 +528,116 @@ func (c *Client) schemeInterceptorsFor(ro requestOptions) []RequestInterceptor {
 	return out
 }
 
-// Do sends the request. If a retry policy is configured, it is applied.
-//
-// Retried requests must be able to resend the request body. After the first
-// attempt the request body has been drained; http.Request.GetBody is set by
-// http.NewRequestWithContext for the common body types (bytes.Reader,
-// strings.Reader, bytes.Buffer) but is nil for a generic io.Reader. When GetBody
-// is nil and a body is present, the body is buffered here and a GetBody closure
-// is installed so every retry sends a fresh, complete body rather than an
-// empty one.
+// selectAlternative resolves OR'd security alternatives to the scheme names
+// to apply: the first non-empty alternative whose schemes all have a
+// registered interceptor (a scheme is registered only when its credential is
+// configured), else an empty alternative (unauthenticated access allowed),
+// else the first alternative, whose configured schemes are then applied.
+func (c *Client) selectAlternative(alternatives [][]string) []string {
+	allowAnonymous := false
+	for _, alt := range alternatives {
+		if len(alt) == 0 {
+			allowAnonymous = true
+			continue
+		}
+		if c.configured(alt) {
+			return alt
+		}
+	}
+	if allowAnonymous || len(alternatives) == 0 {
+		return nil
+	}
+	return alternatives[0]
+}
+
+// Do sends the request, retrying it as the retry policy allows. The errors it
+// returns never contain the URL's credentials or query values, and reading more
+// than the configured limit from the response body fails.
 func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	if c.retryPolicy == nil {
-		return c.httpClient.Do(req)
+		return c.send(req, 1)
 	}
-	if req.Body != nil && req.GetBody == nil {
+	// Every attempt needs the whole body. http.NewRequest provides GetBody for
+	// in-memory readers; buffer anything else.
+	if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
 		body, err := io.ReadAll(req.Body)
+		if closeErr := req.Body.Close(); err == nil {
+			err = closeErr
+		}
 		if err != nil {
-			req.Body.Close()
 			return nil, fmt.Errorf("read request body for retry: %w", err)
 		}
-		req.Body.Close()
-		buf := body // captured by GetBody; never mutated after this point
-		req.Body = io.NopCloser(bytes.NewReader(buf))
 		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(buf)), nil
+			return io.NopCloser(bytes.NewReader(body)), nil
 		}
 	}
-	return DoWithRetry(req.Context(), func() (*http.Response, error) {
-		attempt := req.Clone(req.Context())
-		if attempt.GetBody != nil {
-			body, err := attempt.GetBody()
+	attempt := 0
+	return DoWithRetry(req, func() (*http.Response, error) {
+		attempt++
+		attemptReq := req.Clone(req.Context())
+		if attemptReq.GetBody != nil {
+			body, err := attemptReq.GetBody()
 			if err != nil {
 				return nil, err
 			}
-			attempt.Body = body
+			attemptReq.Body = body
 		}
-		return c.httpClient.Do(attempt)
+		return c.send(attemptReq, attempt)
 	}, c.maxRetries, c.retryPolicy, c.backoff)
+}
+
+// send makes one attempt to send req.
+func (c *Client) send(req *http.Request, attempt int) (*http.Response, error) {
+	start := time.Now()
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		// A refused redirect returns a response (with a closed body) as well.
+		resp, err = nil, redactRequestError(req.Method, req.URL, err)
+	} else if c.maxResponseBytes > 0 {
+		resp.Body = &limitedBody{ReadCloser: resp.Body, limit: c.maxResponseBytes, left: c.maxResponseBytes}
+	}
+	if c.trace != nil {
+		event := RequestTrace{
+			Method:   req.Method,
+			URL:      redactURL(req.URL),
+			Attempt:  attempt,
+			Duration: time.Since(start),
+			Err:      err,
+		}
+		if resp != nil {
+			event.StatusCode = resp.StatusCode
+		}
+		c.trace(req.Context(), event)
+	}
+	return resp, err
+}
+
+// defaultMaxResponseBytes is far above any real API response and far below
+// what would exhaust memory.
+const defaultMaxResponseBytes = 64 << 20 // 64 MiB
+
+// limitedBody is a response body that fails, rather than ending early, when
+// more than limit bytes are read: a silently shortened body could still parse.
+type limitedBody struct {
+	io.ReadCloser
+	limit int64
+	left  int64
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		var extra [1]byte
+		if n, err := b.ReadCloser.Read(extra[:]); n == 0 {
+			return 0, err
+		}
+		return 0, fmt.Errorf("the response body is larger than the limit of %d bytes", b.limit)
+	}
+	if int64(len(p)) > b.left {
+		p = p[:b.left]
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.left -= int64(n)
+	return n, err
 }
 
 // Close releases resources held by the client. When trace logging is enabled,
@@ -515,25 +648,110 @@ func (c *Client) Close() error {
 	}
 	return nil
 }
+
+// maxRedirects is the number of redirects net/http follows by default.
+const maxRedirects = 10
+
+// crossOriginHeaders are the request headers that are still sent after a
+// redirect to another origin. It lists the harmless ones because a credential
+// can be in a header of any name.
+var crossOriginHeaders = map[string]bool{
+	"Accept":       true,
+	"Content-Type": true,
+	"User-Agent":   true,
+}
+
+// withoutCrossOriginCredentials returns a redirect policy that never sends
+// credentials to another origin (scheme, host and port). net/http alone keeps
+// custom headers such as X-API-Key on every redirect, keeps Authorization for
+// other ports, subdomains and plain http, and repeats the previous URL, query
+// included, in Referer.
+//
+// Redirects to another origin are still followed, because APIs redirect
+// downloads to storage hosts, but without those headers. One that would resend
+// the request body is refused: the body can hold secrets from the
+// configuration. Once a redirect has left the API's origin the headers stay
+// off, even if a later one returns to it.
+func withoutCrossOriginCredentials(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		crossed := !sameOrigin(via[0].URL, req.URL)
+		for _, hop := range via[1:] {
+			crossed = crossed || !sameOrigin(via[0].URL, hop.URL)
+		}
+		if crossed {
+			if req.Body != nil && req.Body != http.NoBody {
+				return fmt.Errorf("%w: it would send the request body to %s://%s", errUnsafeRedirect, req.URL.Scheme, req.URL.Host)
+			}
+			for name := range req.Header {
+				if !crossOriginHeaders[http.CanonicalHeaderKey(name)] {
+					delete(req.Header, name)
+				}
+			}
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("%w: stopped after %d redirects", errUnsafeRedirect, maxRedirects)
+		}
+		return nil
+	}
+}
+
+// errUnsafeRedirect marks a redirect the client does not follow. Retrying the
+// request would only be redirected again.
+var errUnsafeRedirect = errors.New("redirect refused")
+
+// sameOrigin reports whether a and b have the same scheme, host and port.
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
 `
 
-const authGoTemplate = `package client
+const authGoSource = `package client
 
 import (
+	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	defaultOAuthHTTPClientTimeout = 30 * time.Second
-	oauthTokenRefreshBuffer       = 30 * time.Second
+	// authTimeout bounds a token or discovery request made without the API's
+	// own HTTP client.
+	authTimeout = 30 * time.Second
+	// maxAuthResponseBytes caps a token or discovery response.
+	maxAuthResponseBytes = 1 << 20 // 1 MiB
+	// tokenRefreshMargin is how long before it expires a token is replaced. A
+	// token that lives less than twice as long is replaced halfway through.
+	tokenRefreshMargin = 30 * time.Second
+	// defaultTokenLifetime is assumed when the server does not say how long a
+	// token lives: long enough not to request one for every API call, short
+	// enough to be replaced before servers usually expire it.
+	defaultTokenLifetime = 5 * time.Minute
+	// maxTokenLifetime caps how long a token is reused.
+	maxTokenLifetime = 24 * time.Hour
 )
 
 // APIKeyAuth returns an interceptor that injects an API key as a header, query, or cookie.
@@ -558,8 +776,7 @@ func APIKeyAuth(apiKey, in, name string) RequestInterceptor {
 // BasicAuth returns an interceptor that injects an Authorization: Basic header.
 func BasicAuth(username, password string) RequestInterceptor {
 	return func(req *http.Request) error {
-		creds := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
-		req.Header.Set("Authorization", "Basic "+creds)
+		req.SetBasicAuth(username, password)
 		return nil
 	}
 }
@@ -573,43 +790,41 @@ func BearerAuth(token string) RequestInterceptor {
 }
 
 // OAuth2ClientCredentials returns an interceptor that obtains and caches an access
-// token using the OAuth2 client_credentials flow. It uses a default HTTP client
-// with a 30 second timeout; use OAuth2ClientCredentialsWithHTTPClient to customize
-// the HTTP client used for token requests.
+// token using the OAuth2 client_credentials flow. Token requests use the API
+// client's HTTP client; use OAuth2ClientCredentialsWithHTTPClient for another one.
 func OAuth2ClientCredentials(tokenURL, clientID, clientSecret string, scopes []string) RequestInterceptor {
 	return OAuth2ClientCredentialsWithHTTPClient(tokenURL, clientID, clientSecret, scopes, nil)
 }
 
 // OAuth2ClientCredentialsWithHTTPClient returns an interceptor like
 // OAuth2ClientCredentials but uses the provided *http.Client for token requests.
-// If httpClient is nil, a default client is used.
+// If httpClient is nil, the API client's is used.
 func OAuth2ClientCredentialsWithHTTPClient(tokenURL, clientID, clientSecret string, scopes []string, httpClient *http.Client) RequestInterceptor {
 	return bearerFromTokenSource(&oauth2TokenSource{
 		tokenURL:     tokenURL,
 		clientID:     clientID,
 		clientSecret: clientSecret,
-		httpClient:   defaultOAuthHTTPClient(httpClient),
+		httpClient:   httpClient,
 		form:         clientCredentialsForm(scopes),
 	})
 }
 
 // OAuth2Password returns an interceptor that obtains and caches an access token
-// using the OAuth2 resource owner password credentials flow. It uses a default
-// HTTP client with a 30 second timeout; use OAuth2PasswordWithHTTPClient to
-// customize the HTTP client used for token requests.
+// using the OAuth2 resource owner password credentials flow. Token requests use
+// the API client's HTTP client; use OAuth2PasswordWithHTTPClient for another one.
 func OAuth2Password(tokenURL, username, password, clientID, clientSecret string, scopes []string) RequestInterceptor {
 	return OAuth2PasswordWithHTTPClient(tokenURL, username, password, clientID, clientSecret, scopes, nil)
 }
 
 // OAuth2PasswordWithHTTPClient returns an interceptor like OAuth2Password but
-// uses the provided *http.Client for token requests. If httpClient is nil, a
-// default client is used.
+// uses the provided *http.Client for token requests. If httpClient is nil, the
+// API client's is used.
 func OAuth2PasswordWithHTTPClient(tokenURL, username, password, clientID, clientSecret string, scopes []string, httpClient *http.Client) RequestInterceptor {
 	return bearerFromTokenSource(&oauth2TokenSource{
 		tokenURL:     tokenURL,
 		clientID:     clientID,
 		clientSecret: clientSecret,
-		httpClient:   defaultOAuthHTTPClient(httpClient),
+		httpClient:   httpClient,
 		form: func() url.Values {
 			data := url.Values{}
 			data.Set("grant_type", "password")
@@ -629,25 +844,26 @@ func OAuth2PasswordWithHTTPClient(tokenURL, username, password, clientID, client
 // code exchange requires an interactive browser redirect and must happen
 // out-of-band; this interceptor only exercises the non-interactive refresh
 // path. When the token endpoint rotates refresh tokens, the new refresh token
-// from each response replaces the stored one. It uses a default HTTP client
-// with a 30 second timeout; use OAuth2AuthorizationCodeRefreshWithHTTPClient to
-// customize the HTTP client used for token requests.
+// from each response replaces the stored one for as long as the provider runs;
+// it is not saved anywhere, so the next run starts with the configured one
+// again. Token requests use the API client's HTTP client; use
+// OAuth2AuthorizationCodeRefreshWithHTTPClient for another one.
 func OAuth2AuthorizationCodeRefresh(tokenURL, refreshToken, clientID, clientSecret string, scopes []string) RequestInterceptor {
 	return OAuth2AuthorizationCodeRefreshWithHTTPClient(tokenURL, refreshToken, clientID, clientSecret, scopes, nil)
 }
 
 // OAuth2AuthorizationCodeRefreshWithHTTPClient returns an interceptor like
 // OAuth2AuthorizationCodeRefresh but uses the provided *http.Client for token
-// requests. If httpClient is nil, a default client is used.
+// requests. If httpClient is nil, the API client's is used.
 func OAuth2AuthorizationCodeRefreshWithHTTPClient(tokenURL, refreshToken, clientID, clientSecret string, scopes []string, httpClient *http.Client) RequestInterceptor {
 	ts := &oauth2TokenSource{
 		tokenURL:     tokenURL,
 		clientID:     clientID,
 		clientSecret: clientSecret,
-		httpClient:   defaultOAuthHTTPClient(httpClient),
+		httpClient:   httpClient,
 		refreshToken: refreshToken,
 	}
-	// form reads ts.refreshToken under the token source's write lock, so it
+	// form reads ts.refreshToken under the token source's lock, so it
 	// always sends the latest refresh token after a rotation.
 	ts.form = func() url.Values {
 		data := url.Values{}
@@ -665,16 +881,15 @@ func OAuth2AuthorizationCodeRefreshWithHTTPClient(tokenURL, refreshToken, client
 // using the OAuth2 client_credentials flow against the token endpoint of an
 // OpenID Connect provider. When tokenURL is non-empty it is used directly and
 // no discovery is performed; otherwise the token endpoint is discovered (once,
-// then cached) from the discovery document at discoveryURL. It uses a default
-// HTTP client with a 30 second timeout; use OpenIDConnectWithHTTPClient to
-// customize the HTTP client used for discovery and token requests.
+// then cached) from the discovery document at discoveryURL. Both requests use
+// the API client's HTTP client; use OpenIDConnectWithHTTPClient for another one.
 func OpenIDConnect(discoveryURL, tokenURL, clientID, clientSecret string, scopes []string) RequestInterceptor {
 	return OpenIDConnectWithHTTPClient(discoveryURL, tokenURL, clientID, clientSecret, scopes, nil)
 }
 
 // OpenIDConnectWithHTTPClient returns an interceptor like OpenIDConnect but
 // uses the provided *http.Client for discovery and token requests. If
-// httpClient is nil, a default client is used.
+// httpClient is nil, the API client's is used.
 func OpenIDConnectWithHTTPClient(discoveryURL, tokenURL, clientID, clientSecret string, scopes []string, httpClient *http.Client) RequestInterceptor {
 	ts := &oidcTokenSource{
 		discoveryURL: discoveryURL,
@@ -682,7 +897,7 @@ func OpenIDConnectWithHTTPClient(discoveryURL, tokenURL, clientID, clientSecret 
 		clientID:     clientID,
 		clientSecret: clientSecret,
 		scopes:       scopes,
-		httpClient:   defaultOAuthHTTPClient(httpClient),
+		httpClient:   httpClient,
 	}
 	return func(req *http.Request) error {
 		token, err := ts.Token(req.Context())
@@ -692,15 +907,6 @@ func OpenIDConnectWithHTTPClient(discoveryURL, tokenURL, clientID, clientSecret 
 		req.Header.Set("Authorization", "Bearer "+token)
 		return nil
 	}
-}
-
-// defaultOAuthHTTPClient returns httpClient, or a default client with a 30
-// second timeout when httpClient is nil.
-func defaultOAuthHTTPClient(httpClient *http.Client) *http.Client {
-	if httpClient == nil {
-		return &http.Client{Timeout: defaultOAuthHTTPClientTimeout}
-	}
-	return httpClient
 }
 
 // clientCredentialsForm returns the grant form for the OAuth2
@@ -790,33 +996,35 @@ func (ts *oidcTokenSource) discoverTokenEndpoint(ctx context.Context) (string, e
 	if err != nil {
 		return "", err
 	}
-	resp, err := ts.httpClient.Do(req)
+	status, body, err := authExchange(ts.httpClient, req)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("openid connect discovery returned status %d", resp.StatusCode)
+	if status != http.StatusOK {
+		return "", fmt.Errorf("openid connect discovery returned status %d", status)
 	}
 	// Decoded into a map rather than a struct so this template needs no struct
 	// tags.
 	var doc map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
-		return "", err
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return "", fmt.Errorf("decode openid connect discovery document: %w", err)
 	}
 	endpoint, _ := doc["token_endpoint"].(string)
 	if endpoint == "" {
 		return "", fmt.Errorf("openid connect discovery document missing token_endpoint")
+	}
+	if strings.HasPrefix(ts.discoveryURL, "https://") && !strings.HasPrefix(endpoint, "https://") {
+		return "", fmt.Errorf("openid connect discovery document names a token_endpoint that does not use https; refusing to send it the client secret")
 	}
 	return endpoint, nil
 }
 
 // oauth2TokenSource obtains and caches an access token by POSTing a
 // grant-specific form to the token endpoint. It is safe for concurrent use.
-// form builds the grant-specific request body and runs under the write lock,
-// so it can read mutable source state (the current refresh token). When the
-// token endpoint rotates refresh tokens, the new refresh token from the
-// response replaces the stored one.
+// form builds the grant-specific request body and runs under the lock, so it
+// can read mutable source state (the current refresh token). When the token
+// endpoint rotates refresh tokens, the new refresh token from the response
+// replaces the stored one.
 type oauth2TokenSource struct {
 	tokenURL     string
 	clientID     string
@@ -824,74 +1032,205 @@ type oauth2TokenSource struct {
 	httpClient   *http.Client
 	form         func() url.Values
 
-	mu           sync.RWMutex
+	mu           sync.Mutex
 	token        string
-	expiry       time.Time
-	tokenType    string
+	refreshAt    time.Time
 	refreshToken string
+	authStyle    clientAuthStyle
 }
+
+// clientAuthStyle is how the client ID and secret are sent to the token
+// endpoint.
+type clientAuthStyle int
+
+const (
+	clientAuthUnknown clientAuthStyle = iota
+	clientAuthHeader                  // client_secret_basic
+	clientAuthForm                    // client_secret_post
+)
 
 type tokenResponse struct {
-	AccessToken  string {{.AccessTokenTag}}
-	TokenType    string {{.TokenTypeTag}}
-	ExpiresIn    int    {{.ExpiresInTag}}
-	RefreshToken string {{.RefreshTokenTag}}
+	AccessToken  string ` + "`json:\"access_token\"`" + `
+	ExpiresIn    any    ` + "`json:\"expires_in\"`" + `
+	RefreshToken string ` + "`json:\"refresh_token\"`" + `
 }
 
-func (ts *oauth2TokenSource) Token(ctx context.Context) (string, error) {
-	ts.mu.RLock()
-	if ts.token != "" && time.Now().Add(oauthTokenRefreshBuffer).Before(ts.expiry) {
-		tok := ts.token
-		ts.mu.RUnlock()
-		return tok, nil
-	}
-	ts.mu.RUnlock()
+// tokenError is a token endpoint's refusal.
+type tokenError struct {
+	status      int
+	code        string
+	description string
+}
 
-	// Serialize refresh attempts. Double-check the cache after acquiring the write
-	// lock in case another goroutine refreshed the token while we were waiting.
+func (e *tokenError) Error() string {
+	text := fmt.Sprintf("oauth2 token request returned status %d", e.status)
+	for _, part := range []string{e.code, e.description} {
+		if part != "" {
+			text += ": " + part
+		}
+	}
+	return text
+}
+
+// Token returns the cached access token, or a new one when it is about to
+// expire. Concurrent callers wait for a single token request.
+func (ts *oauth2TokenSource) Token(ctx context.Context) (string, error) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.token != "" && time.Now().Add(oauthTokenRefreshBuffer).Before(ts.expiry) {
+	if ts.token != "" && time.Now().Before(ts.refreshAt) {
 		return ts.token, nil
 	}
-
-	data := ts.form()
-
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.tokenURL, strings.NewReader(data.Encode()))
+	tr, err := ts.requestToken(ctx)
 	if err != nil {
 		return "", err
 	}
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if ts.clientID != "" || ts.clientSecret != "" {
-		r.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(ts.clientID+":"+ts.clientSecret)))
-	}
-
-	resp, err := ts.httpClient.Do(r)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("oauth2 token request returned status %d", resp.StatusCode)
-	}
-
-	var tr tokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tr); err != nil {
-		return "", err
-	}
-	if tr.AccessToken == "" {
-		return "", fmt.Errorf("oauth2 token response missing access_token")
-	}
-
+	lifetime := tokenLifetime(tr.ExpiresIn)
 	ts.token = tr.AccessToken
-	ts.tokenType = tr.TokenType
-	ts.expiry = time.Now().Add(time.Duration(tr.ExpiresIn) * time.Second)
+	ts.refreshAt = time.Now().Add(lifetime - min(tokenRefreshMargin, lifetime/2))
 	if tr.RefreshToken != "" {
 		ts.refreshToken = tr.RefreshToken
 	}
+	return ts.token, nil
+}
 
-	return tr.AccessToken, nil
+// tokenLifetime interprets expires_in. Servers send a number or a string and
+// may leave it out.
+func tokenLifetime(expiresIn any) time.Duration {
+	var text string
+	switch value := expiresIn.(type) {
+	case json.Number:
+		text = value.String()
+	case string:
+		text = value
+	}
+	seconds, err := strconv.ParseFloat(text, 64)
+	if err != nil || !(seconds > 0) {
+		return defaultTokenLifetime
+	}
+	if seconds >= maxTokenLifetime.Seconds() {
+		return maxTokenLifetime
+	}
+	return time.Duration(seconds * float64(time.Second))
+}
+
+// requestToken requests a token. Servers must accept the client's credentials
+// in the Authorization header, but some accept them only in the form: the form
+// is tried when the header is refused, and what works is remembered. A client
+// without a secret has nothing to authenticate with, so it only identifies
+// itself, in the form.
+func (ts *oauth2TokenSource) requestToken(ctx context.Context) (*tokenResponse, error) {
+	if ts.clientSecret == "" {
+		return ts.requestTokenWith(ctx, clientAuthForm)
+	}
+	if ts.authStyle != clientAuthUnknown {
+		return ts.requestTokenWith(ctx, ts.authStyle)
+	}
+	tr, err := ts.requestTokenWith(ctx, clientAuthHeader)
+	if err == nil {
+		ts.authStyle = clientAuthHeader
+		return tr, nil
+	}
+	var refused *tokenError
+	if !errors.As(err, &refused) || (refused.status != http.StatusUnauthorized && refused.code != "invalid_client" && refused.code != "invalid_request") {
+		return nil, err
+	}
+	tr, err = ts.requestTokenWith(ctx, clientAuthForm)
+	if err == nil {
+		ts.authStyle = clientAuthForm
+	}
+	return tr, err
+}
+
+func (ts *oauth2TokenSource) requestTokenWith(ctx context.Context, style clientAuthStyle) (*tokenResponse, error) {
+	if ts.tokenURL == "" {
+		return nil, errors.New("no oauth2 token URL is configured")
+	}
+	data := ts.form()
+	if style == clientAuthForm {
+		if ts.clientID != "" {
+			data.Set("client_id", ts.clientID)
+		}
+		if ts.clientSecret != "" {
+			data.Set("client_secret", ts.clientSecret)
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.tokenURL, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, errors.New("the oauth2 token URL is not a valid URL")
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	if style == clientAuthHeader {
+		// RFC 6749 section 2.3.1: the ID and secret are form-encoded first.
+		req.SetBasicAuth(url.QueryEscape(ts.clientID), url.QueryEscape(ts.clientSecret))
+	}
+	status, body, err := authExchange(ts.httpClient, req)
+	if err != nil {
+		return nil, err
+	}
+	secrets := []string{ts.clientSecret, data.Get("password"), data.Get("refresh_token")}
+	if status < 200 || status > 299 {
+		return nil, newTokenError(status, body, secrets)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var tr tokenResponse
+	if err := decoder.Decode(&tr); err != nil {
+		return nil, fmt.Errorf("decode oauth2 token response: %w", err)
+	}
+	if tr.AccessToken == "" {
+		return nil, fmt.Errorf("oauth2 token response missing access_token")
+	}
+	return &tr, nil
+}
+
+// newTokenError reports the error code and description from a token endpoint's
+// response. The rest of the response is left out and the given secrets are
+// removed, because servers may echo the request.
+func newTokenError(status int, body []byte, secrets []string) *tokenError {
+	const maxDescription = 500
+	var fields map[string]any
+	if err := json.Unmarshal(body, &fields); err != nil {
+		// Not an RFC 6749 error response: there is only the status to report.
+		fields = nil
+	}
+	field := func(name string) string {
+		text, _ := fields[name].(string)
+		text = redactValues(text, secrets...)
+		if len(text) > maxDescription {
+			text = text[:maxDescription] + "..."
+		}
+		return text
+	}
+	return &tokenError{status: status, code: field("error"), description: field("error_description")}
+}
+
+// authExchange sends a token or discovery request and returns the status and
+// body of the response. It uses httpClient or, when that is nil, the HTTP
+// client of the API request the credentials are for, so that the API's TLS
+// settings and trace log apply. The log leaves the bodies out: they are made up
+// of credentials.
+func authExchange(httpClient *http.Client, req *http.Request) (int, []byte, error) {
+	if httpClient == nil {
+		httpClient, _ = req.Context().Value(httpClientKey{}).(*http.Client)
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: authTimeout, CheckRedirect: withoutCrossOriginCredentials(nil)}
+	}
+	req = req.WithContext(context.WithValue(req.Context(), omitBodiesKey{}, true))
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, nil, redactRequestError(req.Method, req.URL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAuthResponseBytes+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(body) > maxAuthResponseBytes {
+		return 0, nil, fmt.Errorf("the response to %s %s is larger than the limit of %d bytes", req.Method, redactURL(req.URL), maxAuthResponseBytes)
+	}
+	return resp.StatusCode, body, nil
 }
 
 // ParseScopes splits a space-separated OAuth2 scope string into a slice of
@@ -903,33 +1242,15 @@ func ParseScopes(s string) []string {
 }
 `
 
-const modelsGoTemplate = `package client
-
-import "encoding/json"
-
-// Envelope is a generic response wrapper used when the API wraps objects in a predictable envelope.
-type Envelope struct {
-	Data json.RawMessage {{.DataTag}}
-}
-
-// ErrorResponse captures a common error payload shape returned by APIs.
-type ErrorResponse struct {
-	Message string {{.MessageTag}}
-	Code    string {{.CodeTag}}
-}
-
-// Empty is a placeholder empty request or response body.
-type Empty struct{}
-`
-
-const errorsGoTemplate = `package client
+const errorsGoSource = `package client
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 )
 
 // maxAPIErrorBodyBytes limits how much of a response body is stored in an
@@ -985,112 +1306,235 @@ func IsNotFound(err error) bool {
 	return false
 }
 
-// IsRetryable reports whether err indicates a request should be retried.
-// It returns true for transient network/transport errors, HTTP 5xx responses,
-// and HTTP 429 Too Many Requests. Context cancellation and deadline errors are
-// not retryable.
-func IsRetryable(err error) bool {
-	if err == nil {
-		return false
+// requestError is the error of a request that got no response, with the
+// secrets removed from its text. Unwrap gives the cause without the *url.Error
+// around it, whose text includes the full URL.
+type requestError struct {
+	text string
+	err  error
+}
+
+func (e *requestError) Error() string { return e.text }
+func (e *requestError) Unwrap() error { return e.err }
+
+// redactRequestError rewrites err, returned for a request to u, so that it can
+// be shown to practitioners and logged.
+func redactRequestError(method string, u *url.URL, err error) error {
+	cause := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		cause = urlErr.Err
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
+	// The cause can quote what the server sent, which may echo the query.
+	text := cause.Error()
+	for _, values := range u.Query() {
+		text = redactValues(text, values...)
 	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.StatusCode >= http.StatusInternalServerError || apiErr.StatusCode == http.StatusTooManyRequests
+	return &requestError{text: method + " " + redactURL(u) + ": " + text, err: cause}
+}
+
+// redactValues replaces every occurrence of the given secrets in text. Very
+// short values are left alone: replacing them would garble the text without
+// hiding anything worth hiding.
+func redactValues(text string, secrets ...string) string {
+	for _, secret := range secrets {
+		if len(secret) < 4 {
+			continue
+		}
+		for _, form := range []string{secret, url.QueryEscape(secret)} {
+			text = strings.ReplaceAll(text, form, redacted)
+		}
 	}
-	return true
+	return text
 }
 `
 
-const retryGoTemplate = `package client
+const retryGoSource = `package client
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"io"
 	"math/rand"
+	"net"
 	"net/http"
+	"strconv"
 	"time"
 )
 
-// RetryPolicy decides whether a request should be retried.
-type RetryPolicy func(resp *http.Response, err error) bool
+// RetryPolicy decides whether req, which ended in resp or err, is sent again.
+type RetryPolicy func(req *http.Request, resp *http.Response, err error) bool
 
 // BackoffFunc returns the duration to wait before the next attempt.
 type BackoffFunc func(attempt int) time.Duration
 
-// DefaultRetryPolicy retries on network errors, 5xx responses, and 429 Too Many Requests.
-// It does not retry when the context has been canceled or the deadline exceeded.
-func DefaultRetryPolicy(resp *http.Response, err error) bool {
+// DefaultRetryPolicy retries only when sending the request again cannot repeat
+// its effect.
+//
+// GET, HEAD, OPTIONS, PUT and DELETE requests, and any request with an
+// Idempotency-Key header, can safely be repeated. They are retried after a
+// network error, a 429 response and any 5xx response except 501 Not
+// Implemented.
+//
+// Other requests, such as a POST that creates an object, may already have taken
+// effect when they fail. They are retried only when the API cannot have
+// processed them: when no connection could be made, or when it answered 429 or
+// 503 with a Retry-After header, which asks for the same request later.
+//
+// Errors that another attempt cannot fix, such as an invalid certificate, a
+// refused redirect or a canceled context, are never retried.
+func DefaultRetryPolicy(req *http.Request, resp *http.Response, err error) bool {
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if isPermanentError(err) {
 			return false
 		}
-		return true
+		return isRepeatable(req) || isConnectError(err)
 	}
 	if resp == nil {
 		return false
 	}
-	return resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode == http.StatusTooManyRequests
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return isRepeatable(req) || resp.Header.Get("Retry-After") != ""
+	case http.StatusNotImplemented:
+		return false
+	default:
+		return resp.StatusCode >= http.StatusInternalServerError && isRepeatable(req)
+	}
 }
 
-// DefaultBackoff returns exponential backoff with additive jitter: the delay
-// is base + rand[0, base), so the effective floor is base (the doubled floor,
-// not zero as in true full jitter). The exponential base is clamped to the
-// provider's configured min/max wait windows ({{.RetryWaitMin}} ..
-// {{.RetryWaitMax}}) rather than hardcoded 1s/30s constants, so the
-// RetryWaitMin/RetryWaitMax values read from the IR are actually honored by the
-// generated client (M-11). The prior comment called this "full jitter", which
-// was inaccurate (L-29).
+// isRepeatable reports whether sending req twice has the effect of sending it
+// once.
+func isRepeatable(req *http.Request) bool {
+	switch req.Method {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete:
+		return true
+	}
+	return req.Header.Get("Idempotency-Key") != "" || req.Header.Get("X-Idempotency-Key") != ""
+}
+
+// isConnectError reports whether err means that no connection was made, to the
+// API or to a proxy, so nothing of the request was sent.
+func isConnectError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "proxyconnect")
+}
+
+// isPermanentError reports whether another attempt would fail in the same way.
+func isPermanentError(err error) bool {
+	var (
+		certErr   *tls.CertificateVerificationError
+		authority x509.UnknownAuthorityError
+		hostname  x509.HostnameError
+		invalid   x509.CertificateInvalidError
+		notTLS    tls.RecordHeaderError
+	)
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errUnsafeRedirect) ||
+		errors.Is(err, http.ErrSchemeMismatch) ||
+		errors.As(err, &certErr) ||
+		errors.As(err, &authority) ||
+		errors.As(err, &hostname) ||
+		errors.As(err, &invalid) ||
+		errors.As(err, &notTLS)
+}
+
+const (
+	minRetryWait = 1 * time.Second
+	maxRetryWait = 30 * time.Second
+)
+
+// maxRetryAfter is the longest wait asked for by a Retry-After header that is
+// honored. A response that asks for more is returned instead of retried: the
+// practitioner should see it rather than a run that seems to hang, and an
+// earlier attempt would only be refused.
+const maxRetryAfter = max(2*time.Minute, maxRetryWait)
+
+// DefaultBackoff returns an exponentially growing, randomized wait. It starts
+// between minRetryWait and twice that, doubles with every attempt and always
+// stays between minRetryWait and maxRetryWait.
 func DefaultBackoff(attempt int) time.Duration {
-	minWait := {{.RetryWaitMin}}
-	maxWait := {{.RetryWaitMax}}
-	exp := attempt
-	if exp > 10 {
-		exp = 10
+	longest := maxRetryWait
+	if attempt < 30 {
+		// Compare before shifting: the shift could overflow.
+		if limit := maxRetryWait >> (attempt + 1); minRetryWait < limit {
+			longest = minRetryWait << (attempt + 1)
+		}
 	}
-	base := time.Duration(1<<exp) * time.Second
-	if base > maxWait || base <= 0 {
-		base = maxWait
-	}
-	if base < minWait {
-		base = minWait
-	}
-	jitter := time.Duration(rand.Int63n(int64(base)))
-	return base + jitter
+	shortest := max(longest/2, min(minRetryWait, longest))
+	return shortest + time.Duration(rand.Int63n(int64(longest-shortest)+1))
 }
 
-// DoWithRetry executes do until the policy no longer requests a retry or the context is canceled.
-func DoWithRetry(ctx context.Context, do func() (*http.Response, error), maxRetries int, policy RetryPolicy, backoff BackoffFunc) (*http.Response, error) {
-	var resp *http.Response
-	var err error
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		resp, err = do()
-		if !policy(resp, err) || attempt == maxRetries {
+// DoWithRetry calls do, which sends req, until the policy accepts the outcome,
+// maxRetries retries have been made or req's context ends. It waits as long as
+// backoff says between attempts, or as long as a Retry-After header asks for
+// when that is longer. When there is no time left for another attempt it
+// returns the last outcome, so that the reason for the failure is not lost.
+func DoWithRetry(req *http.Request, do func() (*http.Response, error), maxRetries int, policy RetryPolicy, backoff BackoffFunc) (*http.Response, error) {
+	ctx := req.Context()
+	for attempt := 0; ; attempt++ {
+		resp, err := do()
+		if attempt >= maxRetries || !policy(req, resp, err) {
+			return resp, err
+		}
+		wait := backoff(attempt)
+		if resp != nil {
+			wait = max(wait, retryAfter(resp))
+			if wait > maxRetryAfter {
+				return resp, err
+			}
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
 			return resp, err
 		}
 		if resp != nil && resp.Body != nil {
-			resp.Body.Close()
+			// Reading what is left of a small body lets the connection be reused.
+			_, _ = io.CopyN(io.Discard, resp.Body, 64<<10)
+			_ = resp.Body.Close()
 		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(backoff(attempt)):
+		case <-timer.C:
 		}
 	}
-	return resp, err
+}
+
+// retryAfter returns the wait a response's Retry-After header asks for, as a
+// number of seconds or as a date, or zero when it has none.
+func retryAfter(resp *http.Response) time.Duration {
+	value := resp.Header.Get("Retry-After")
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil {
+		return max(0, time.Duration(seconds)*time.Second)
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(at))
+	}
+	return 0
 }
 `
 
-const paginationGoTemplate = `package client
+const paginationGoSource = `package client
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -1098,199 +1542,461 @@ import (
 type PaginationStyle string
 
 const (
-	// PaginationStyleOffset requests pages using offset/limit or page/per_page parameters.
+	// PaginationStyleOffset selects pages with a page number or item offset.
 	PaginationStyleOffset PaginationStyle = "offset"
-	// PaginationStyleCursor requests pages using a cursor token.
+	// PaginationStyleCursor requests pages using a cursor from the previous page.
 	PaginationStyleCursor PaginationStyle = "cursor"
-	// PaginationStyleLinkHeader follows RFC 5988 Link headers to retrieve the next page.
+	// PaginationStyleLinkHeader follows RFC 8288 Link headers to the next page.
 	PaginationStyleLinkHeader PaginationStyle = "link_header"
-	// PaginationStyleNone disables pagination helpers.
+	// PaginationStyleNone reads a single page.
 	PaginationStyleNone PaginationStyle = "none"
 )
 
-// Pagination holds the configured pagination strategy.
+// Pagination says how to read the pages of one list operation. Only the fields
+// of its style, and ItemsField, are used.
 type Pagination struct {
-	Style        PaginationStyle
-	PageParam    string
+	Style PaginationStyle
+	// ItemsField is the property of a page that holds its items. It is empty
+	// when a page is the JSON array of items itself.
+	ItemsField string
+
+	// PageParam is the query parameter that selects the page (offset style)
+	// and PageStart its value for the first page. It is a page number, or with
+	// CountItems the number of items to skip.
+	PageParam  string
+	PageStart  int
+	CountItems bool
+	// PageParamGuessed is set when the API description does not declare
+	// PageParam for the operation. An API that then answers a second page with
+	// the first one again does not paginate the operation; normally that is an
+	// error.
+	PageParamGuessed bool
+	// TotalCountHeader is a response header with the total number of items.
+	TotalCountHeader string
+
+	// CursorField is the property of a page with the cursor of the next one.
+	// It can be nested ("meta.next_cursor"), and its value can also be the
+	// URL of the next page. CursorParam is the query parameter it is sent in.
+	CursorField string
+	CursorParam string
+
+	// NextLinkRel is the relation of the Link to the next page.
+	NextLinkRel string
+
+	// PerPageParam asks for PageSize items per page unless the practitioner
+	// asked for another number. It applies to every style.
 	PerPageParam string
-	NextLinkRel  string
-	CursorField  string
+	PageSize     int
 }
 
-// DefaultPagination returns the provider's default pagination configuration.
-func DefaultPagination() Pagination {
-	return Pagination{
-		Style:        {{.PaginationStyle}},
-		PageParam:    {{.PageParam}},
-		PerPageParam: {{.PerPageParam}},
-		NextLinkRel:  {{.NextLinkRel}},
-		CursorField:  {{.CursorField}},
-	}
-}
+const (
+	// maxPages bounds how many pages are read, so that a server that always
+	// returns another page cannot keep that running forever.
+	maxPages = 1000
+	// maxListBytes bounds how much ListAllPages keeps in memory.
+	maxListBytes = 256 << 20 // 256 MiB
+)
 
-// ExtractLinkHeader returns the URL for the requested rel from an RFC 5988 Link header.
-func ExtractLinkHeader(header string, rel string) string {
-	links := parseLinkHeader(header)
-	return links[rel]
-}
-
-func parseLinkHeader(header string) map[string]string {
-	result := make(map[string]string)
-	for _, part := range splitLinks(header) {
-		url, rest := splitLink(part)
-		if url == "" {
-			continue
-		}
-		for _, p := range parseParams(rest) {
-			if p.key == "rel" {
-				result[p.value] = url
-				break
-			}
-		}
-	}
-	return result
-}
-
-func splitLinks(header string) []string {
-	var parts []string
-	start := 0
-	depth := 0
-	for i, r := range header {
-		switch r {
-		case '<':
-			depth++
-		case '>':
-			depth--
-		case ',':
-			if depth == 0 {
-				parts = append(parts, header[start:i])
-				start = i + 1
-			}
-		}
-	}
-	if start < len(header) {
-		parts = append(parts, header[start:])
-	}
-	return parts
-}
-
-func splitLink(part string) (string, string) {
-	part = strings.TrimSpace(part)
-	if part == "" || part[0] != '<' {
-		return "", ""
-	}
-	end := strings.IndexByte(part, '>')
-	if end < 0 {
-		return "", ""
-	}
-	return part[1:end], part[end+1:]
-}
-
-type linkParam struct {
-	key   string
-	value string
-}
-
-func parseParams(rest string) []linkParam {
-	var params []linkParam
-	for _, p := range strings.Split(rest, ";") {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		idx := strings.IndexByte(p, '=')
-		if idx < 0 {
-			continue
-		}
-		key := strings.TrimSpace(p[:idx])
-		value := strings.TrimSpace(p[idx+1:])
-		if len(value) > 1 && value[0] == '"' && value[len(value)-1] == '"' {
-			value = value[1 : len(value)-1]
-		}
-		params = append(params, linkParam{key: key, value: value})
-	}
-	return params
-}
-
-// maxPages bounds ListAllPages so a misbehaving server that keeps returning a
-// next cursor or link cannot drive an unbounded request loop (M-9).
-const maxPages = 1000
-
-// ListAllPages repeatedly calls fetch with pagination parameters and collects all page bodies.
-// The next callback is invoked after each page; it may update params and should return false
-// when there are no more pages. A non-2xx response is never a page: it is returned as an
-// *APIError carrying the status and (capped) response body, so callers surface the server's
-// error payload instead of failing to decode an error body as a list page. The loop is
-// bounded by maxPages and stops early when a next callback returns true without advancing
-// the pagination parameters (loop-back detection), so a server that echoes the same cursor
-// cannot drive an infinite identical-request loop (M-9).
-func ListAllPages(ctx context.Context, params url.Values, fetch func(context.Context, url.Values) (*http.Response, error), next func(*http.Response, []byte, url.Values) bool) ([][]byte, error) {
+// ListAllPages reads every page of a list operation and returns their bodies.
+// It never returns an incomplete list. See ListPages for the parameters.
+func (c *Client) ListAllPages(ctx context.Context, params url.Values, newRequest func(context.Context) (*http.Request, error), pagination Pagination) ([][]byte, error) {
 	var pages [][]byte
-	current := cloneValues(params)
-	prev := cloneValues(params)
-	advanced := false
-	for page := 0; page < maxPages; page++ {
-		resp, err := fetch(ctx, current)
+	size := 0
+	for body, err := range c.ListPages(ctx, params, newRequest, pagination) {
 		if err != nil {
 			return nil, err
 		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			if len(body) > maxAPIErrorBodyBytes {
-				body = append(body[:maxAPIErrorBodyBytes], []byte("\n... truncated ...")...)
-			}
-			return nil, &APIError{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: body}
+		if size += len(body); size > maxListBytes {
+			return nil, fmt.Errorf("the list is larger than the limit of %d bytes", maxListBytes)
 		}
 		pages = append(pages, body)
-		if next == nil || !next(resp, body, current) {
-			return pages, nil
-		}
-		// Loop-back detection: a next callback that returns true without advancing
-		// the pagination parameters (e.g. the server echoed the same cursor) would
-		// otherwise issue an identical request forever. The guard only fires once
-		// the parameters have changed at least once, so link_header pagination
-		// (which advances via a response-embedded URL, not the parameters) is
-		// unaffected.
-		changed := !valuesEqual(current, prev)
-		if advanced && !changed {
-			return pages, nil
-		}
-		prev = cloneValues(current)
-		advanced = advanced || changed
 	}
-	return nil, fmt.Errorf("pagination exceeded %d pages; the server keeps returning a next page", maxPages)
+	return pages, nil
 }
 
-func valuesEqual(a, b url.Values) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for key, av := range a {
-		bv, ok := b[key]
-		if !ok || len(av) != len(bv) {
-			return false
+// ListPages returns the bodies of the pages of a list operation. It requests a
+// page when the one before it has been used, so stopping early saves requests.
+// An error is the last value. There also is one when ListPages cannot tell
+// whether there is another page, so a list without an error is complete.
+//
+// newRequest builds the operation's request, with its credentials but without
+// its query parameters, which are in params. A status other than 2xx is
+// returned as an *APIError.
+//
+// The server chooses the URL of the next page when it uses Link headers (or
+// puts URLs in cursors). Such a URL can be relative. It is followed only on the
+// origin (scheme, host and port) of the API's base URL: following it elsewhere
+// would send the credentials to, or put the items of, a server the practitioner
+// did not configure. An http URL on an https API's host, which APIs behind a
+// TLS proxy return by mistake, is requested with https.
+func (c *Client) ListPages(ctx context.Context, params url.Values, newRequest func(context.Context) (*http.Request, error), pagination Pagination) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		w, err := newPageWalker(params, pagination, c.baseURL)
+		if err != nil {
+			yield(nil, err)
+			return
 		}
-		for i := range av {
-			if av[i] != bv[i] {
-				return false
+		for n := 1; n <= maxPages; n++ {
+			req, err := newRequest(ctx)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			w.apply(req)
+			resp, body, err := c.fetchPage(req)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if w.repeated(body) {
+				if !w.PageParamGuessed {
+					yield(nil, fmt.Errorf("the API returned the same page for %s=%s as for the page before it, so it seems to ignore the %[1]q parameter", w.PageParam, w.params.Get(w.PageParam)))
+				}
+				return
+			}
+			if !yield(body, nil) {
+				return
+			}
+			more, err := w.advance(resp, body)
+			if err != nil {
+				yield(nil, fmt.Errorf("find the page after page %d: %w", n, err))
+				return
+			}
+			if !more {
+				return
 			}
 		}
+		yield(nil, fmt.Errorf("pagination exceeded %d pages; the server keeps returning a next page", maxPages))
 	}
-	return true
 }
 
-func cloneValues(v url.Values) url.Values {
-	if v == nil {
+// fetchPage sends req and reads the whole response.
+func (c *Client) fetchPage(req *http.Request) (*http.Response, []byte, error) {
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		apiErr, err := NewAPIError(resp)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, apiErr
+	}
+	body, err := io.ReadAll(resp.Body)
+	if closeErr := resp.Body.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return resp, body, nil
+}
+
+// pageWalker tracks where ListPages is.
+type pageWalker struct {
+	Pagination
+	// base is the API's base URL. It is nil when that is not usable, in which
+	// case newRequest has failed before it is needed.
+	base *url.URL
+	// params holds the next request's query parameters. When next is set it
+	// is the next page's whole URL and params is not used.
+	params url.Values
+	next   *url.URL
+
+	position int             // value of PageParam for the current page
+	items    int             // items on the pages so far, plus any skipped ones
+	previous json.RawMessage // items of the previous page
+	visited  map[string]bool // cursors and URLs already followed
+}
+
+func newPageWalker(params url.Values, pagination Pagination, baseURL string) (*pageWalker, error) {
+	w := &pageWalker{Pagination: pagination, params: url.Values{}, visited: map[string]bool{}}
+	w.base, _ = parseBaseURL(baseURL)
+	for name, values := range params {
+		w.params[name] = append([]string(nil), values...)
+	}
+	if w.Style != PaginationStyleNone && w.PerPageParam != "" && w.PageSize > 0 && !w.params.Has(w.PerPageParam) {
+		w.params.Set(w.PerPageParam, strconv.Itoa(w.PageSize))
+	}
+	if w.Style == PaginationStyleOffset {
+		w.position = w.PageStart
+		if w.params.Has(w.PageParam) {
+			position, err := strconv.Atoi(w.params.Get(w.PageParam))
+			if err != nil {
+				return nil, fmt.Errorf("%s must be a whole number to read the pages after it", w.PageParam)
+			}
+			if position != w.PageStart {
+				// The number of items on the skipped pages is not known.
+				w.TotalCountHeader = ""
+			}
+			w.position = position
+		}
+		w.params.Set(w.PageParam, strconv.Itoa(w.position))
+	}
+	return w, nil
+}
+
+// apply points req, as built by newRequest, at the current page. Query
+// parameters that are already on it, such as an API key, are kept, also when
+// the server supplied the URL.
+func (w *pageWalker) apply(req *http.Request) {
+	own := req.URL.Query()
+	if w.next == nil {
+		for name, values := range w.params {
+			own[name] = values
+		}
+		req.URL.RawQuery = own.Encode()
+		return
+	}
+	next := *w.next
+	next.User = req.URL.User
+	query := next.Query()
+	overlap := false
+	for name := range own {
+		overlap = overlap || query.Has(name)
+	}
+	switch {
+	case len(own) == 0 || next.RawQuery == "":
+		// Nothing to merge. Not re-encoding the query keeps it exactly as the
+		// server wrote it.
+		next.RawQuery += own.Encode()
+	case !overlap:
+		next.RawQuery += "&" + own.Encode()
+	default:
+		for name, values := range own {
+			query[name] = values
+		}
+		next.RawQuery = query.Encode()
+	}
+	req.URL = &next
+	req.Host = next.Host
+}
+
+// repeated reports whether an offset-style page has the same items as the one
+// before it. advance reports pages it cannot decode.
+func (w *pageWalker) repeated(body []byte) bool {
+	if w.Style != PaginationStyleOffset {
+		return false
+	}
+	items, err := w.rawItems(body)
+	if err != nil {
+		return false
+	}
+	same := w.previous != nil && bytes.Equal(w.previous, items)
+	w.previous = items
+	return same
+}
+
+// advance moves to the page after the given one and reports whether there is
+// one.
+func (w *pageWalker) advance(resp *http.Response, body []byte) (bool, error) {
+	switch w.Style {
+	case PaginationStyleOffset:
+		return w.advanceOffset(resp, body)
+	case PaginationStyleCursor:
+		return w.advanceCursor(resp, body)
+	case PaginationStyleLinkHeader:
+		link := ExtractLinkHeader(strings.Join(resp.Header.Values("Link"), ", "), w.NextLinkRel)
+		if link == "" {
+			return false, nil
+		}
+		return w.follow(resp, link)
+	default:
+		return false, nil
+	}
+}
+
+// advanceOffset moves to the next page number or item offset. Only an empty
+// page or the total count ends the list: servers may return fewer items than
+// asked for on any page, for example because they cap the page size.
+func (w *pageWalker) advanceOffset(resp *http.Response, body []byte) (bool, error) {
+	count, err := w.countItems(body)
+	if err != nil || count == 0 {
+		return false, err
+	}
+	w.items += count
+	if w.TotalCountHeader != "" {
+		if total, err := strconv.Atoi(resp.Header.Get(w.TotalCountHeader)); err == nil && w.items >= total {
+			return false, nil
+		}
+	}
+	if w.CountItems {
+		w.position += count
+	} else {
+		w.position++
+	}
+	w.params.Set(w.PageParam, strconv.Itoa(w.position))
+	return true, nil
+}
+
+// rawItems returns the JSON array of a page's items, or nil when the page has no
+// ItemsField property.
+func (w *pageWalker) rawItems(body []byte) (json.RawMessage, error) {
+	if w.ItemsField == "" {
+		return body, nil
+	}
+	var page map[string]json.RawMessage
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, fmt.Errorf("decode page: %w", err)
+	}
+	return page[w.ItemsField], nil
+}
+
+// countItems returns the number of items on a page.
+func (w *pageWalker) countItems(body []byte) (int, error) {
+	raw, err := w.rawItems(body)
+	if err != nil || raw == nil {
+		return 0, err
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return 0, fmt.Errorf("decode the items of the page: %w", err)
+	}
+	return len(items), nil
+}
+
+func (w *pageWalker) advanceCursor(resp *http.Response, body []byte) (bool, error) {
+	cursor, err := w.cursor(body)
+	if err != nil || cursor == "" {
+		return false, err
+	}
+	if strings.HasPrefix(cursor, "http://") || strings.HasPrefix(cursor, "https://") {
+		return w.follow(resp, cursor)
+	}
+	if cursor == w.params.Get(w.CursorParam) {
+		// The cursor did not move: some APIs keep returning the last one.
+		return false, nil
+	}
+	if w.visited[cursor] {
+		return false, errors.New("the API returned a cursor it had returned before")
+	}
+	w.visited[cursor] = true
+	w.next = nil
+	w.params.Set(w.CursorParam, cursor)
+	return true, nil
+}
+
+// cursor returns the cursor in a page, or "" on the last page. CursorField is
+// looked up in the page and then, for APIs that keep it next to the items, in
+// the ItemsField object.
+func (w *pageWalker) cursor(body []byte) (string, error) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var page any
+	if err := decoder.Decode(&page); err != nil {
+		return "", fmt.Errorf("decode page: %w", err)
+	}
+	object, ok := page.(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("the page is not a JSON object, so it cannot have the cursor property %q", w.CursorField)
+	}
+	value := lookupField(object, w.CursorField)
+	if inner, ok := object[w.ItemsField].(map[string]any); ok && value == nil {
+		value = lookupField(inner, w.CursorField)
+	}
+	switch value := value.(type) {
+	case nil, bool:
+		return "", nil
+	case string:
+		return value, nil
+	case json.Number:
+		return value.String(), nil
+	default:
+		return "", fmt.Errorf("the cursor property %q is not a string or number", w.CursorField)
+	}
+}
+
+// lookupField returns the value of a property: the one with the given name or,
+// when there is none, the one at the dotted path.
+func lookupField(object map[string]any, path string) any {
+	if value, ok := object[path]; ok {
+		return value
+	}
+	name, rest, nested := strings.Cut(path, ".")
+	if !nested {
 		return nil
 	}
-	out := make(url.Values, len(v))
-	for key, values := range v {
-		out[key] = append([]string(nil), values...)
+	inner, _ := object[name].(map[string]any)
+	return lookupField(inner, rest)
+}
+
+// follow moves to the page at a URL from the server's response.
+func (w *pageWalker) follow(resp *http.Response, link string) (bool, error) {
+	if w.base == nil || resp.Request == nil || resp.Request.URL == nil {
+		return false, errors.New("the URL of the current page is not known")
 	}
-	return out
+	next, err := resp.Request.URL.Parse(link)
+	if err != nil {
+		return false, errors.New("the URL of the next page is not valid")
+	}
+	next.Fragment = ""
+	if w.base.Scheme == "https" && next.Scheme == "http" && (next.Port() == "" || next.Port() == "80") {
+		next.Scheme, next.Host = "https", hostWithoutPort(next)
+	}
+	if !sameOrigin(w.base, next) {
+		return false, fmt.Errorf("the next page is at %s://%s, not at the API's %s://%s; refusing to send the request and its credentials there", next.Scheme, next.Host, w.base.Scheme, w.base.Host)
+	}
+	if w.visited[next.String()] {
+		return false, errors.New("the API returned a next page it had returned before")
+	}
+	w.visited[next.String()] = true
+	w.next = next
+	return true, nil
+}
+
+// hostWithoutPort returns u's host without the port, keeping the brackets of an
+// IPv6 address.
+func hostWithoutPort(u *url.URL) string {
+	return strings.TrimSuffix(u.Host, ":"+u.Port())
+}
+
+// ExtractLinkHeader returns the target of the first link with the relation rel
+// in a Link header (RFC 8288), or "". The target can be a relative URL.
+func ExtractLinkHeader(header string, rel string) string {
+	for _, link := range splitUnquoted(header, ',') {
+		target, params, ok := strings.Cut(strings.TrimSpace(link), ">")
+		if !ok || !strings.HasPrefix(target, "<") {
+			continue
+		}
+		for _, param := range splitUnquoted(params, ';') {
+			name, value, _ := strings.Cut(param, "=")
+			if !strings.EqualFold(strings.TrimSpace(name), "rel") {
+				continue
+			}
+			// A link can have several relations.
+			for _, r := range strings.Fields(strings.Trim(strings.TrimSpace(value), "\"")) {
+				if strings.EqualFold(r, rel) {
+					return strings.TrimSpace(target[1:])
+				}
+			}
+			// Only a link's first rel parameter counts.
+			break
+		}
+	}
+	return ""
+}
+
+// splitUnquoted splits s at every sep outside of <...> and "...".
+func splitUnquoted(s string, sep byte) []string {
+	var parts []string
+	start, inURL, inQuotes := 0, false, false
+	for i := 0; i < len(s); i++ {
+		switch ch := s[i]; {
+		case inQuotes && ch == '\\':
+			i++
+		case ch == '"' && !inURL:
+			inQuotes = !inQuotes
+		case inQuotes:
+		case ch == '<':
+			inURL = true
+		case ch == '>':
+			inURL = false
+		case ch == sep && !inURL:
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
 }
 `

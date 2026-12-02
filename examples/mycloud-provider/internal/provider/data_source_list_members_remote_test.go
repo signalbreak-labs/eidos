@@ -8,11 +8,17 @@ import "github.com/hashicorp/terraform-plugin-framework/datasource"
 
 // TestListMembersDataSource_Read_Happy exercises ListMembersDataSource.readListRemote against an httptest mock: happy path returns the success status with a JSON array body and no errors.
 func TestListMembersDataSource_Read_Happy(t *testing.T) {
-	r := &ListMembersDataSource{client: newMockClientStatus(t, 200, "[]")}
+	r := &ListMembersDataSource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/members"}, 200, "[{}]"))}
 	m := ListMembersDataSourceModel{}
+	var schemaResp datasource.SchemaResponse
+	r.Schema(context.Background(), datasource.SchemaRequest{}, &schemaResp)
+	setNulls(t, schemaResp.Schema.Type(), &m)
 	resp := &datasource.ReadResponse{}
 	r.readListRemote(context.Background(), &m, resp)
 	requireNoErrors(t, resp.Diagnostics)
+	if len(m.Items.Elements()) != 1 {
+		t.Errorf("read %s, want 1 element", m.Items)
+	}
 }
 
 // TestListMembersDataSource_Read_NilClient exercises ListMembersDataSource.readListRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
@@ -52,7 +58,7 @@ func TestListMembersDataSource_Read_SendError(t *testing.T) {
 	hasErrorContaining(t, resp.Diagnostics, "Could not read list response")
 }
 
-// TestListMembersDataSource_Read_InvalidJSON exercises ListMembersDataSource.readListRemote against an httptest mock: success status with a non-array body surfaces Could not decode list page.
+// TestListMembersDataSource_Read_InvalidJSON exercises ListMembersDataSource.readListRemote against an httptest mock: success status with a malformed body surfaces Could not decode list page.
 func TestListMembersDataSource_Read_InvalidJSON(t *testing.T) {
 	r := &ListMembersDataSource{client: newMockClientStatus(t, 200, "{{")}
 	m := ListMembersDataSourceModel{}

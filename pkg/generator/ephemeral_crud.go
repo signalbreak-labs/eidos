@@ -4,402 +4,234 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"sort"
+	"maps"
+	"regexp"
+	"slices"
 	"strings"
-	"unicode"
 
-	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/naming"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
-	"github.com/signalbreak-labs/eidos/pkg/transformer"
 )
 
-// This file builds the wired Open body for ephemeral resources whose OpenMapping
-// is resolvable against the config schema: path placeholders and required
-// parameters map to primitive config attributes, and an optional JSON request
-// body is encoded from the merged config model (the same pattern as body-bearing
-// action Invokes). Ephemeral resources with a formData body, a non-JSON body
-// media type, or an unresolvable mapping keep their honest scaffold Open body;
-// the decision is made once by planEphemeralWiring so partial mappings never
-// produce half-wired ephemeral resources. Renew and Close are wired on the same
-// terms when their mappings resolve (F2): because the framework's Renew/Close
-// requests carry no config, Open stashes the lifecycle parameter values in
-// ephemeral private state (resp.Private.SetKey) and the wired Renew/Close
-// bodies read them back (req.Private.GetKey).
+// This file builds the bodies of the Open, Renew and Close methods of ephemeral
+// resources. planEphemeralWiring decides which of them can send their requests:
+//
+//   - Open takes its values from the configuration, and stores the response in
+//     the result. When it cannot be wired, the ephemeral resource only has a
+//     scaffold Open that reports an error.
+//   - Renew and Close get neither the configuration nor the result, so Open
+//     leaves the attributes they need (of either) in the private data. When one
+//     of them cannot be wired, the generated type does not implement it:
+//     Terraform calls Close after every use, so a Close that reports an error
+//     would make an ephemeral resource unusable whose Open works.
+//
+// UnwiredDiagnostics reports everything that is not wired.
 
-// ephemeralWiringPlan describes how an ephemeral resource's Open method is wired
-// to the generated API client. wired is false when the open mapping cannot be
-// resolved against the config schema (unresolvable parameters, a formData or
-// non-JSON body, or no mapping at all), in which case the Open method keeps its
-// honest scaffold body. renew and close are non-nil when the corresponding
-// lifecycle mapping resolves on the same terms; Renew/Close can only be wired
-// when Open is (the client is only stored on the resource when open is wired).
+// ephemeralWiringPlan is how the methods of an ephemeral resource are wired.
 type ephemeralWiringPlan struct {
 	wired bool
-	open  crudOperationPlan
-	renew *crudOperationPlan
-	close *crudOperationPlan
-
-	// privateParams are the config attributes the wired Renew/Close bodies
-	// need, stashed in ephemeral private state by Open (sorted by field name
-	// for deterministic output).
-	privateParams []paramSubstitution
-
-	needsStrings bool
-	needsStrconv bool
-	needsURL     bool
-	// needsJSONBody tracks whether the wired open sends a JSON request body
-	// (modelToJSONMap + json.Marshal + bytes.NewReader), gating the bytes
-	// import; encoding/json is imported for the response decode either way.
-	needsJSONBody bool
-
-	// unwiredReason explains, in practitioner-facing terms, why the ephemeral
-	// resource is not wired; empty when wired. UnwiredEphemeralDiagnostics
-	// surfaces it as a generation-time Warning so an honest scaffold is never
-	// silent (AGENTS.md "fail loud, never silently").
+	open  requestPlan
+	// renew and close are nil when the API has no such operation, or when it
+	// cannot be wired. Then renewReason and closeReason say why. Neither is
+	// wired unless Open is.
+	renew, close             *lifecyclePlan
+	renewReason, closeReason string
+	// expiry says when Renew has to be called. It is nil when the response of
+	// Open does not say when it expires.
+	expiry *expiryAttribute
+	// unwiredReason says why Open is not wired.
 	unwiredReason string
 }
 
-// AnyEphemeralWired reports whether at least one ephemeral resource has a
-// resolvable open mapping (bodiless or JSON-bodied). It gates emission of the
-// JSON conversion helpers and the provider Configure client construction so
-// providers with no wired ephemeral resources carry no dead code.
+// lifecyclePlan is the generation plan for the request of Renew or Close.
+type lifecyclePlan struct {
+	requestPlan
+	// attributes maps the model fields that supply parameters to their
+	// attribute names.
+	attributes map[string]string
+	// body maps the properties of the JSON request body to the attributes that
+	// supply them.
+	body map[string]string
+	// required names the attributes without which the request cannot be sent.
+	required []string
+}
+
+// expiryAttribute is the result attribute that says when an opened ephemeral
+// resource expires: a time or, with seconds, a number of seconds.
+type expiryAttribute struct {
+	name, property string
+	seconds        bool
+}
+
+// loads reports whether Renew or Close, whichever plan is for, uses what Open
+// saves: values for its request or, to schedule the next renewal, the time of
+// the first one.
+func (p ephemeralWiringPlan) loads(plan *lifecyclePlan) bool {
+	return plan != nil && (len(plan.attributes)+len(plan.body) > 0 || (plan == p.renew && p.expiry != nil))
+}
+
+// saves reports whether Open has to save anything.
+func (p ephemeralWiringPlan) saves() bool {
+	return p.loads(p.renew) || p.loads(p.close)
+}
+
+// savedAttributes returns the names of the attributes that Open leaves for
+// Renew and Close, sorted.
+func (p ephemeralWiringPlan) savedAttributes() []string {
+	var names []string
+	for _, plan := range []*lifecyclePlan{p.renew, p.close} {
+		if plan != nil {
+			names = slices.AppendSeq(names, maps.Values(plan.attributes))
+			names = slices.AppendSeq(names, maps.Values(plan.body))
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// AnyEphemeralWired reports whether the Open method of at least one ephemeral
+// resource is wired.
 func AnyEphemeralWired(ers []ir.EphemeralResourceIR) bool {
-	for _, er := range ers {
-		if planEphemeralWiring(er).wired {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(ers, func(er ir.EphemeralResourceIR) bool { return planEphemeralWiring(er).wired })
 }
 
-// UnwiredEphemeralDiagnostics returns a Warning diagnostic for every ephemeral
-// resource whose Open cannot be wired to the generated API client, naming the
-// reason the mapping was rejected (no open operation mapping, no result
-// attributes, a formData or non-JSON body, unresolvable parameters). The
-// generated scaffold docs point practitioners at the generation warnings for
-// the exact cause, so wiring failures must be visible at generation time
-// rather than only discoverable at runtime (AGENTS.md "fail loud, never
-// silently").
-func UnwiredEphemeralDiagnostics(ers []ir.EphemeralResourceIR) diagnostics.Diagnostics {
-	var diags diagnostics.Diagnostics
-	for _, er := range ers {
-		plan := planEphemeralWiring(er)
-		if plan.wired {
-			continue
-		}
-		reason := plan.unwiredReason
-		if reason == "" {
-			reason = "its Open operation mapping is not resolvable"
-		}
-		diags = append(diags, diagnostics.Diagnostic{
-			Severity: diagnostics.Warning,
-			Summary:  fmt.Sprintf("Ephemeral resource %q is not wired to a remote API endpoint", er.TypeName),
-			Detail: fmt.Sprintf("The generated Open body is an honest scaffold that reports an error at runtime because %s. "+
-				"To wire it, make the open operation's parameters resolve to config attributes (or declare a JSON request body so the whole config model is sent), or leave the scaffold and implement Open by hand.", reason),
-		})
-	}
-	return diags
-}
-
-// planEphemeralWiring resolves the generation plan for an ephemeral resource's
-// wired Open body. Bodiless opens and opens with a JSON request body are wired
-// (the merged config model is encoded as the body, mirroring body-bearing
-// action Invokes); an OpenMapping with a non-JSON body media type or formData
-// parameters cannot be sent by the generated client's JSON-only request path,
-// so the ephemeral resource keeps its honest scaffold. The open mapping's path
-// placeholders and required query/header parameters must each resolve to a
-// primitive config (input) attribute, since the Open body reads its inputs from
-// req.Config. At least one result attribute is required so the decoded response
-// populates the ephemeral value.
+// planEphemeralWiring plans the methods of an ephemeral resource.
 func planEphemeralWiring(er ir.EphemeralResourceIR) ephemeralWiringPlan {
-	var plan ephemeralWiringPlan
-	if !ephemeralHasResultOutput(er) {
-		plan.unwiredReason = "its result schema declares no attributes, so the open response would populate no ephemeral outputs"
-		return plan
+	if len(er.ResultSchema.Attributes) == 0 {
+		return ephemeralWiringPlan{unwiredReason: "the API description does not say what its response contains"}
 	}
-	open, ok, reason := planEphemeralOpen(er)
-	if !ok {
-		plan.unwiredReason = reason
-		return plan
-	}
-	plan.open = open
-	plan.wired = true
-	plan.needsJSONBody = open.hasBody
-	// Renew/Close wire on the same terms as Open (bodiless, resolvable
-	// parameters). The required-attribute gate is not re-applied: Open already
-	// guarantees every required config attribute is sent, and a lifecycle
-	// operation legitimately references only the identifying subset.
-	if er.HasRenew && er.RenewMapping != nil {
-		if renew, ok := planEphemeralLifecycle(er.ConfigSchema.Attributes, *er.RenewMapping); ok {
-			plan.renew = &renew
+	merged := ephemeralMergedAttributes(er)
+	config := ir.ObjectSchemaIR{Blocks: er.ConfigSchema.Blocks}
+	for _, attr := range merged {
+		if slices.ContainsFunc(er.ConfigSchema.Attributes, func(a ir.AttributeIR) bool { return a.Name == attr.Name }) {
+			config.Attributes = append(config.Attributes, attr)
 		}
 	}
-	if er.HasClose && er.CloseMapping != nil {
-		if closeOp, ok := planEphemeralLifecycle(er.ConfigSchema.Attributes, *er.CloseMapping); ok {
-			plan.close = &closeOp
-		}
+	open, reason := planRequest(er.OpenMapping, config, true)
+	if reason != "" {
+		return ephemeralWiringPlan{unwiredReason: reason}
 	}
-	plan.privateParams = lifecyclePrivateParams(plan.renew, plan.close)
-	// strings.ReplaceAll and url.PathEscape are referenced only by the path
-	// substitution loops in the Renew/Close bodies; query/header/cookie
-	// parameters render through httpReq.URL.Query()/Header/AddCookie and never
-	// reference the strings or url packages. Gate the imports on actual path
-	// placeholders, not on the presence of any lifecycle parameter (M-12) —
-	// an ephemeral with query/header/cookie params but no path placeholders
-	// would otherwise import both packages unused.
-	for _, lp := range []*crudOperationPlan{plan.renew, plan.close} {
-		if lp != nil && len(lp.subs) > 0 {
-			plan.needsStrings = true
-			plan.needsURL = true
-			break
-		}
+	plan := ephemeralWiringPlan{wired: true, open: open}
+	if er.RenewMapping != nil {
+		plan.renew, plan.renewReason = planEphemeralLifecycle(*er.RenewMapping, merged)
 	}
-	// strings.ReplaceAll is only referenced by requestPathStmts for path
-	// placeholders; query/header/cookie parameters render through url.Values /
-	// http.Header / strconv, so they require strconv (when non-string) but
-	// never strings. Setting needsStrings for parameters would import strings
-	// unused, mirroring the data source wiring note.
-	for _, sub := range open.subs {
-		plan.needsStrings = true
-		plan.needsURL = true
-		if sub.primitive != ir.TypeString {
-			plan.needsStrconv = true
-		}
+	if er.CloseMapping != nil {
+		plan.close, plan.closeReason = planEphemeralLifecycle(*er.CloseMapping, merged)
 	}
-	for _, params := range [][]paramSubstitution{open.queryParams, open.headerParams, open.cookieParams, plan.privateParams} {
-		for _, p := range params {
-			if p.primitive != ir.TypeString {
-				plan.needsStrconv = true
-			}
-		}
+	if plan.renew != nil {
+		plan.expiry = findExpiry(er.ResultSchema.Attributes)
 	}
 	return plan
 }
 
-// planEphemeralLifecycle resolves a Renew or Close mapping into a generation
-// plan on the same terms as planEphemeralOpen: non-empty method/template, no
-// request body or formData parameters, and path placeholders plus required
-// query/header/cookie parameters that each resolve against the config (input)
-// schema. The values themselves are supplied at runtime from ephemeral private
-// state (stashed by Open), not from req.Config — the framework's Renew/Close
-// requests carry no config.
-func planEphemeralLifecycle(attrs []ir.AttributeIR, op ir.OperationMappingIR) (crudOperationPlan, bool) {
-	var planned crudOperationPlan
-	planned.method = strings.ToUpper(strings.TrimSpace(op.Method))
-	planned.template = strings.TrimSpace(op.PathTemplate)
-	planned.successCodes = op.SuccessCodes
-	planned.errorMappings = errorMappingDescriptions(op.ErrorMappings)
-	if planned.method == "" || planned.template == "" {
-		return planned, false
+// planEphemeralLifecycle plans the request of Renew or Close, taking its values
+// from the attributes of the configuration and the result. It returns the
+// reason when it cannot be sent.
+func planEphemeralLifecycle(op ir.OperationMappingIR, attrs []ir.AttributeIR) (*lifecyclePlan, string) {
+	request, reason := planLifecycleRequest(op, attrs)
+	if reason != "" {
+		return nil, reason
 	}
-	if op.BodySchema != nil || len(op.FormDataParams) > 0 {
-		return crudOperationPlan{}, false
+	plan := &lifecyclePlan{requestPlan: request, attributes: map[string]string{}, body: map[string]string{}}
+	requireField := map[string]bool{}
+	for _, sub := range request.subs {
+		requireField[sub.field] = true
 	}
-	for _, placeholder := range pathPlaceholders(planned.template) {
-		sub, ok := resolveDataSourcePathSubstitution(attrs, placeholder)
-		if !ok {
-			return crudOperationPlan{}, false
-		}
-		planned.subs = append(planned.subs, sub)
+	for _, param := range request.params() {
+		requireField[param.field] = requireField[param.field] || param.required
 	}
-	queryParams, qok := resolveParamSubstitutions(attrs, op.QueryParams)
-	if !qok {
-		return crudOperationPlan{}, false
-	}
-	headerParams, hok := resolveParamSubstitutions(attrs, op.HeaderParams)
-	if !hok {
-		return crudOperationPlan{}, false
-	}
-	cookieParams, cok := resolveParamSubstitutions(attrs, op.CookieParams)
-	if !cok {
-		return crudOperationPlan{}, false
-	}
-	planned.queryParams = queryParams
-	planned.headerParams = headerParams
-	planned.cookieParams = cookieParams
-	// Per-operation security (REMAINING_GAPS §1). See applySecurityRequirements.
-	applySecurityRequirements(&planned, op.SecurityRequirements)
-	return planned, true
-}
-
-// lifecyclePrivateParams returns the union of config fields referenced by the
-// wired Renew/Close plans (path substitutions and query/header/cookie
-// parameters), deduplicated by field name and sorted for deterministic output.
-// Open stashes each in ephemeral private state so the lifecycle bodies can
-// read them back.
-func lifecyclePrivateParams(plans ...*crudOperationPlan) []paramSubstitution {
-	seen := make(map[string]bool)
-	var out []paramSubstitution
-	collect := func(field string, primitive ir.PrimitiveType) {
-		if field == "" || seen[field] {
-			return
-		}
-		seen[field] = true
-		out = append(out, paramSubstitution{field: field, primitive: primitive})
-	}
-	for _, plan := range plans {
-		if plan == nil {
-			continue
-		}
-		for _, sub := range plan.subs {
-			collect(sub.field, sub.primitive)
-		}
-		for _, params := range [][]paramSubstitution{plan.queryParams, plan.headerParams, plan.cookieParams} {
-			for _, p := range params {
-				collect(p.field, p.primitive)
+	for _, attr := range attrs {
+		field := naming.GoFieldName(attr.Name)
+		if required, used := requireField[field]; used {
+			plan.attributes[field] = attr.Name
+			if required {
+				plan.required = append(plan.required, attr.Name)
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].field < out[j].field })
-	return out
+	if !plan.hasBody {
+		return plan, ""
+	}
+	if len(op.BodyParams) == 0 {
+		return nil, "its request body is not an object with known properties"
+	}
+	for _, property := range op.BodyParams {
+		attr, ok := findBodyAttribute(parameterCandidates(attrs, property), property)
+		switch {
+		case ok:
+			plan.body[property.Name] = attr.Name
+			if property.Required {
+				plan.required = append(plan.required, attr.Name)
+			}
+		case property.Required:
+			return nil, fmt.Sprintf("no attribute corresponds to the required property %q of its request body", property.Name)
+		}
+	}
+	slices.Sort(plan.required)
+	plan.required = slices.Compact(plan.required)
+	return plan, ""
 }
 
-// ephemeralHasResultOutput reports whether the ephemeral resource has at least
-// one result attribute, i.e. the open response contributes an output the Open
-// body can populate. An ephemeral resource with no result attributes has nothing
-// to decode and is not wired.
-func ephemeralHasResultOutput(er ir.EphemeralResourceIR) bool {
-	return len(er.ResultSchema.Attributes) > 0
-}
-
-// planEphemeralOpen resolves the ephemeral Open operation into a generation
-// plan. Path placeholders and parameters resolve against the config (input)
-// schema by normalized (PascalCase) field name with no ID fallback, since an
-// ephemeral resource identifies its target through declared config attributes.
-// A JSON request body (BodySchema with a JSON media type) is wired the same way
-// body-bearing action Invokes are: the merged config model is encoded via
-// modelToJSONMap + json.Marshal + bytes.NewReader, so token-style create
-// openings (POST /tokens/create) send their payloads. formData parameters and
-// non-JSON body media types disable wiring: the generated client only encodes
-// JSON bodies in this path, so the ephemeral resource keeps its honest scaffold
-// rather than emitting a body that would fail at runtime (the transformer
-// already warns for formData). Required query/header parameters with no
-// matching attribute disable wiring; optional unmapped parameters are skipped.
-// On failure the returned reason names the rejected condition so
-// UnwiredEphemeralDiagnostics can surface it.
-func planEphemeralOpen(er ir.EphemeralResourceIR) (crudOperationPlan, bool, string) {
-	op := er.OpenMapping
-	var planned crudOperationPlan
-	planned.method = strings.ToUpper(strings.TrimSpace(op.Method))
-	planned.template = strings.TrimSpace(op.PathTemplate)
-	planned.successCodes = op.SuccessCodes
-	planned.errorMappings = errorMappingDescriptions(op.ErrorMappings)
-	planned.responseEnvelope = op.ResponseEnvelope
-	if planned.method == "" || planned.template == "" {
-		return planned, false, "it has no resolvable Open operation mapping (empty method or path template)"
-	}
-	// formData parameters require a form-encoded body the ephemeral Open
-	// request path does not support, so the ephemeral resource keeps its
-	// honest scaffold rather than emitting a body that would fail at runtime.
-	// The transformer emits a fail-loud warning for formData.
-	if len(op.FormDataParams) > 0 {
-		return crudOperationPlan{}, false, "its Open operation declares formData parameters, which ephemeral wiring cannot form-encode"
-	}
-	// A JSON request body is wired: the merged config model is encoded as the
-	// request body (mirroring body-bearing action Invokes). Ephemeral opens
-	// with non-JSON body media types keep the scaffold — the Open request path
-	// here encodes JSON only, and the transformer's unsupported-media-type
-	// warning already explains why (A2).
-	if op.BodySchema != nil {
-		if transformer.RequestBodyKind(op.MediaType) != "json" {
-			return crudOperationPlan{}, false, fmt.Sprintf("its Open operation's request body media type %q is not JSON, which ephemeral wiring cannot encode", op.MediaType)
-		}
-		planned.hasBody = true
-		planned.bodyEncoding = bodyJSON
-		// contentType empty → defaults to application/json in sendRequestStmts.
-	}
-	attrs := er.ConfigSchema.Attributes
-	for _, placeholder := range pathPlaceholders(planned.template) {
-		sub, ok := resolveDataSourcePathSubstitution(attrs, placeholder)
-		if !ok {
-			return crudOperationPlan{}, false, fmt.Sprintf("its Open operation's path placeholder {%s} does not resolve to a config attribute", placeholder)
-		}
-		planned.subs = append(planned.subs, sub)
-	}
-	queryParams, qok := resolveParamSubstitutions(attrs, op.QueryParams)
-	if !qok {
-		return crudOperationPlan{}, false, fmt.Sprintf("its Open operation's required query parameter %q does not resolve to a config attribute", firstUnresolvableRequiredParam(attrs, op.QueryParams))
-	}
-	headerParams, hok := resolveParamSubstitutions(attrs, op.HeaderParams)
-	if !hok {
-		return crudOperationPlan{}, false, fmt.Sprintf("its Open operation's required header parameter %q does not resolve to a config attribute", firstUnresolvableRequiredParam(attrs, op.HeaderParams))
-	}
-	cookieParams, cok := resolveParamSubstitutions(attrs, op.CookieParams)
-	if !cok {
-		return crudOperationPlan{}, false, fmt.Sprintf("its Open operation's required cookie parameter %q does not resolve to a config attribute", firstUnresolvableRequiredParam(attrs, op.CookieParams))
-	}
-	planned.queryParams = queryParams
-	planned.headerParams = headerParams
-	planned.cookieParams = cookieParams
-	// A Required config attribute that no path/query/header/cookie parameter
-	// references would be silently dropped by the bodiless Open body, which only
-	// sends declared parameters. That violates the honest-bodies rule, so the
-	// ephemeral resource keeps its scaffold rather than wiring an Open that
-	// ignores a required practitioner input. A body-bearing open sends every
-	// config attribute (modelToJSONMap encodes the whole model), so the check is
-	// skipped there — the same exception body-bearing actions get. Optional
-	// unreferenced attributes are acceptable (the practitioner may leave them
-	// unset).
-	if op.BodySchema == nil {
-		if name, unref := firstUnreferencedRequiredConfigAttr(attrs, planned); unref {
-			return crudOperationPlan{}, false, fmt.Sprintf("its required config attribute %q is not referenced by any Open parameter (a bodiless open only sends declared parameters)", name)
-		}
-	}
-	// Per-operation security (REMAINING_GAPS §1). See applySecurityRequirements.
-	applySecurityRequirements(&planned, op.SecurityRequirements)
-	return planned, true, ""
-}
-
-// firstUnresolvableRequiredParam returns the name of the first Required
-// parameter that does not map to a same-named primitive schema attribute —
-// the failure condition resolveParamSubstitutions reports, named so
-// unwired-ephemeral diagnostics can identify the offending parameter.
-func firstUnresolvableRequiredParam(attrs []ir.AttributeIR, params []ir.ParamIR) string {
-	for _, p := range params {
-		if !p.Required {
-			continue
-		}
-		if _, _, _, ok := matchParamAttribute(attrs, p); !ok {
-			return p.Name
-		}
-	}
-	return ""
-}
-
-// allRequiredConfigAttrsReferenced reports whether every Required config
-// attribute is referenced by a path substitution or a query/header/cookie
-// parameter in the planned open operation, so the wired Open body sends every
-// required practitioner input instead of silently dropping it.
-func allRequiredConfigAttrsReferenced(attrs []ir.AttributeIR, plan crudOperationPlan) bool {
-	_, ok := firstUnreferencedRequiredConfigAttr(attrs, plan)
-	return !ok
-}
-
-// firstUnreferencedRequiredConfigAttr returns the name of the first Required
-// config attribute (in schema order) that no path substitution or
-// query/header/cookie parameter in the planned open operation references, so
-// diagnostics can name the attribute a wired Open would silently drop.
-func firstUnreferencedRequiredConfigAttr(attrs []ir.AttributeIR, plan crudOperationPlan) (string, bool) {
-	referenced := make(map[string]struct{}, len(plan.subs)+len(plan.queryParams)+len(plan.headerParams)+len(plan.cookieParams))
-	for _, s := range plan.subs {
-		referenced[s.field] = struct{}{}
-	}
-	for _, params := range [][]paramSubstitution{plan.queryParams, plan.headerParams, plan.cookieParams} {
-		for _, p := range params {
-			referenced[p.field] = struct{}{}
-		}
-	}
+// findBodyAttribute returns the attribute that supplies a property of a request
+// body.
+func findBodyAttribute(attrs []ir.AttributeIR, property ir.ParamIR) (ir.AttributeIR, bool) {
+	name := naming.GoFieldName(property.Name)
 	for _, attr := range attrs {
-		if !attr.Required {
-			continue
-		}
-		if _, ok := referenced[naming.GoFieldName(attr.Name)]; !ok {
-			return attr.Name, true
+		if naming.GoFieldName(attr.Name) == name || attr.WireName == property.Name {
+			return attr, true
 		}
 	}
-	return "", false
+	return ir.AttributeIR{}, false
+}
+
+// expiryNames lists the attribute names that say when something expires, most
+// reliable first. Only exact names count: a response can also have the expiry
+// of other things (refresh_token_expires_in).
+var expiryNames = []struct {
+	name    string
+	seconds bool
+}{
+	{"expires_in_seconds", true}, {"expires_in", true},
+	{"lease_duration_seconds", true}, {"lease_duration", true},
+	{"ttl_seconds", true}, {"ttl", true}, {"lifetime_seconds", true},
+	{"expires_at", false}, {"expire_at", false}, {"expires_on", false}, {"expires", false},
+	{"expiry", false}, {"expiry_time", false}, {"expiry_date", false}, {"expire_time", false},
+	{"expiration", false}, {"expiration_time", false}, {"expiration_date", false},
+	{"valid_until", false}, {"not_after", false},
+}
+
+var (
+	otherTimeUnits = regexp.MustCompile(`(?i)\b(milliseconds?|millis|ms|minutes?|mins?|hours?|days?)\b`)
+	secondsUnit    = regexp.MustCompile(`(?i)\b(seconds?|secs?)\b`)
+)
+
+// findExpiry returns the result attribute that says when an opened ephemeral
+// resource expires, or nil if there is none. A number of seconds is better than
+// a time, because it does not depend on the clocks.
+func findExpiry(result []ir.AttributeIR) *expiryAttribute {
+	for _, candidate := range expiryNames {
+		for _, attr := range result {
+			if attr.Name != candidate.name {
+				continue
+			}
+			number := attr.Schema.Type == ir.TypeInt || attr.Schema.Type == ir.TypeFloat
+			if candidate.seconds {
+				other := otherTimeUnits.MatchString(attr.Description) && !secondsUnit.MatchString(attr.Description)
+				if !number || (other && !strings.HasSuffix(attr.Name, "_seconds")) {
+					continue
+				}
+			} else if !number && (attr.Schema.Type != ir.TypeString || attr.Schema.Format == "date") {
+				continue
+			}
+			property := attr.WireName
+			if property == "" {
+				property = attr.Name
+			}
+			return &expiryAttribute{name: attr.Name, property: property, seconds: candidate.seconds}
+		}
+	}
+	return nil
 }
 
 // scaffoldEphemeralOpenBody returns the honest scaffold Open body used when the
@@ -443,88 +275,93 @@ func scaffoldEphemeralOpenBody(modelName string) []ast.Stmt {
 	}
 }
 
-// wiredEphemeralOpenBody returns the Open body wired to the generated API
-// client: it reads the practitioner-supplied config attributes, issues the open
-// request (sending a JSON body when the mapping declares one), decodes the
-// response into the merged config+result
-// model, stores the result, and — when Renew/Close are wired — stashes the
-// lifecycle parameter values in ephemeral private state so the Renew/Close
-// bodies (whose requests carry no config) can read them back. The stash runs
-// after the response decode so server-assigned identifiers are what Renew/
-// Close use. The local model variable is named `config` to avoid colliding
-// with the `data` map declared by decodeAndApplyStmts.
-//
-// The HTTP exchange (client guard, request path, send, decode) lives in the
-// extracted openRemote helper so it is unit-testable without constructing a
-// tfsdk.Config, whose Schema is built from an internal fwschema type that
-// generated code cannot instantiate. The framework Open body reads the config,
-// delegates to openRemote, then stashes the lifecycle parameters in ephemeral
-// private state and stores the result — both of which touch resp.Private/
-// resp.Result, surfaces with no analog in the helper's resp.Diagnostics.
+// wiredEphemeralOpenBody returns the body of a wired Open. The HTTP exchange is
+// in openRemote, which tests can call without a tfsdk.Config. Open itself
+// restores the configured values that the response has changed, saves what
+// Renew and Close need, and sets the result.
 func wiredEphemeralOpenBody(wiring ephemeralWiringPlan, modelName string) []ast.Stmt {
-	stmts := make([]ast.Stmt, 0, 12)
-	stmts = append(stmts,
+	resp := func(field string) ast.Expr { return astgen.Selector(astgen.Ident("resp"), field) }
+	ref := func(name string) ast.Expr { return astgen.UnaryPtr(astgen.Ident(name)) }
+	appendDiags := func(diags ast.Expr) ast.Stmt {
+		return astgen.ExprStmt(astgen.Call(astgen.Selector(resp("Diagnostics"), "Append"), astgen.Ellipsis(diags)))
+	}
+	returnOnError := astgen.If(astgen.Call(astgen.Selector(resp("Diagnostics"), "HasError")), astgen.Return())
+
+	stmts := []ast.Stmt{
 		astgen.VarDecl("config", modelName, nil),
+		appendDiags(astgen.Call(
+			astgen.Selector(astgen.Selector(astgen.Ident("req"), "Config"), "Get"), astgen.Ident("ctx"), ref("config"))),
+		returnOnError,
+		astgen.AssignSingle(astgen.Ident("result"), astgen.Ident("config")),
 		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "Config"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("config")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Ident("e"), "openRemote"),
-			astgen.Ident("ctx"),
-			astgen.UnaryPtr(astgen.Ident("config")),
-			astgen.Ident("resp"),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	)
-	stmts = append(stmts, privateParamStashStmts(wiring.privateParams)...)
-	stmts = append(stmts, resultSetStmt("config"))
+			astgen.Selector(astgen.Ident("e"), "openRemote"), astgen.Ident("ctx"), ref("result"), astgen.Ident("resp"))),
+		returnOnError,
+	}
+	stmts = append(stmts, astgen.ExprStmt(astgen.Call(astgen.Ident("keepConfigured"), ref("result"), ref("config"))))
+	if wiring.saves() {
+		args := append([]ast.Expr{astgen.Ident("ctx"), resp("Private"), resp("RenewAt"), ref("result")}, stringLits(wiring.savedAttributes())...)
+		stmts = append(stmts, appendDiags(astgen.Call(astgen.Ident("saveOpenedResource"), args...)))
+	}
+	return append(stmts, appendDiags(astgen.Call(
+		astgen.Selector(resp("Result"), "Set"), astgen.Ident("ctx"), ref("result"))))
+}
+
+// wiredEphemeralOpenHelperBody returns the body of openRemote: it sends the
+// request, with the attributes that are not parameters as the body if it has
+// one, decodes the response into the model, and schedules the renewal. Any
+// status other than 2xx is an error.
+func wiredEphemeralOpenHelperBody(er ir.EphemeralResourceIR, wiring ephemeralWiringPlan) []ast.Stmt {
+	plan := wiring.open
+	summary := fmt.Sprintf("Error opening ephemeral resource %s", ephemeralResourceTypeName(er))
+	stmts := append([]ast.Stmt{clientGuardStmt("e")}, requestPathStmts(plan.crudOperationPlan, "config")...)
+	bodyStmts, body := plan.modelBodyStmts(summary, "config")
+	stmts = append(stmts, bodyStmts...)
+	stmts = append(stmts, sendRequestStmts(plan.crudOperationPlan, "e", summary, "config", body, nil)...)
+	stmts = append(stmts, decodeResponseStmts(summary, "config", plan.responseEnvelope, er.ResultSchema)...)
+	if expiry := wiring.expiry; expiry != nil {
+		// This takes the value of the response, since the model can have
+		// another one from the configuration.
+		stmts = append(stmts, setRenewAt(astgen.Call(astgen.Ident("renewalTime"),
+			astgen.IndexExpr(astgen.Ident("data"), astgen.Lit(expiry.property)), astgen.BoolLit(expiry.seconds), diagnosticsRef())))
+	}
 	return stmts
 }
 
-// wiredEphemeralOpenHelperBody returns the body of openRemote: the client
-// guard, request path, optional JSON request body, HTTP exchange, and response
-// decode. It writes diagnostics to resp.Diagnostics and mutates *config, so the
-// framework Open method can call it and then stash lifecycle parameters and
-// store the result on success. A body-bearing open (plan.hasBody) encodes the
-// merged config model as the JSON request body via modelToJSONMap +
-// json.Marshal + bytes.NewReader — the same encoding the action Invoke helper
-// emits — so token-style openings (POST /tokens/create) send their payloads; a
-// bodiless open passes nil (sendRequestStmts sets no Content-Type). An
-// ephemeral Open has no state to drop on a 404; a non-success status is
-// surfaced as an error by the generic non-success branch.
-func wiredEphemeralOpenHelperBody(er ir.EphemeralResourceIR, plan crudOperationPlan) []ast.Stmt {
-	summary := fmt.Sprintf("Error opening ephemeral resource %s", ephemeralResourceTypeName(er))
-	stmts := make([]ast.Stmt, 0, 16)
-	stmts = append(stmts, clientGuardStmt("e"))
-	stmts = append(stmts, requestPathStmts(plan, "config")...)
-	var body ast.Expr
-	if plan.hasBody {
-		bodyStmts, bodyExpr := requestBodyStmts(plan, summary, "config", nil)
-		stmts = append(stmts, bodyStmts...)
-		body = bodyExpr
+func setRenewAt(value ast.Expr) ast.Stmt {
+	return astgen.AssignStmt([]ast.Expr{astgen.Selector(astgen.Ident("resp"), "RenewAt")}, []ast.Expr{value}, token.ASSIGN)
+}
+
+func diagnosticsRef() ast.Expr {
+	return astgen.UnaryPtr(astgen.Selector(astgen.Ident("resp"), "Diagnostics"))
+}
+
+// decodeResponseStmts emits the statements that decode a response into the
+// model in modelVar. An attribute of outputs can stand for the whole response.
+func decodeResponseStmts(summary, modelVar, envelope string, outputs ir.ObjectSchemaIR) []ast.Stmt {
+	decode := astgen.Call(astgen.Ident("decodeResponse"), astgen.Ident("httpResp"), astgen.Lit(envelope))
+	for _, attr := range outputs.Attributes {
+		if attr.WholeBody && attr.Computed {
+			decode = astgen.Call(astgen.Ident("decodeWholeResponse"), astgen.Ident("httpResp"), astgen.Lit(envelope),
+				astgen.Lit(attr.Name), astgen.BoolLit(attr.Schema.Type == ir.TypeString))
+		}
 	}
-	stmts = append(stmts, sendRequestStmts(plan, "e", summary, "config", body, nil)...)
-	stmts = append(stmts, decodeAndApplyStmts(summary, "config", plan.responseEnvelope, "")...)
-	return stmts
+	return []ast.Stmt{
+		astgen.Assign([]ast.Expr{astgen.Ident("data"), astgen.Ident("err")}, []ast.Expr{decode}),
+		errCheckStmt(summary, "Could not decode response body: %s"),
+		astgen.AssignStmt(
+			[]ast.Expr{astgen.Ident("err")},
+			[]ast.Expr{astgen.Call(astgen.Ident("applyJSONToModel"), astgen.UnaryPtr(astgen.Ident(modelVar)), astgen.Ident("data"))},
+			token.ASSIGN,
+		),
+		errCheckStmt(summary, "Could not map response to state: %s"),
+	}
 }
 
 // wiredEphemeralOpenHelperDecl emits the openRemote method declaration wired
 // to the generated API client. Emitted only for wired ephemeral resources,
 // alongside Open, in the same file so the e.client.NewRequest marker stays put
 // (preserving the assertHonestScaffolds golden invariant).
-func wiredEphemeralOpenHelperDecl(er ir.EphemeralResourceIR, plan crudOperationPlan, modelName, structName string) *ast.FuncDecl {
+func wiredEphemeralOpenHelperDecl(er ir.EphemeralResourceIR, wiring ephemeralWiringPlan, modelName, structName string) *ast.FuncDecl {
 	return astgen.MethodDecl(
 		"openRemote", "e", astgen.StarExpr(astgen.Ident(structName)),
 		astgen.Params(
@@ -533,209 +370,137 @@ func wiredEphemeralOpenHelperDecl(er ir.EphemeralResourceIR, plan crudOperationP
 			astgen.Field("resp", astgen.StarExpr(astgen.QualExpr("ephemeral", "OpenResponse")), ""),
 		),
 		astgen.Results(),
-		astgen.Block(wiredEphemeralOpenHelperBody(er, plan)...),
+		astgen.Block(wiredEphemeralOpenHelperBody(er, wiring)...),
 	)
 }
 
-// privateParamKey returns the ephemeral private-state key under which Open
-// stashes a lifecycle parameter value for the Renew/Close bodies.
-func privateParamKey(field string) string {
-	return "eidos.param." + field
-}
-
-// privateParamStashStmts emits the statements storing each lifecycle parameter
-// value (rendered as a string, matching how it is substituted into a request)
-// into ephemeral private state. It returns nil when no lifecycle parameters
-// are needed, so an Open with no wired Renew/Close emits no private-state code.
-func privateParamStashStmts(params []paramSubstitution) []ast.Stmt {
-	if len(params) == 0 {
-		return nil
-	}
-	stmts := make([]ast.Stmt, 0, len(params)+1)
-	for _, p := range params {
-		stmts = append(stmts, astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Private"), "SetKey"),
-				astgen.Ident("ctx"),
-				astgen.Lit(privateParamKey(p.field)),
-				astgen.Call(
-					astgen.SliceType(astgen.Ident("byte")),
-					modelFieldStringExpr("config", p.field, p.primitive),
-				),
-			)),
-		)))
-	}
-	stmts = append(stmts, astgen.If(
-		astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-		astgen.Return(),
-	))
-	return stmts
-}
-
-// privateParamReadStmts emits the statements reading one lifecycle parameter
-// value back from ephemeral private state into a <var>Bytes variable (raw
-// bytes; callers convert with string(...)). varName derives from the field
-// name so multiple reads do not collide.
-func privateParamReadStmts(p paramSubstitution) []ast.Stmt {
-	varName := privateParamVar(p.field)
-	return []ast.Stmt{
-		astgen.Assign(
-			[]ast.Expr{astgen.Ident(varName), astgen.Ident("diags")},
-			[]ast.Expr{astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "Private"), "GetKey"),
-				astgen.Ident("ctx"),
-				astgen.Lit(privateParamKey(p.field)),
-			)},
-		),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Ident("diags")),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	}
-}
-
-// privateParamVar returns the local variable name holding a private-state
-// value, e.g. "idBytes" for the Id field.
-func privateParamVar(field string) string {
-	if field == "" {
-		return "paramBytes"
-	}
-	r := []rune(field)
-	r[0] = unicode.ToLower(r[0])
-	return string(r) + "Bytes"
-}
-
-// lifecycleParamString returns the expression rendering a private-state value
-// as the string it was stored as.
-func lifecycleParamString(field string) ast.Expr {
-	return astgen.Call(astgen.Ident("string"), astgen.Ident(privateParamVar(field)))
-}
-
-// wiredEphemeralLifecycleBody returns the body for a wired Renew or Close
-// method: it reads the lifecycle parameter values back from ephemeral private
-// state (stashed by Open), rebuilds the request path/query/header/cookie from
-// them, and issues the bodiless request. Renew surfaces no result (the
-// framework's RenewResponse carries only RenewAt/Private/Diagnostics and the
-// spec does not encode TTL semantics, so RenewAt is left unset); Close simply
-// reports success.
-func wiredEphemeralLifecycleBody(er ir.EphemeralResourceIR, plan crudOperationPlan, kind string) []ast.Stmt {
+// wiredEphemeralLifecycleBody returns the body of a wired Renew or Close: it
+// sends the request with the values that Open saved. kind is "renewing" or
+// "closing".
+func wiredEphemeralLifecycleBody(er ir.EphemeralResourceIR, wiring ephemeralWiringPlan, plan *lifecyclePlan, kind string) []ast.Stmt {
 	summary := fmt.Sprintf("Error %s ephemeral resource %s", kind, ephemeralResourceTypeName(er))
+	ident := astgen.Ident
+	respDiagnostics := astgen.Selector(ident("resp"), "Diagnostics")
+	// saved returns a call of a method of opened for the attribute of a field.
+	saved := func(method, field string) *ast.CallExpr {
+		return astgen.Call(astgen.Selector(ident("opened"), method), astgen.Lit(plan.attributes[field]))
+	}
+	// each emits a loop over the values of a parameter.
+	each := func(p paramSubstitution, do ast.Expr) ast.Stmt {
+		return astgen.RangeStmt(ident("_"), ident("value"), token.DEFINE, saved("texts", p.field), astgen.Block(astgen.ExprStmt(do)))
+	}
+
+	loadArgs := append([]ast.Expr{ident("ctx"), astgen.Selector(ident("req"), "Private")}, stringLits(plan.required)...)
 	stmts := []ast.Stmt{clientGuardStmt("e")}
-
-	// Read every referenced value back from private state, in a fixed order
-	// (path substitutions, then query, header, cookie) for deterministic
-	// output. A field that backs both a path placeholder and another param is
-	// read once: emitting the same <field>Bytes, diags := ... twice would be a
-	// redeclaration compile error (H-5). The Open/stash path
-	// (lifecyclePrivateParams) dedups by field; Renew/Close must match it.
-	seen := make(map[string]bool)
-	for _, sub := range plan.subs {
-		if seen[sub.field] {
-			continue
-		}
-		seen[sub.field] = true
-		stmts = append(stmts, privateParamReadStmts(paramSubstitution{field: sub.field, primitive: sub.primitive})...)
+	if wiring.loads(plan) {
+		stmts = append(stmts,
+			astgen.Assign([]ast.Expr{ident("opened"), ident("diags")}, []ast.Expr{astgen.Call(ident("loadOpenedResource"), loadArgs...)}),
+			astgen.ExprStmt(astgen.Call(astgen.Selector(respDiagnostics, "Append"), astgen.Ellipsis(ident("diags")))),
+			astgen.If(astgen.Call(astgen.Selector(respDiagnostics, "HasError")), astgen.Return()),
+		)
 	}
-	for _, params := range [][]paramSubstitution{plan.queryParams, plan.headerParams, plan.cookieParams} {
-		for _, p := range params {
-			if seen[p.field] {
-				continue
-			}
-			seen[p.field] = true
-			stmts = append(stmts, privateParamReadStmts(p)...)
-		}
-	}
-
-	stmts = append(stmts, astgen.AssignSingle(astgen.Ident("reqPath"), astgen.Lit(plan.template)))
+	stmts = append(stmts, astgen.AssignSingle(ident("reqPath"), astgen.Lit(plan.template)))
 	for _, sub := range plan.subs {
 		stmts = append(stmts, astgen.AssignStmt(
-			[]ast.Expr{astgen.Ident("reqPath")},
+			[]ast.Expr{ident("reqPath")},
 			[]ast.Expr{astgen.Call(
-				astgen.QualExpr("strings", "ReplaceAll"),
-				astgen.Ident("reqPath"),
-				astgen.Lit("{"+sub.placeholder+"}"),
-				astgen.Call(astgen.QualExpr("url", "PathEscape"), lifecycleParamString(sub.field)),
+				astgen.QualExpr("strings", "ReplaceAll"), ident("reqPath"), astgen.Lit("{"+sub.placeholder+"}"),
+				astgen.Call(astgen.QualExpr("url", "PathEscape"), saved("text", sub.field)),
 			)},
 			token.ASSIGN,
 		))
 	}
-
+	body := ast.Expr(astgen.Nil())
+	if plan.hasBody {
+		properties := make([]ast.Expr, 0, len(plan.body))
+		for _, property := range slices.Sorted(maps.Keys(plan.body)) {
+			properties = append(properties, astgen.KeyValueExpr(astgen.Lit(property), astgen.Lit(plan.body[property])))
+		}
+		stmts = append(stmts, marshalBodyStmts(summary, astgen.Call(
+			astgen.Selector(ident("opened"), "body"),
+			astgen.CompositeLit(astgen.MapType(ident("string"), ident("string")), properties...),
+		))...)
+		body = bodyReader()
+	}
 	stmts = append(stmts,
-		astgen.Assign(
-			[]ast.Expr{astgen.Ident("httpReq"), astgen.Ident("err")},
-			[]ast.Expr{newRequestCall("e", plan, astgen.Nil())},
-		),
+		astgen.Assign([]ast.Expr{ident("httpReq"), ident("err")}, []ast.Expr{newRequestCall("e", plan.crudOperationPlan, body)}),
 		errCheckStmt(summary, "Could not build request: %s"),
 	)
-	if len(plan.queryParams) > 0 {
-		stmts = append(stmts, astgen.AssignSingle(
-			astgen.Ident("query"),
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("httpReq"), "URL"), "Query")),
-		))
-		for _, p := range plan.queryParams {
-			stmts = append(stmts, astgen.ExprStmt(astgen.Call(
-				astgen.Selector(astgen.Ident("query"), "Set"),
-				astgen.Lit(p.name),
-				lifecycleParamString(p.field),
-			)))
-		}
-		stmts = append(stmts, astgen.AssignStmt(
-			[]ast.Expr{astgen.Selector(astgen.Selector(astgen.Ident("httpReq"), "URL"), "RawQuery")},
-			[]ast.Expr{astgen.Call(astgen.Selector(astgen.Ident("query"), "Encode"))},
-			token.ASSIGN,
-		))
-	}
-	for _, p := range plan.headerParams {
+	header := astgen.Selector(ident("httpReq"), "Header")
+	if plan.hasBody {
 		stmts = append(stmts, astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("httpReq"), "Header"), "Set"),
-			astgen.Lit(p.name),
-			lifecycleParamString(p.field),
-		)))
+			astgen.Selector(header, "Set"), astgen.Lit("Content-Type"), astgen.Lit("application/json"))))
+	}
+	stmts = append(stmts, lifecycleQueryStmts(plan, saved, each)...)
+	for _, p := range plan.headerParams {
+		stmts = append(stmts, each(p, astgen.Call(astgen.Selector(header, "Set"), astgen.Lit(p.name), ident("value"))))
 	}
 	for _, p := range plan.cookieParams {
-		stmts = append(stmts, astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Ident("httpReq"), "AddCookie"),
+		stmts = append(stmts, each(p, astgen.Call(
+			astgen.Selector(ident("httpReq"), "AddCookie"),
 			astgen.UnaryPtr(astgen.CompositeLit(
 				astgen.QualExpr("http", "Cookie"),
 				astgen.KeyValue("Name", astgen.Lit(p.name)),
-				astgen.KeyValue("Value", lifecycleParamString(p.field)),
+				astgen.KeyValue("Value", ident("value")),
 			)),
 		)))
 	}
 	stmts = append(stmts,
 		astgen.Assign(
-			[]ast.Expr{astgen.Ident("httpResp"), astgen.Ident("err")},
-			[]ast.Expr{astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("e"), "client"), "Do"),
-				astgen.Ident("httpReq"),
-			)},
+			[]ast.Expr{ident("httpResp"), ident("err")},
+			[]ast.Expr{astgen.Call(astgen.Selector(astgen.Selector(ident("e"), "client"), "Do"), ident("httpReq"))},
 		),
 		errCheckStmt(summary, "Could not send request: %s"),
-		astgen.Defer(astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("httpResp"), "Body"), "Close"))),
-		astgen.If(
-			astgen.Unary(token.NOT, successCondition(plan)),
-			nonSuccessBlock(plan, summary)...,
-		),
+		astgen.Defer(astgen.Call(astgen.Selector(astgen.Selector(ident("httpResp"), "Body"), "Close"))),
 	)
+	status := astgen.Selector(ident("httpResp"), "StatusCode")
+	if kind == "closing" {
+		// What is gone does not have to be closed. It can have expired.
+		stmts = append(stmts, astgen.If(astgen.Binary(
+			astgen.Equal(status, astgen.QualExpr("http", "StatusNotFound")), token.LOR,
+			astgen.Equal(status, astgen.QualExpr("http", "StatusGone")),
+		), astgen.Return()))
+	}
+	stmts = append(stmts, astgen.If(
+		astgen.Unary(token.NOT, successCondition(plan.crudOperationPlan)),
+		nonSuccessBlock(plan.crudOperationPlan, summary)...,
+	))
+	if kind == "renewing" && wiring.expiry != nil {
+		stmts = append(stmts, setRenewAt(astgen.Call(
+			astgen.Selector(ident("opened"), "nextRenewalTime"), ident("httpResp"),
+			astgen.Lit(plan.responseEnvelope), astgen.Lit(wiring.expiry.property), astgen.BoolLit(wiring.expiry.seconds), diagnosticsRef(),
+		)))
+	}
 	return stmts
 }
 
-// resultSetStmt emits resp.Diagnostics.Append(resp.Result.Set(ctx, &model)...),
-// the ephemeral equivalent of stateSetStmt: an ephemeral resource stores its
-// value in resp.Result rather than resp.State.
-func resultSetStmt(modelVar string) ast.Stmt {
-	return astgen.ExprStmt(astgen.Call(
-		astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-		astgen.Ellipsis(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Result"), "Set"),
-			astgen.Ident("ctx"),
-			astgen.UnaryPtr(astgen.Ident(modelVar)),
-		)),
+// lifecycleQueryStmts emits the statements that add the query parameters of a
+// Renew or Close request.
+func lifecycleQueryStmts(plan *lifecyclePlan, saved func(method, field string) *ast.CallExpr, each func(paramSubstitution, ast.Expr) ast.Stmt) []ast.Stmt {
+	if len(plan.queryParams) == 0 {
+		return nil
+	}
+	query := astgen.Ident("query")
+	requestURL := astgen.Selector(astgen.Ident("httpReq"), "URL")
+	stmts := []ast.Stmt{astgen.AssignSingle(query, astgen.Call(astgen.Selector(requestURL, "Query")))}
+	for _, p := range plan.queryParams {
+		if p.separator == "" {
+			stmts = append(stmts, each(p, astgen.Call(astgen.Selector(query, "Add"), astgen.Lit(p.name), astgen.Ident("value"))))
+			continue
+		}
+		stmts = append(stmts, &ast.IfStmt{
+			Init: astgen.AssignSingle(astgen.Ident("values"), saved("texts", p.field)),
+			Cond: astgen.Binary(astgen.Call(astgen.Ident("len"), astgen.Ident("values")), token.GTR, astgen.IntLit(0)),
+			Body: astgen.Block(astgen.ExprStmt(astgen.Call(
+				astgen.Selector(query, "Set"), astgen.Lit(p.name),
+				astgen.Call(astgen.QualExpr("strings", "Join"), astgen.Ident("values"), astgen.Lit(p.separator)),
+			))),
+		})
+	}
+	return append(stmts, astgen.AssignStmt(
+		[]ast.Expr{astgen.Selector(requestURL, "RawQuery")},
+		[]ast.Expr{astgen.Call(astgen.Selector(query, "Encode"))},
+		token.ASSIGN,
 	))
 }
 

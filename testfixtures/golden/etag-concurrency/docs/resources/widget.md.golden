@@ -1,0 +1,47 @@
+---
+page_title: "inventory-api_widget Resource - inventory-api"
+subcategory: ""
+description: |-
+  Manages the widget resource.
+---
+
+# inventory-api_widget Resource
+
+Manages the widget resource.
+
+-> **Note:** This resource uses optimistic concurrency: the provider records the ETag the API returns (in private state, not in the schema) and sends it as `If-Match` on updates, so a change made outside Terraform since the last refresh fails with `412 Precondition Failed` instead of being overwritten. Run `terraform apply -refresh-only` to accept the remote changes, then apply again. Creates send `If-None-Match: *`, so creating an object that already exists fails with `412 Precondition Failed`; import the existing object instead.
+
+## Example Usage
+
+```terraform
+resource "inventory-api_widget" "example" {
+  color      = "example"
+  name       = "example"
+  x_trace_id = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `color` (String, optional)
+* `name` (String, required)
+* `x_trace_id` (String, optional) - Correlation id echoed in server logs.
+
+### Attributes
+
+In addition to all arguments above, the following computed attributes are exported:
+
+* `id` (String, computed)
+
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import inventory-api_widget.example {id}
+```

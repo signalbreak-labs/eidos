@@ -1,0 +1,52 @@
+---
+page_title: "circular-references-api_list_departments Data Source - circular-references-api"
+subcategory: ""
+description: |-
+  List departments
+---
+
+# circular-references-api_list_departments Data Source
+
+List departments
+
+## Example Usage
+
+```terraform
+data "circular-references-api_list_departments" "example" {
+}
+```
+
+## Schema
+
+### Attributes
+
+In addition to all arguments above, the following attributes are exported:
+
+* `items` (Attributes List, computed) (see [below for nested schema](#nestedatt--items))
+
+<a id="nestedatt--items"></a>
+### Nested Schema for `items`
+
+Read-Only:
+
+* `id` (String)
+* `manager` (Attributes) (see [below for nested schema](#nestedatt--items--manager))
+* `name` (String)
+* `sub_departments` (Attributes List) (see [below for nested schema](#nestedatt--items--sub_departments))
+
+<a id="nestedatt--items--manager"></a>
+### Nested Schema for `items.manager`
+
+Read-Only:
+
+* `id` (String)
+* `name` (String)
+
+<a id="nestedatt--items--sub_departments"></a>
+### Nested Schema for `items.sub_departments`
+
+Read-Only:
+
+* `id` (String)
+* `name` (String)
+

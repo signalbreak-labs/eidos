@@ -1,0 +1,45 @@
+package provider
+
+import "context"
+import (
+	datasource "github.com/hashicorp/terraform-plugin-framework/datasource"
+	schema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+)
+
+// Compile-time interface assertion.
+var _ datasource.DataSource = (*ListUsersDataSource)(nil)
+
+// ListUsersDataSource is the generated Terraform data source implementation.
+type ListUsersDataSource struct {
+}
+
+// ListUsersDataSourceModel describes the data source state shape.
+type ListUsersDataSourceModel struct {
+}
+
+// NewListUsersDataSource returns a new instance of the generated data source.
+func NewListUsersDataSource() datasource.DataSource {
+	return &ListUsersDataSource{}
+}
+
+// Metadata returns the data source type name.
+func (d *ListUsersDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = "link-example-api_list_users"
+}
+
+// Schema returns the data source schema.
+func (d *ListUsersDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{MarkdownDescription: "List users"}
+}
+
+// Read fetches remote state into the data source model.
+func (d *ListUsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config ListUsersDataSourceModel
+	diags := req.Config.Get(ctx, &config)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.AddError("Generated provider scaffold", "Read is not wired to a remote API endpoint.")
+	resp.State.Set(ctx, &config)
+}

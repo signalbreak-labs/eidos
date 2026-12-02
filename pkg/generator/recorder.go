@@ -8,14 +8,14 @@
 package generator
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/config"
+	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/naming"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
@@ -54,27 +54,62 @@ type Options struct {
 	// caps). Nil uses the built-in Terraform platform defaults: generation
 	// refuses a provider whose estimated serialized schema exceeds the cap, and
 	// write mode refuses docs/ markdown files over the Registry's per-document
-	// limit (G39).
+	// limit.
 	Limits *config.LimitsConfig
+	// Report, when set, receives the non-fatal diagnostics of a write-mode run:
+	// the stale files that were deleted, and the ones that were kept because
+	// eidos could not prove they are its own unmodified output.
+	Report func(diagnostics.Diagnostic)
+}
+
+// report passes diags to the Report callback, if there is one.
+func (o *Options) report(diags ...diagnostics.Diagnostic) {
+	if o.Report == nil {
+		return
+	}
+	for _, d := range diags {
+		o.Report(d)
+	}
+}
+
+// buildConfig returns the build configuration of the provider. Record and write
+// mode share it, so that a dry run renders exactly what write mode does.
+func (o *Options) buildConfig(provider *ir.ProviderIR) BuildConfig {
+	cfg := BuildConfigFromIR(provider)
+	// The provider.namespace generator.yaml key (or the repository owner it
+	// resolves from) overrides the IR-derived default so the README and build
+	// scaffolding advertise the registry address the provider actually lives at.
+	if ns := strings.TrimSpace(o.RegistryNamespace); ns != "" {
+		cfg.Namespace = ns
+	}
+	if o.BaseConfig != nil {
+		cfg.Metadata = o.BaseConfig.Provider
+	}
+	return cfg
 }
 
 // Run executes the generator for the supplied ProviderIR. In ModeRecord it
 // returns the deterministic list of {path, reason} entries that would be
-// written without creating any files. In ModeWrite it emits the files to disk
+// written without creating any files; it renders them all, so it fails for
+// every provider that ModeWrite cannot generate. In ModeWrite it emits the files to disk
 // and returns the list of entries actually written, built from the files
-// passed to Harness.Generate rather than re-running the record-mode collector
-// (N-30): the returned plan matches disk by construction, so a future optional
+// passed to Harness.Generate rather than re-running the record-mode collector:
+// the returned plan matches disk by construction, so a future optional
 // file added to FilesForProviderIR but not the collector is surfaced as a
 // written file (with an empty reason) instead of being silently missing.
+//
+// A ModeWrite run is all-or-nothing: every file is rendered and every conflict
+// is checked before the first write, and a write that fails part-way is rolled
+// back.
 //
 // In ModeWrite Run also maintains an internal bookkeeping manifest
 // (.eidos-generated.json) at the output root and, when opts.Force is set,
 // deletes the files a previous write-mode run recorded that the current run no
-// longer produces (N-70). The manifest is deliberately excluded from the
-// returned plan and from record-mode collection: it is generator state, not a
-// provider deliverable.
+// longer produces, provided they are unchanged since eidos wrote them. The
+// manifest is deliberately excluded from the returned plan and from record-mode
+// collection: it is generator state, not a provider deliverable.
 func Run(provider *ir.ProviderIR, opts Options) ([]FileEntry, error) {
-	// G39: refuse to generate a provider whose estimated serialized schema
+	// Refuse to generate a provider whose estimated serialized schema
 	// cannot pass `terraform init` (the CLI caps GetProviderSchema responses at
 	// 64 MiB). Both record and write modes enforce the cap so a dry run fails
 	// the same way a write would. Description truncation (the lever) is applied
@@ -87,74 +122,43 @@ func Run(provider *ir.ProviderIR, opts Options) ([]FileEntry, error) {
 	}
 	switch opts.Mode {
 	case ModeRecord:
+		if err := checkRenders(provider, opts); err != nil {
+			return nil, err
+		}
 		return CollectFromProviderIR(provider, opts.CollectOptions), nil
 	case ModeWrite:
 		// Validate the cheap precondition before building the full file set:
 		// FilesForProviderIR renders every generated file, which is wasted work
-		// when OutputDir is empty and we would reject immediately anyway (L-51).
+		// when OutputDir is empty and we would reject immediately anyway.
 		if opts.OutputDir == "" {
 			return nil, fmt.Errorf("write mode requires a non-empty OutputDir")
 		}
-		cfg := BuildConfigFromIR(provider)
-		// The provider.namespace generator.yaml key (or the repository owner
-		// it resolves from) overrides the IR-derived default so the README and
-		// build scaffolding advertise the registry address the provider
-		// actually lives at (§3.9).
-		if ns := strings.TrimSpace(opts.RegistryNamespace); ns != "" {
-			cfg.Namespace = ns
-		}
+		cfg := opts.buildConfig(provider)
 		files, err := FilesForProviderIR(provider, cfg, opts.CollectOptions)
 		if err != nil {
 			return nil, fmt.Errorf("prepare files for write mode: %w", err)
 		}
+		var stale staleFiles
 		h := Harness{
 			OutputDir:        opts.OutputDir,
 			RefuseOverwrite:  !opts.Force,
 			MaxDocsFileBytes: EffectiveDocsFileLimit(opts.Limits),
+			plan: func(rendered []outputWrite) ([]outputWrite, []string, error) {
+				manifest, found, err := planManifest(opts, rendered)
+				stale = found
+				return append(rendered, manifest), found.remove, err
+			},
 		}
 		if err := h.Generate(files); err != nil {
 			return nil, fmt.Errorf("write generated files: %w", err)
 		}
-		// N-70: with --force, delete the files a previous write-mode run generated
-		// that this run no longer produces, then refresh the internal bookkeeping
-		// manifest. The manifest records only paths eidos itself wrote, so stale
-		// cleanup can never remove a hand-written file, and it is scoped per run
-		// kind (full vs --only-build) so an --only-build refresh cannot delete the
-		// provider code a full run produced (and vice versa). The manifest is
-		// write-mode bookkeeping, not a provider deliverable, so it is deliberately
-		// absent from both the returned plan and record-mode collection.
-		currentMode := generationModeFull
-		if opts.OnlyBuild {
-			currentMode = generationModeOnlyBuild
-		}
-		planned := make([]string, 0, len(files))
-		for _, f := range files {
-			clean, err := safeRelPath(f.Path)
-			if err != nil {
-				return nil, err
-			}
-			planned = append(planned, clean)
-		}
-		sort.Strings(planned)
-		prev, err := readGenerationManifest(opts.OutputDir)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := removeStaleGeneratedFiles(opts.OutputDir, prev, planned, currentMode, opts.Force, opts.IncludeConfig); err != nil {
-			return nil, err
-		}
-		// Merge the current run's bookkeeping into the manifest rather than
-		// overwriting it: the other run kind's file list must survive so its
-		// next run can still clean up stale files (M-3).
-		if err := writeGenerationManifest(opts.OutputDir, prev.withRun(currentMode, planned)); err != nil {
-			return nil, fmt.Errorf("write %s: %w", manifestName, err)
-		}
+		opts.report(stale.diagnostics()...)
 		// Build the returned plan from the files actually written. Reasons come
 		// from the record-mode plan so they stay identical to dry-run output
 		// when record and write modes are in lockstep; a file that FilesForProviderIR
 		// emits but the collector does not name is still returned (with an empty
 		// reason), making any future drift visible instead of silently dropping
-		// the file from the write-mode plan (N-30).
+		// the file from the write-mode plan.
 		return entriesFromFiles(files, CollectFromProviderIR(provider, opts.CollectOptions)), nil
 	default:
 		return nil, fmt.Errorf("unknown generator mode %d", opts.Mode)
@@ -166,7 +170,7 @@ func Run(provider *ir.ProviderIR, opts Options) ([]FileEntry, error) {
 // file with no matching plan entry keeps its path with an empty reason rather
 // than being dropped, so a drift between FilesForProviderIR and the collector
 // is visible in the returned plan instead of silently producing a plan that
-// does not match disk (N-30).
+// does not match disk.
 func entriesFromFiles(files []File, plan []FileEntry) []FileEntry {
 	reasonByPath := make(map[string]string, len(plan))
 	for _, e := range plan {
@@ -222,14 +226,6 @@ func (r *Recorder) Entries() []FileEntry {
 	return out
 }
 
-// Len returns the number of distinct file entries recorded.
-func (r *Recorder) Len() int {
-	if r == nil {
-		return 0
-	}
-	return len(r.entries)
-}
-
 // Sort orders the collected entries by path for stable output.
 func (r *Recorder) Sort() {
 	if r == nil {
@@ -266,7 +262,7 @@ type CollectOptions struct {
 	// release scaffolding is checked in once and managed separately. When true
 	// it overrides every other Include* flag except IncludeDynamicRelease, which
 	// is still honored so --only-build --dynamic-release emits the
-	// regenerate-and-release workflow alongside the static scaffolding (M-78).
+	// regenerate-and-release workflow alongside the static scaffolding.
 	// OnlyBuild does not imply IncludeBuild; it emits the scaffolding directly.
 	OnlyBuild bool
 	// IncludeDynamicRelease emits the generated
@@ -288,18 +284,22 @@ type CollectOptions struct {
 	// false opts out. Applied in FilesForProviderIR before releaseFiles and the
 	// dynamic-release workflow are emitted.
 	SignRelease *bool
+	// GoModule mirrors the go_module generator.yaml section: the go directive,
+	// toolchain line and minimum module versions written to the generated
+	// go.mod. Nil keeps the built-in defaults.
+	GoModule *config.GoModuleConfig
 	// BaseConfig is the generator.yaml the current run consumed, if any. When
 	// IncludeConfig emits a canonical generator.yaml into the output, its
 	// input-only sections (spec:, generation:, provider metadata, client/
 	// naming/security/limits, operation filters, feature toggles) are copied
 	// from this config so the emitted file is a lossless round-trip instead of
-	// silently dropping them (§3.5). Nil (no --config) generates from the IR
+	// silently dropping them. Nil (no --config) generates from the IR
 	// alone, as before.
 	BaseConfig *config.Config
 	// RegistryNamespace overrides the Terraform Registry namespace in the
 	// generated README and build scaffolding (BuildConfig.Namespace defaults
 	// to the provider name). It carries the resolved provider.namespace — or
-	// the repository owner when that key is unset (§3.9) — so the advertised
+	// the repository owner when that key is unset — so the advertised
 	// registry address points where the provider actually lives. Empty keeps
 	// the IR-derived default.
 	RegistryNamespace string
@@ -327,7 +327,7 @@ func CollectFromProviderIR(provider *ir.ProviderIR, opts CollectOptions) []FileE
 	// OnlyBuild short-circuits to exactly the build/CI/release scaffolding,
 	// skipping the always-on core files so record and write modes emit the
 	// same files. An opted-in dynamic release workflow is still recorded so
-	// --only-build --dynamic-release stays in lockstep with write mode (M-78).
+	// --only-build --dynamic-release stays in lockstep with write mode.
 	if opts.OnlyBuild {
 		collectBuildFiles(rec)
 		if opts.IncludeDynamicRelease {
@@ -338,6 +338,7 @@ func CollectFromProviderIR(provider *ir.ProviderIR, opts CollectOptions) []FileE
 		return rec.Entries()
 	}
 	collectProviderCore(rec, opts)
+	provider = withUsableLists(provider)
 
 	if provider != nil {
 		for _, res := range provider.Resources {
@@ -361,16 +362,13 @@ func CollectFromProviderIR(provider *ir.ProviderIR, opts CollectOptions) []FileE
 
 		rec.Record("internal/provider/validators.go", "custom schema validators")
 
-		// The shared coverage-test helpers file is emitted once when at least
-		// one resource produces a coverage test file (wired and non-binary
-		// upload). This mirrors TestFiles so record and write modes name the
-		// same set of files.
-		if opts.IncludeTests && (anyResourceCoverageEligible(provider.Resources) || anyDataSourceCoverageEligible(provider.DataSources) || anyActionCoverageEligible(provider.Actions) || anyEphemeralCoverageEligible(provider.EphemeralResources) || anyListCoverageEligible(provider.ListResources)) {
-			rec.Record("internal/provider/testing_helpers_test.go", "shared httptest helpers for coverage tests")
+		if opts.IncludeTests {
+			collectSharedTestFiles(rec, provider)
 		}
 
-		if AnyResourceWired(provider.Resources) || AnyDataSourceWired(provider.DataSources) || AnyEphemeralWired(provider.EphemeralResources) || AnyActionSendsBody(provider.Actions) {
-			rec.Record("internal/provider/json_convert.go", "JSON/model conversion helpers for wired CRUD bodies")
+		collectConversionFiles(rec, provider)
+		for _, helper := range usedHelperFiles(*provider) {
+			rec.Record(helper.path, helper.description)
 		}
 		if AnyResourceTracksETag(provider.Resources) {
 			rec.Record("internal/provider/etag.go", "ETag private-state helpers for conditional requests")
@@ -387,6 +385,37 @@ func CollectFromProviderIR(provider *ir.ProviderIR, opts CollectOptions) []FileE
 	return rec.Entries()
 }
 
+// collectSharedTestFiles records the test files that several tests share. Like
+// TestFiles, it leaves out the ones that no test needs.
+func collectSharedTestFiles(rec *Recorder, provider *ir.ProviderIR) {
+	if anyResourceCoverageEligible(provider.Resources) || anyDataSourceCoverageEligible(provider.DataSources) || anyActionCoverageEligible(provider.Actions) || anyEphemeralCoverageEligible(provider.EphemeralResources) || anyListCoverageEligible(provider.ListResources) {
+		rec.Record("internal/provider/testing_helpers_test.go", "shared httptest helpers for coverage tests")
+		rec.Record(requestCheckPath, "checks of the requests in coverage tests")
+	}
+	if slices.ContainsFunc(provider.Resources, hasAcceptanceTest) {
+		rec.Record(mockServerPath, "API that the acceptance tests run against")
+	}
+}
+
+// collectConversionFiles records what conversionFiles emits.
+func collectConversionFiles(rec *Recorder, provider *ir.ProviderIR) {
+	wired := AnyResourceWired(provider.Resources)
+	if usesJSONConvert(*provider) {
+		rec.Record("internal/provider/json_convert.go", "JSON/model conversion helpers for wired CRUD bodies")
+		rec.Record("internal/provider/wire_names.go", "API names of nested attributes")
+		if AnyResourceXMLBody(provider.Resources) {
+			rec.Record("internal/provider/xml_convert.go", "XML request bodies")
+		}
+	}
+	if wired {
+		rec.Record("internal/provider/json_state.go", "request and state helpers for wired resources")
+		rec.Record("internal/provider/field_rules.go", "attributes with special treatment in requests and state")
+	}
+	if AnyResourceUploadsFile(provider.Resources) {
+		rec.Record("internal/provider/upload.go", "file uploads of wired resources")
+	}
+}
+
 func collectProviderCore(rec *Recorder, opts CollectOptions) {
 	rec.Record("main.go", "provider server entrypoint")
 	rec.Record("internal/provider/provider.go", "provider schema and registration")
@@ -397,9 +426,9 @@ func collectProviderCore(rec *Recorder, opts CollectOptions) {
 
 func collectResourceFiles(rec *Recorder, res ir.ResourceIR, opts CollectOptions) {
 	name := fileName(res.Name)
-	rec.Record(fmt.Sprintf("internal/provider/resource_%s.go", name), fmt.Sprintf("resource %s", displayName(res.Name, res.FullName)))
+	rec.Record(constructGoPath(kindResourceFile, res.Name, ""), fmt.Sprintf("resource %s", displayName(res.Name, res.FullName)))
 	if opts.IncludeTests {
-		rec.Record(fmt.Sprintf("internal/provider/resource_%s_test.go", name), fmt.Sprintf("unit tests for resource %s", res.Name))
+		rec.Record(constructGoPath(kindResourceFile, res.Name, unitTestSuffix), fmt.Sprintf("unit tests for resource %s", res.Name))
 		// A scaffolded (unwired) resource gets no acceptance test: its CRUD
 		// bodies report "is not wired to a remote API endpoint", so a lifecycle
 		// test against a mock server could never pass. A resource whose wired
@@ -407,12 +436,12 @@ func collectResourceFiles(rec *Recorder, res ir.ResourceIR, opts CollectOptions)
 		// skipped: the placeholder-driven mock lifecycle cannot round-trip a
 		// file path. This mirrors ResourceAcceptanceTestFiles so record and
 		// write modes stay in lockstep.
-		if planResourceWiring(res).wired && !resourceCreateHasBinaryUpload(res) {
-			rec.Record(fmt.Sprintf("internal/provider/resource_%s_acceptance_test.go", name), fmt.Sprintf("acceptance tests for resource %s", res.Name))
+		if hasAcceptanceTest(res) {
+			rec.Record(constructGoPath(kindResourceFile, res.Name, acceptanceTestSuffix), fmt.Sprintf("acceptance tests for resource %s", res.Name))
 			// Coverage tests exercise the extracted *Remote helpers directly
 			// against an httptest mock under the same eligibility gate as the
 			// acceptance test, so record and write modes stay in lockstep.
-			rec.Record(fmt.Sprintf("internal/provider/resource_%s_remote_test.go", name), fmt.Sprintf("coverage tests for resource %s remote helpers", res.Name))
+			rec.Record(constructGoPath(kindResourceFile, res.Name, remoteTestSuffix), fmt.Sprintf("coverage tests for resource %s remote helpers", res.Name))
 		}
 	}
 	if opts.IncludeDocs {
@@ -425,15 +454,15 @@ func collectResourceFiles(rec *Recorder, res ir.ResourceIR, opts CollectOptions)
 
 func collectDataSourceFiles(rec *Recorder, ds ir.DataSourceIR, opts CollectOptions) {
 	name := fileName(ds.Name)
-	rec.Record(fmt.Sprintf("internal/provider/data_source_%s.go", name), fmt.Sprintf("data source %s", displayName(ds.Name, ds.FullName)))
+	rec.Record(constructGoPath(kindDataSourceFile, ds.Name, ""), fmt.Sprintf("data source %s", displayName(ds.Name, ds.FullName)))
 	if opts.IncludeTests {
-		rec.Record(fmt.Sprintf("internal/provider/data_source_%s_test.go", name), fmt.Sprintf("unit tests for data source %s", ds.Name))
+		rec.Record(constructGoPath(kindDataSourceFile, ds.Name, unitTestSuffix), fmt.Sprintf("unit tests for data source %s", ds.Name))
 		// Coverage tests exercise the extracted readRemote/readListRemote helpers
 		// directly against an httptest mock under the same eligibility gate as
 		// TestFiles (wired data sources), so record and write modes stay in
 		// lockstep.
 		if planDataSourceWiring(ds).wired {
-			rec.Record(fmt.Sprintf("internal/provider/data_source_%s_remote_test.go", name), fmt.Sprintf("coverage tests for data source %s remote helpers", ds.Name))
+			rec.Record(constructGoPath(kindDataSourceFile, ds.Name, remoteTestSuffix), fmt.Sprintf("coverage tests for data source %s remote helpers", ds.Name))
 		}
 	}
 	if opts.IncludeDocs {
@@ -446,14 +475,14 @@ func collectDataSourceFiles(rec *Recorder, ds ir.DataSourceIR, opts CollectOptio
 
 func collectActionFiles(rec *Recorder, act ir.ActionIR, opts CollectOptions) {
 	name := fileName(act.Name)
-	rec.Record(fmt.Sprintf("internal/provider/action_%s.go", name), fmt.Sprintf("action %s", displayName(act.Name, act.FullName)))
+	rec.Record(constructGoPath(kindActionFile, act.Name, ""), fmt.Sprintf("action %s", displayName(act.Name, act.FullName)))
 	if opts.IncludeTests {
 		// Coverage tests exercise the extracted invokeRemote helper directly
 		// against an httptest mock under the same eligibility gate as
 		// TestFiles (wired actions), so record and write modes stay in
 		// lockstep.
 		if planActionWiring(act).wired {
-			rec.Record(fmt.Sprintf("internal/provider/action_%s_remote_test.go", name), fmt.Sprintf("coverage tests for action %s remote helper", act.Name))
+			rec.Record(constructGoPath(kindActionFile, act.Name, remoteTestSuffix), fmt.Sprintf("coverage tests for action %s remote helper", act.Name))
 		}
 	}
 	if opts.IncludeDocs {
@@ -466,14 +495,14 @@ func collectActionFiles(rec *Recorder, act ir.ActionIR, opts CollectOptions) {
 
 func collectEphemeralResourceFiles(rec *Recorder, er ir.EphemeralResourceIR, opts CollectOptions) {
 	name := fileName(er.Name)
-	rec.Record(fmt.Sprintf("internal/provider/ephemeral_%s.go", name), fmt.Sprintf("ephemeral resource %s", displayName(er.Name, er.FullName)))
+	rec.Record(constructGoPath(kindEphemeralFile, er.Name, ""), fmt.Sprintf("ephemeral resource %s", displayName(er.Name, er.FullName)))
 	if opts.IncludeTests {
 		// Coverage tests exercise the extracted openRemote helper directly
 		// against an httptest mock under the same eligibility gate as
 		// TestFiles (wired ephemeral resources), so record and write modes
 		// stay in lockstep.
 		if planEphemeralWiring(er).wired {
-			rec.Record(fmt.Sprintf("internal/provider/ephemeral_%s_remote_test.go", name), fmt.Sprintf("coverage tests for ephemeral resource %s remote helper", er.Name))
+			rec.Record(constructGoPath(kindEphemeralFile, er.Name, remoteTestSuffix), fmt.Sprintf("coverage tests for ephemeral resource %s remote helper", er.Name))
 		}
 	}
 	if opts.IncludeDocs {
@@ -486,14 +515,14 @@ func collectEphemeralResourceFiles(rec *Recorder, er ir.EphemeralResourceIR, opt
 
 func collectListResourceFiles(rec *Recorder, lr ir.ListResourceIR, opts CollectOptions) {
 	name := fileName(lr.Name)
-	rec.Record(fmt.Sprintf("internal/provider/list_%s.go", name), fmt.Sprintf("list resource %s", displayName(lr.Name, lr.FullName)))
+	rec.Record(constructGoPath(kindListFile, lr.Name, ""), fmt.Sprintf("list resource %s", displayName(lr.Name, lr.FullName)))
 	if opts.IncludeTests {
 		// Coverage tests exercise the extracted listRemote helper directly
 		// against an httptest mock under the same eligibility gate as
 		// TestFiles (wired list resources), so record and write modes stay in
 		// lockstep.
 		if planListResourceWiring(lr).wired {
-			rec.Record(fmt.Sprintf("internal/provider/list_%s_remote_test.go", name), fmt.Sprintf("coverage tests for list resource %s remote helper", lr.Name))
+			rec.Record(constructGoPath(kindListFile, lr.Name, remoteTestSuffix), fmt.Sprintf("coverage tests for list resource %s remote helper", lr.Name))
 		}
 	}
 	if opts.IncludeDocs {
@@ -508,7 +537,7 @@ func collectListResourceFiles(rec *Recorder, lr ir.ListResourceIR, opts CollectO
 	}
 	if opts.IncludeExamples {
 		// Examples are gated on the same Registerable check as docs, for the
-		// same reason (§3.13); the example is a `list` block consumed by
+		// same reason; the example is a `list` block consumed by
 		// `terraform query`, hence the .tfquery.hcl extension. Mirrors
 		// ListResourceExampleFiles so record and write modes stay in lockstep.
 		if lr.Registerable {
@@ -519,7 +548,7 @@ func collectListResourceFiles(rec *Recorder, lr ir.ListResourceIR, opts CollectO
 
 func collectFunctionFiles(rec *Recorder, fn ir.FunctionIR, opts CollectOptions) {
 	name := fileName(fn.Name)
-	rec.Record(fmt.Sprintf("internal/provider/function_%s.go", name), fmt.Sprintf("provider-defined function %s", displayName(fn.Name, fn.FullName)))
+	rec.Record(constructGoPath(kindFunctionFile, fn.Name, ""), fmt.Sprintf("provider-defined function %s", displayName(fn.Name, fn.FullName)))
 	if opts.IncludeDocs {
 		rec.Record(fmt.Sprintf("docs/functions/%s.md", name), fmt.Sprintf("documentation for function %s", fn.Name))
 	}
@@ -530,14 +559,13 @@ func collectFunctionFiles(rec *Recorder, fn ir.FunctionIR, opts CollectOptions) 
 
 // collectClientFiles records the internal/client package file set. It must
 // match ClientFiles (client.go) exactly so dry-run output names the same files
-// write mode creates: client.go, models.go, errors.go, retry.go, pagination.go,
+// write mode creates: client.go, errors.go, retry.go, pagination.go,
 // logging.go, client_test.go, and logging_test.go unconditionally, plus auth.go
 // and auth_test.go only when the provider declares security schemes. Previously
 // record mode invented auth.go for auth-less APIs and omitted errors.go,
-// pagination.go, and logging.go (H-13).
+// pagination.go, and logging.go.
 func collectClientFiles(rec *Recorder, provider *ir.ProviderIR, _ CollectOptions) {
 	rec.Record("internal/client/client.go", "generated HTTP client")
-	rec.Record("internal/client/models.go", "request/response model structs")
 	rec.Record("internal/client/errors.go", "typed API error helpers")
 	rec.Record("internal/client/retry.go", "retry logic with exponential backoff")
 	rec.Record("internal/client/pagination.go", "pagination helpers")
@@ -653,8 +681,8 @@ func anyListCoverageEligible(lrs []ir.ListResourceIR) bool {
 
 // fileName converts an IR construct name into a safe file name segment. It
 // uses the same naming.SnakeCase helper the writers use (resource.go, datasource.go,
-// action.go, ...) so record mode and write mode agree on every output path
-// (H-11). It explicitly neutralizes path separators and ".." segments as
+// action.go, ...) so record mode and write mode agree on every output path.
+// It explicitly neutralizes path separators and ".." segments as
 // defense in depth so a future write mode cannot escape the configured
 // OutputDir.
 func fileName(name string) string {
@@ -686,170 +714,4 @@ func displayName(name, fullName string) string {
 		return name
 	}
 	return "unnamed"
-}
-
-// manifestName is the write-mode bookkeeping file at the output root. It lists
-// which relative paths the most recent write-mode run generated so a subsequent
-// forced run can delete the files that generation no longer produces (N-70)
-// without ever touching a file eidos did not write.
-const manifestName = ".eidos-generated.json"
-
-// generation mode labels stored in the manifest. Stale-file cleanup is scoped
-// per mode so a full run never deletes --only-build scaffolding and an
-// --only-build run never deletes provider code: the two workflows write
-// disjoint file sets on purpose (M-78).
-const (
-	generationModeFull      = "full"
-	generationModeOnlyBuild = "only-build"
-)
-
-// generationManifest is the on-disk shape of .eidos-generated.json.
-type generationManifest struct {
-	// Mode is the mode of the most recent write-mode run. It is retained for
-	// backward compatibility with manifests written before per-mode tracking
-	// (M-3); new runs always populate ByMode.
-	Mode      string   `json:"mode"`
-	Generated []string `json:"generated"`
-	// ByMode holds the file list each run kind (full vs only-build) most
-	// recently generated, so a full run and an --only-build run each keep their
-	// own bookkeeping without clobbering the other's (M-3). A full run can
-	// therefore still delete stale provider files after an --only-build refresh
-	// ran in between, and vice versa.
-	ByMode map[string][]string `json:"by_mode,omitempty"`
-}
-
-// withRun returns a copy of the manifest with the current run's mode and file
-// list recorded, preserving the other mode's bookkeeping. Without this, an
-// --only-build refresh would overwrite the full-mode manifest, and the next
-// full run would see a mode mismatch, silently skip stale cleanup, and leave
-// orphaned provider files in the manifest of no run (M-3).
-func (m *generationManifest) withRun(mode string, files []string) *generationManifest {
-	next := &generationManifest{Mode: mode, Generated: files}
-	if m != nil {
-		next.ByMode = make(map[string][]string, len(m.ByMode)+1)
-		for k, v := range m.ByMode {
-			next.ByMode[k] = v
-		}
-	} else {
-		next.ByMode = make(map[string][]string, 1)
-	}
-	next.ByMode[mode] = files
-	return next
-}
-
-// readGenerationManifest loads the write-mode bookkeeping file from dir. A
-// missing file yields a nil manifest (nothing to clean up); a present but
-// corrupt file fails loud rather than silently skipping the cleanup the caller
-// asked for with --force.
-func readGenerationManifest(dir string) (*generationManifest, error) {
-	// gosec: reading the bookkeeping manifest eidos itself wrote under the
-	// caller-supplied output dir is the intended contract of --force cleanup.
-	data, err := os.ReadFile(filepath.Join(dir, manifestName)) //nolint:gosec // manifest path is the output dir eidos manages
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var m generationManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", manifestName, err)
-	}
-	// Backfill per-mode tracking from the legacy single-mode shape so a
-	// manifest written before M-3 still drives stale cleanup.
-	if len(m.ByMode) == 0 && m.Mode != "" {
-		m.ByMode = map[string][]string{m.Mode: m.Generated}
-	}
-	return &m, nil
-}
-
-// writeGenerationManifest persists the manifest atomically (write to a temp
-// file, then rename) so an interrupted write cannot leave a truncated manifest
-// that later fails readGenerationManifest.
-func writeGenerationManifest(dir string, m *generationManifest) error {
-	data, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	tmp := filepath.Join(dir, manifestName+".tmp")
-	if err := os.WriteFile(tmp, data, 0o640); err != nil { //nolint:gosec // generated bookkeeping file permissions are intentional.
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(dir, manifestName))
-}
-
-// removeStaleGeneratedFiles deletes the paths the previous write-mode run of
-// the same kind (full vs only-build) recorded in prev that are not in planned,
-// gated on force. The per-mode bookkeeping (ByMode) means a full run and an
-// --only-build run each clean up only their own previous output, so an
-// --only-build refresh can never delete provider code a full run produced and a
-// full run can still delete stale provider files after an --only-build refresh
-// ran in between (M-3). It only ever removes files eidos itself wrote (per the
-// manifest), so hand-written files are untouched even when they sit at a path
-// the generator would own. Empty parent directories are pruned up to (but never
-// including) the output root. It returns the removed paths.
-//
-// includeConfig guards the generator.yaml path: when the current run is not
-// configured to emit it (IncludeConfig=false, e.g. the MCP generate tool which
-// deliberately omits it), a generator.yaml recorded by a previous run is never
-// deleted. The config is the caller's source-of-truth input, not a provider
-// deliverable, and removing it would silently destroy the very config the
-// current run was invoked with (M-82).
-func removeStaleGeneratedFiles(dir string, prev *generationManifest, planned []string, currentMode string, force, includeConfig bool) ([]string, error) {
-	if !force || prev == nil {
-		return nil, nil
-	}
-	prevFiles := prev.ByMode[currentMode]
-	if len(prevFiles) == 0 {
-		return nil, nil
-	}
-	plannedSet := make(map[string]struct{}, len(planned))
-	for _, p := range planned {
-		plannedSet[p] = struct{}{}
-	}
-	var removed []string
-	for _, p := range prevFiles {
-		if _, ok := plannedSet[p]; ok {
-			continue
-		}
-		if !includeConfig && p == "generator.yaml" {
-			continue
-		}
-		if err := os.Remove(filepath.Join(dir, filepath.FromSlash(p))); err != nil {
-			if os.IsNotExist(err) {
-				// The file is already gone (user cleanup, a partial earlier run);
-				// there is nothing to remove.
-				continue
-			}
-			return removed, fmt.Errorf("remove stale generated file %q: %w", p, err)
-		}
-		removed = append(removed, p)
-	}
-	if len(removed) > 0 {
-		pruneEmptyDirs(dir, removed)
-	}
-	return removed, nil
-}
-
-// pruneEmptyDirs removes directories that became empty as a result of removing
-// stale generated files, walking up from each removed path and stopping at the
-// output root (".", which is never removed). A directory that is non-empty (a
-// hand-written file, a third-party artifact, another stale file's sibling) is
-// left alone, and because a non-empty directory's ancestors cannot be empty
-// either, the walk-up stops at the first failure. The cleanup is best-effort:
-// nothing is returned or logged on a non-empty directory, because that is the
-// normal outcome (a hand-written file or third-party artifact coexisting with
-// generated output).
-func pruneEmptyDirs(root string, removed []string) {
-	for _, p := range removed {
-		d := filepath.Dir(filepath.FromSlash(p))
-		for d != "." && d != string(filepath.Separator) {
-			if err := os.Remove(filepath.Join(root, d)); err != nil {
-				// Non-empty or otherwise not removable; stop walking up this chain.
-				break
-			}
-			d = filepath.Dir(d)
-		}
-	}
 }

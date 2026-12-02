@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 // like the provider-config equivalent in provider.go, which returns an error
 // for an unsupported nesting mode — rather than silently degrading to
 // SingleNestedBlock, so an unexpected IR shape is surfaced instead of
-// producing a wrong schema (L-52).
+// producing a wrong schema.
 var ErrUnknownResourceBlockNesting = errors.New("unknown resource block nesting mode")
 
 // ResourceFile returns the generated internal/provider/resource_<name>.go file for
@@ -29,7 +30,7 @@ var ErrUnknownResourceBlockNesting = errors.New("unknown resource block nesting 
 // used by resources whose CRUD mapping is complete enough to wire their
 // Create/Read/Update/Delete bodies to the generated API client.
 func ResourceFile(r ir.ResourceIR, clientImport string) File {
-	path := fmt.Sprintf("internal/provider/resource_%s.go", naming.SnakeCase(r.Name))
+	path := constructGoPath(kindResourceFile, r.Name, "")
 	file, err := renderEntitySafely(func() (*ast.File, error) {
 		return generateResourceFile(r, clientImport)
 	})
@@ -64,13 +65,7 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 	structName := resourceStructName(r)
 	modelName := resourceModelName(r)
 	wiring := planResourceWiring(r)
-	// A wired resource whose Update mapping is absent or unresolvable cannot
-	// honor in-place updates: its generated Update body keeps the honest
-	// not-wired scaffold error, so an apply that changed any config attribute
-	// would fail. Mark every config-settable attribute RequiresReplace so
-	// Terraform proposes replacement — the only plan the resource can
-	// actually execute — instead of an update that always errors.
-	r = resourceWithUnwiredUpdateRequiresReplace(r, wiring)
+	r = resourceWithReplacement(r, wiring)
 
 	f.AddComment("Compile-time interface assertions.")
 	f.AddDecl(astgen.VarDeclGen(resourceAssertSpecs(r, wiring, structName)...))
@@ -111,8 +106,8 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 	}
 	// A resource with configured timeouts carries a timeouts block in its schema
 	// and a matching *<Name>TimeoutsModel model field so the framework round-trips
-	// the practitioner's per-operation timeout configuration in seconds (M-14).
-	if resourceHasTimeouts(r) {
+	// the practitioner's per-operation timeout configuration in seconds.
+	if r.HasTimeoutsBlock() {
 		modelFields = append(modelFields, astgen.Field(
 			"Timeouts",
 			astgen.StarExpr(astgen.Ident(resourceTimeoutsModelName(r))),
@@ -120,7 +115,7 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 		))
 	}
 	f.AddDecl(astgen.TypeDecl(modelName, astgen.StructType(modelFields...)))
-	if resourceHasTimeouts(r) {
+	if r.HasTimeoutsBlock() {
 		f.AddCommentf("%s describes the per-operation timeout configuration (in seconds) for the %s resource.", resourceTimeoutsModelName(r), resourceTypeName(r))
 		f.AddDecl(astgen.TypeDecl(resourceTimeoutsModelName(r), timeoutsModelStructType(r)))
 	}
@@ -188,9 +183,9 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 	// response as state; resources without a complete CRUD mapping keep the
 	// honest scaffold body.
 	f.AddComment("Create provisions the remote resource and stores the resulting state.")
-	createBody := scaffoldCreateBody(r, modelName)
+	createBody := scaffoldBody("Create")
 	if wiring.wired {
-		createBody = wiredCreateBody(r, modelName)
+		createBody = wiredCreateBody(r, wiring, modelName)
 	}
 	f.AddDecl(astgen.MethodDecl(
 		"Create", "r", astgen.StarExpr(astgen.Ident(structName)),
@@ -203,15 +198,15 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 		astgen.Block(createBody...),
 	))
 	if wiring.wired {
-		f.AddComment("createRemote performs the create HTTP exchange and decodes the response into plan. Extracted from Create so the request/response logic is unit-testable without a tfsdk.Plan.")
+		f.AddComment("createRemote sends the create request and fills the unknown values of plan from the response. It returns true when the API accepted the request, also when there are errors: the object exists then, and plan is its state.")
 		f.AddDecl(wiredCreateHelperDecl(r, wiring, modelName, structName))
 	}
 
 	// Read method.
 	f.AddComment("Read refreshes the Terraform state with the latest remote values.")
-	readBody := scaffoldReadBody(modelName)
+	readBody := scaffoldBody("Read")
 	if wiring.wired {
-		readBody = wiredReadBody(r, modelName)
+		readBody = wiredReadBody(r, wiring, modelName)
 	}
 	f.AddDecl(astgen.MethodDecl(
 		"Read", "r", astgen.StarExpr(astgen.Ident(structName)),
@@ -224,16 +219,19 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 		astgen.Block(readBody...),
 	))
 	if wiring.wired {
-		f.AddComment("readRemote performs the read HTTP exchange and decodes the response into state, returning removed=true when the API reports 404. Extracted from Read so the request/response logic is unit-testable without a tfsdk.State.")
+		f.AddComment("readRemote sends the read request and updates state from the response. It returns removed=true when the object does not exist anymore.")
 		f.AddDecl(wiredReadHelperDecl(r, wiring, modelName, structName))
 	}
 
-	// Update method. When the API exposes no update operation the method keeps
-	// its honest scaffold body even on an otherwise wired resource.
+	// Update method. When the API exposes no update operation, the method of an
+	// otherwise wired resource only takes over changed timeouts.
 	f.AddComment("Update modifies the remote resource to match the desired plan.")
-	updateBody := scaffoldUpdateBody(r, modelName)
-	if wiring.wired && wiring.update {
-		updateBody = wiredUpdateBody(r, modelName)
+	updateBody := scaffoldBody("Update")
+	switch {
+	case wiring.wired && wiring.update:
+		updateBody = wiredUpdateBody(r, wiring, modelName)
+	case wiring.wired:
+		updateBody = localUpdateBody(r, modelName)
 	}
 	f.AddDecl(astgen.MethodDecl(
 		"Update", "r", astgen.StarExpr(astgen.Ident(structName)),
@@ -246,7 +244,7 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 		astgen.Block(updateBody...),
 	))
 	if wiring.wired && wiring.update {
-		f.AddComment("updateRemote performs the update HTTP exchange and decodes the response into plan. Extracted from Update so the request/response logic is unit-testable without a tfsdk.Plan.")
+		f.AddComment("updateRemote sends the update request for the object in state, and fills the unknown values of plan from the response and state. It returns true when the API accepted the request, also when there are errors: plan is the new state then.")
 		f.AddDecl(wiredUpdateHelperDecl(r, wiring, modelName, structName))
 	}
 
@@ -254,9 +252,9 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 	// 404 as already deleted; resources without a complete CRUD mapping keep
 	// the honest scaffold body.
 	f.AddComment("Delete destroys the remote resource.")
-	deleteBody := scaffoldDeleteBody(modelName)
+	deleteBody := scaffoldBody("Delete")
 	if wiring.wired {
-		deleteBody = wiredDeleteBody(r, modelName)
+		deleteBody = wiredDeleteBody(r, wiring, modelName)
 	}
 	f.AddDecl(astgen.MethodDecl(
 		"Delete", "r", astgen.StarExpr(astgen.Ident(structName)),
@@ -269,7 +267,7 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 		astgen.Block(deleteBody...),
 	))
 	if wiring.wired {
-		f.AddComment("deleteRemote performs the delete HTTP exchange, treating a 404 as already deleted. Extracted from Delete so the request/response logic is unit-testable without a tfsdk.State.")
+		f.AddComment("deleteRemote sends the delete request. An object that does not exist anymore counts as deleted.")
 		f.AddDecl(wiredDeleteHelperDecl(r, wiring, modelName, structName))
 	}
 
@@ -283,7 +281,7 @@ func generateResourceFile(r ir.ResourceIR, clientImport string) (*ast.File, erro
 	// ImportState method. A scaffolded (unwired) resource's Read always fails
 	// with the honest scaffold diagnostic, so an emitted import could never
 	// succeed — the mandatory post-import refresh errors. Suppress the import
-	// (and its docs section) so the resource stays honest (G39).
+	// (and its docs section) so the resource stays honest.
 	if ResourceImportable(r) {
 		f.AddComment("ImportState imports an existing remote resource into Terraform state.")
 		f.AddDecl(astgen.MethodDecl(
@@ -375,10 +373,7 @@ func registerResourceImports(f *astgen.File, r ir.ResourceIR, wiring resourceWir
 	if wiring.wired {
 		registerWiredResourceImports(f, wiring, clientImport)
 	}
-	if objectSchemaNeedsValidators(r.Schema) {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework/schema/validator", "validator")
-	}
-	for _, imp := range standardValidatorImports(r.Schema) {
+	for _, imp := range schema.UsedSchemaImports(schemaValues) {
 		f.AddImport(imp[0], imp[1])
 	}
 	// Plan modifiers are typed per attribute kind (stringplanmodifier, ...),
@@ -390,27 +385,17 @@ func registerResourceImports(f *astgen.File, r ir.ResourceIR, wiring resourceWir
 	}
 	if ResourceImportable(r) {
 		f.AddImport("github.com/hashicorp/terraform-plugin-framework/path", "path")
-		parsed, err := parseImportIDFormat(r.ImportIDFormat, r.IDAttribute)
-		if err != nil {
+		if _, err := parseImportIDFormat(r.ImportIDFormat, r.IDAttribute); err != nil {
 			return fmt.Errorf("resource %q has invalid import ID format: %w", r.Name, err)
 		}
-		if !parsed.simple {
-			f.AddImports("fmt", "strings")
-		}
-		// Non-string import attributes parse the string ID segment with strconv;
-		// the parse-failure diagnostic is formatted with fmt.Sprintf.
-		if importNeedsParsing(r, parsed.attrs) {
-			f.AddImports("strconv", "fmt")
+		body := astgen.Block(importStateBody(r)...)
+		for _, pkg := range []string{"fmt", "slices", "strconv", "strings"} {
+			if usesPackage(body, pkg) {
+				f.AddImport(pkg, "")
+			}
 		}
 	}
-	needsList, needsSet := blockValidatorPackageImports(r.Schema)
-	if needsList {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/listvalidator", "listvalidator")
-	}
-	if needsSet {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/setvalidator", "setvalidator")
-	}
-	if hasStateUpgrades(r) && stateUpgradeNeedsAttr(r) {
+	if hasStateUpgrades(r) && usesPackage(upgradeStateMethod(r), "attr") {
 		f.AddImport("github.com/hashicorp/terraform-plugin-framework/attr", "attr")
 	}
 	// Configured timeouts emit a plain schema block and model struct, so they
@@ -418,7 +403,7 @@ func registerResourceImports(f *astgen.File, r ir.ResourceIR, wiring resourceWir
 	// wired CRUD body actually wires a timeout (its default is rendered as
 	// "N * time.Minute" etc. and the practitioner's seconds value is converted
 	// with time.Duration); a scaffolded resource keeps its honest scaffold body
-	// and never references time (M-14).
+	// and never references time.
 	if resourceHasTimeouts(r) && resourceTimeoutWiringNeedsTime(r, wiring) {
 		f.AddImport("time", "")
 	}
@@ -427,14 +412,14 @@ func registerResourceImports(f *astgen.File, r ir.ResourceIR, wiring resourceWir
 
 // resourceModelName returns the generated model struct name for a resource.
 func resourceModelName(r ir.ResourceIR) string {
-	return naming.GoTypeName(r.Name) + "ResourceModel"
+	return constructTypeStem(kindResourceFile, r.Name) + "ResourceModel"
 }
 
 // ResourceImportable reports whether the resource emits an ImportState method.
 // Importable alone is not enough: a scaffolded (unwired) resource's Read always
 // fails with the honest scaffold diagnostic, so an emitted import could never
 // succeed — the mandatory post-import refresh errors. A scaffolded resource
-// therefore stays non-importable in both code and docs (G39).
+// therefore stays non-importable in both code and docs.
 func ResourceImportable(r ir.ResourceIR) bool {
 	return r.Importable && planResourceWiring(r).wired
 }
@@ -449,7 +434,7 @@ func ResourceImportable(r ir.ResourceIR) bool {
 // update imports both bytes and net/url.
 func registerWiredResourceImports(f *astgen.File, wiring resourceWiringPlan, clientImport string) {
 	f.AddImport(clientImport, "client")
-	f.AddImports("encoding/json", "fmt", "io", "net/http")
+	f.AddImports("fmt", "net/http")
 	// bytes wraps the encoded payload as the request body reader for JSON
 	// (bytes.NewReader) and XML (bytes.NewReader), and holds the multipart
 	// body buffer (bytes.Buffer). A form-encoded body uses strings.NewReader
@@ -457,20 +442,15 @@ func registerWiredResourceImports(f *astgen.File, wiring resourceWiringPlan, cli
 	if wiring.needsJSONBody || wiring.needsXMLBody || wiring.needsMultipartBody {
 		f.AddImport("bytes", "")
 	}
+	if wiring.needsJSONBody {
+		f.AddImport("encoding/json", "")
+	}
 	if wiring.needsFormBody || wiring.needsURL {
 		f.AddImport("net/url", "")
 	}
-	// multipart/form-data bodies are built with mime/multipart.NewWriter;
-	// a binary formData part reads the upload from a file path via os.Open.
+	// multipart/form-data bodies are built with mime/multipart.NewWriter.
 	if wiring.needsMultipartBody {
 		f.AddImport("mime/multipart", "")
-	}
-	if wiring.needsMultipartFile {
-		f.AddImport("os", "")
-		// filepath.Base derives the upload filename from the configured path
-		// for the multipart Content-Disposition, so the request does not
-		// leak the full local filesystem path as the part filename (A2).
-		f.AddImport("path/filepath", "")
 	}
 	if wiring.needsStrings {
 		f.AddImport("strings", "")
@@ -511,8 +491,10 @@ func resourceTypeName(r ir.ResourceIR) string {
 // attribute was found. If ResourceIR.IDAttribute is empty it falls back to
 // "id".
 type idFieldInfo struct {
-	attr      string
-	wire      string
+	attr string
+	wire string
+	// wirePath is the object that has the property on the wire, if any.
+	wirePath  string
 	field     string
 	primitive ir.PrimitiveType
 	found     bool
@@ -539,119 +521,13 @@ func resourceIDFieldInfo(r ir.ResourceIR) idFieldInfo {
 		return idFieldInfo{
 			attr:      attr,
 			wire:      wire,
+			wirePath:  a.WirePath,
 			field:     naming.GoFieldName(attr),
 			primitive: a.Schema.Type,
 			found:     true,
 		}
 	}
 	return idFieldInfo{}
-}
-
-// idPlaceholder describes the placeholder value used for resource identifiers
-// by the generated stub Create implementation. The HCL literal is used by the
-// generated Terraform tests in tftest.go; the Go literal is used by the
-// generated provider's Create method in resource.go. Keeping them in one
-// table ensures the two generated artifacts never drift.
-type idPlaceholder struct {
-	hcl   string
-	goLit any
-}
-
-var idPlaceholders = map[ir.PrimitiveType]idPlaceholder{
-	ir.TypeString:  {hcl: `"generated"`, goLit: "generated"},
-	ir.TypeInt:     {hcl: "1", goLit: 1},
-	ir.TypeFloat:   {hcl: "1.0", goLit: 1.0},
-	ir.TypeBool:    {hcl: "true", goLit: true},
-	ir.TypeDynamic: {hcl: "null", goLit: nil},
-}
-
-// createIDPlaceholder returns the HCL literal placeholder used for resource
-// identifiers by the generated stub Create implementation. It is the canonical
-// source for id placeholder values so the generated Terraform tests in tftest.go
-// assert exactly the same value the provider produces.
-func createIDPlaceholder(t ir.PrimitiveType) string {
-	p, ok := idPlaceholders[t]
-	if !ok {
-		return idPlaceholders[ir.TypeString].hcl
-	}
-	return p.hcl
-}
-
-// createIDValue returns an ast expression that builds the same placeholder value
-// as createIDPlaceholder for assignment in generated Go code. Unrecognized
-// primitive types return nil so callers can skip identifier assignment.
-func createIDValue(t ir.PrimitiveType) ast.Expr {
-	p, ok := idPlaceholders[t]
-	if !ok || p.goLit == nil {
-		return nil
-	}
-	switch v := p.goLit.(type) {
-	case string:
-		return astgen.Call(astgen.QualExpr("types", "StringValue"), astgen.Lit(v))
-	case int:
-		return astgen.Call(astgen.QualExpr("types", "Int64Value"), astgen.IntLit(v))
-	case float64:
-		return astgen.Call(astgen.QualExpr("types", "Float64Value"), astgen.FloatLit(v))
-	case bool:
-		return astgen.Call(astgen.QualExpr("types", "BoolValue"), astgen.BoolLit(v))
-	}
-	return nil
-}
-
-// createIDInitialization emits a statement that assigns a placeholder id value
-// when the generated Create method would otherwise leave the identifier null.
-// It returns nil when the resource has no recognizable identifier attribute.
-func createIDInitialization(r ir.ResourceIR) ast.Stmt {
-	info := resourceIDFieldInfo(r)
-	if !info.found {
-		return nil
-	}
-	value := createIDValue(info.primitive)
-	if value == nil {
-		return nil
-	}
-	return astgen.If(
-		astgen.Binary(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("plan"), info.field), "IsNull")),
-			token.LOR,
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("plan"), info.field), "IsUnknown")),
-		),
-		astgen.AssignStmt(
-			[]ast.Expr{astgen.Selector(astgen.Ident("plan"), info.field)},
-			[]ast.Expr{value},
-			token.ASSIGN,
-		),
-	)
-}
-
-// updateIDPreservation emits a statement that copies a non-null identifier from
-// state into the plan during updates so Terraform can continue tracking the
-// resource. It returns nil when the resource has no recognizable identifier
-// attribute.
-func updateIDPreservation(r ir.ResourceIR) ast.Stmt {
-	info := resourceIDFieldInfo(r)
-	if !info.found {
-		return nil
-	}
-	return astgen.If(
-		astgen.Binary(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("plan"), info.field), "IsNull")),
-			token.LOR,
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("plan"), info.field), "IsUnknown")),
-		),
-		astgen.If(
-			astgen.Binary(
-				astgen.Unary(token.NOT, astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("state"), info.field), "IsNull"))),
-				token.LAND,
-				astgen.Unary(token.NOT, astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("state"), info.field), "IsUnknown"))),
-			),
-			astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("plan"), info.field)},
-				[]ast.Expr{astgen.Selector(astgen.Ident("state"), info.field)},
-				token.ASSIGN,
-			),
-		),
-	)
 }
 
 // resourceSchemaValues builds the []ast.Expr key/value elements for
@@ -714,28 +590,142 @@ func resourceIdentityAttributeExpr(attr ir.AttributeIR) ast.Expr {
 	return astgen.CompositeLit(attrType, elems...)
 }
 
-// resourceWithUnwiredUpdateRequiresReplace returns a copy of r whose
-// config-settable attributes carry a RequiresReplace plan modifier when the
-// resource is wired for create/read/delete but has no usable Update mapping
-// (either the spec declares none, or the declared one does not resolve). Such
-// a resource can only be created, read, and destroyed: its generated Update
-// body keeps the honest not-wired scaffold error, so without these modifiers
-// Terraform would propose an in-place update that always fails at apply.
-// With them, any configuration change proposes replacement, which the wired
-// Create/Delete pair can execute.
+// resourceWithReplacement returns a copy of r with the plan modifiers that
+// decide between updating and replacing the remote object:
 //
-// The injection is idempotent — attributes that already carry RequiresReplace
-// (a generator.yaml force_new override or transformer-inferred entry) are
-// left untouched — and operates on a deep copy so the provider IR shared with
-// other renderers (docs, generate-config) is not mutated. Read-only
-// (computed-only) attributes are skipped: they are not practitioner inputs,
-// so they cannot be the attribute whose change triggers the replace.
-func resourceWithUnwiredUpdateRequiresReplace(r ir.ResourceIR, wiring resourceWiringPlan) ir.ResourceIR {
-	if !wiring.wired || wiring.update {
+//   - A resource that the API cannot update (its spec has no update operation,
+//     or one that cannot be wired) is replaced by every change. Only its
+//     timeouts can change in place, so all its computed values are stable.
+//   - Otherwise, an attribute that identifies the object forces replacement
+//     when the practitioner sets it: requests with a new value would be about
+//     another object. Its value is stable, and so is an identifier that the API
+//     assigns.
+//   - The version of a write-only value that the update does not accept
+//     replaces the object, because an update could not send the new value.
+//
+// The copy keeps the provider IR that other renderers (docs, generate-config)
+// share unchanged.
+func resourceWithReplacement(r ir.ResourceIR, wiring resourceWiringPlan) ir.ResourceIR {
+	if !wiring.wired {
 		return r
 	}
-	r.Schema = objectSchemaWithRequiresReplace(r.Schema)
+	noUpdate := !wiring.update
+	if noUpdate {
+		r.Schema = objectSchemaWithRequiresReplace(r.Schema)
+	} else {
+		r.Schema.Attributes = versionsWithRequiresReplace(r.Schema.Attributes, wiring.updateOp, nil)
+	}
+	identity := resourceIdentityFields(r)
+	for i := range r.Schema.Attributes {
+		attr := &r.Schema.Attributes[i]
+		if attr.WriteOnly {
+			continue
+		}
+		identifies := identity[naming.GoFieldName(attr.Name)]
+		if identifies && (attr.Required || attr.Optional) {
+			addPlanModifier(attr, ir.PlanModifierTypeRequiresReplace)
+		}
+		if noUpdate || identifies || attr.ForceNew || hasRequiresReplace(attr.PlanModifiers) {
+			keepStableState(attr)
+		}
+	}
 	return r
+}
+
+// addPlanModifier adds a plan modifier to attr, unless it has it already, and
+// leaves the slice it shares with other copies alone.
+func addPlanModifier(attr *ir.AttributeIR, modifier string) {
+	if modifier == ir.PlanModifierTypeRequiresReplace && (attr.ForceNew || hasRequiresReplace(attr.PlanModifiers)) {
+		return
+	}
+	if slices.ContainsFunc(attr.PlanModifiers, func(pm ir.PlanModifierIR) bool { return pm.Type == modifier }) {
+		return
+	}
+	attr.PlanModifiers = append(slices.Clip(attr.PlanModifiers), ir.PlanModifierIR{Type: modifier})
+}
+
+// keepStableState adds the plan modifier that keeps attr's computed values
+// when the object is not replaced.
+func keepStableState(attr *ir.AttributeIR) {
+	switch {
+	case rendersAsNested(*attr) && hasComputed(*attr):
+		addPlanModifier(attr, ir.PlanModifierTypeKeepComputed)
+	case attr.Computed:
+		addPlanModifier(attr, ir.PlanModifierTypeUseStateForUnknown)
+	}
+}
+
+// rendersAsNested reports whether attr becomes an object or a collection of
+// objects.
+func rendersAsNested(attr ir.AttributeIR) bool {
+	s := attr.Schema
+	if schema.IsDynamicAttribute(s) {
+		return false
+	}
+	for s.Collection != nil {
+		s = s.Collection.ElementType
+	}
+	return schema.IsObjectLike(s)
+}
+
+// hasComputed reports whether attr or something in it is computed.
+func hasComputed(attr ir.AttributeIR) bool {
+	s := attr.Schema
+	for s.Collection != nil {
+		s = s.Collection.ElementType
+	}
+	return attr.Computed || slices.ContainsFunc(s.Attributes, hasComputed)
+}
+
+// versionsWithRequiresReplace returns a copy of attrs in which the version of
+// each write-only value that the update operation does not send forces
+// replacement. parent is the path of wire names to attrs.
+func versionsWithRequiresReplace(attrs []ir.AttributeIR, update crudOperationPlan, parent []string) []ir.AttributeIR {
+	out := slices.Clone(attrs)
+	for i := range out {
+		attr := &out[i]
+		if attr.VersionOf != "" {
+			j := slices.IndexFunc(attrs, func(a ir.AttributeIR) bool { return a.Name == attr.VersionOf })
+			if j >= 0 && !update.sends(attrs[j], parent) {
+				addPlanModifier(attr, ir.PlanModifierTypeRequiresReplace)
+			}
+			continue
+		}
+		attr.Schema = schemaWithVersionReplacement(attr.Schema, update, attributeWirePath(*attr, parent))
+	}
+	return out
+}
+
+// schemaWithVersionReplacement is versionsWithRequiresReplace for the schema
+// at path.
+func schemaWithVersionReplacement(s ir.SchemaIR, update crudOperationPlan, path []string) ir.SchemaIR {
+	if s.Collection != nil {
+		c := *s.Collection
+		c.ElementType = schemaWithVersionReplacement(c.ElementType, update, append(slices.Clip(path), "*"))
+		s.Collection = &c
+	} else if len(s.Attributes) > 0 {
+		s.Attributes = versionsWithRequiresReplace(s.Attributes, update, path)
+	}
+	return s
+}
+
+// sends reports whether the operation's request has the value of attr, which
+// is in the object at the path parent of wire names.
+func (op crudOperationPlan) sends(attr ir.AttributeIR, parent []string) bool {
+	if len(parent) == 0 {
+		field := naming.GoFieldName(attr.Name)
+		isField := func(p paramSubstitution) bool { return p.field == field }
+		if slices.ContainsFunc(slices.Concat(op.queryParams, op.headerParams, op.cookieParams, op.formDataParams), isField) {
+			return true
+		}
+	}
+	if !op.hasBody || len(op.formDataParams) > 0 {
+		return false
+	}
+	path := attributeWirePath(attr, parent)
+	return !slices.ContainsFunc(op.bodyOmit, func(omitted []string) bool {
+		return len(omitted) <= len(path) && slices.Equal(omitted, path[:len(omitted)])
+	})
 }
 
 // objectSchemaWithRequiresReplace deep-copies s, adding a RequiresReplace plan
@@ -796,7 +786,7 @@ func resourceSchemaValues(r ir.ResourceIR) []ast.Expr {
 	}
 
 	// A resource whose source operation is deprecated carries a deprecation
-	// message on the schema so practitioners see it in plan output (M-10).
+	// message on the schema so practitioners see it in plan output.
 	if v := litOrOmit(r.DeprecationMessage); v != nil {
 		elems = append(elems, astgen.KeyValue("DeprecationMessage", v))
 	}
@@ -805,7 +795,7 @@ func resourceSchemaValues(r ir.ResourceIR) []ast.Expr {
 		elems = append(elems, astgen.KeyValue("Version", astgen.Call(astgen.Ident("int64"), astgen.IntLit(int(v)))))
 	}
 
-	attrs := r.Schema.Attributes
+	attrs := schema.WithSettableRequirements(r.Schema.Attributes)
 	blocks := r.Schema.Blocks
 
 	if len(attrs) > 0 || len(blocks) > 0 {
@@ -822,7 +812,7 @@ func resourceSchemaValues(r ir.ResourceIR) []ast.Expr {
 		)))
 	}
 
-	if len(blocks) > 0 || resourceHasTimeouts(r) {
+	if len(blocks) > 0 || r.HasTimeoutsBlock() {
 		blockElems := make([]ast.Expr, 0, len(blocks)+1)
 		for _, block := range blocks {
 			blockElems = append(blockElems, astgen.KeyValueExpr(
@@ -832,8 +822,8 @@ func resourceSchemaValues(r ir.ResourceIR) []ast.Expr {
 		}
 		// Configured timeouts emit a plain single nested block of Int64 seconds
 		// attributes so practitioners can override the generator.yaml defaults
-		// per resource with plain numbers (M-14).
-		if resourceHasTimeouts(r) {
+		// per resource with plain numbers.
+		if r.HasTimeoutsBlock() {
 			blockElems = append(blockElems, astgen.KeyValueExpr(
 				astgen.Lit("timeouts"),
 				resourceBlockExpr(resourceTimeoutsBlock(r), ""),
@@ -851,7 +841,7 @@ func resourceSchemaValues(r ir.ResourceIR) []ast.Expr {
 // resourceHasTimeouts reports whether the resource has any configured CRUD
 // timeout. When true, the generated resource emits a timeouts schema block, a
 // *<Name>TimeoutsModel model field, and per-operation context timeout wiring
-// in the wired CRUD methods (M-14).
+// in the wired CRUD methods.
 func resourceHasTimeouts(r ir.ResourceIR) bool {
 	return r.Timeouts != nil && (r.Timeouts.Create != nil || r.Timeouts.Read != nil || r.Timeouts.Update != nil || r.Timeouts.Delete != nil)
 }
@@ -859,7 +849,7 @@ func resourceHasTimeouts(r ir.ResourceIR) bool {
 // resourceTimeoutsModelName returns the name of the generated timeouts model
 // struct for a resource, e.g. "WorkspaceTimeoutsModel".
 func resourceTimeoutsModelName(r ir.ResourceIR) string {
-	return naming.GoTypeName(r.Name) + "TimeoutsModel"
+	return constructTypeStem(kindResourceFile, r.Name) + "TimeoutsModel"
 }
 
 // resourceConfiguredTimeoutOps returns the resource's configured timeout
@@ -938,7 +928,7 @@ func resourceAttributeExprWithPath(attr ir.AttributeIR, parentPath string) ast.E
 		// A nested attribute that cannot be represented (e.g. a nested
 		// collection) is dropped by the nested map builder; a top-level
 		// attribute should never be nil because the framework expr falls back
-		// to DynamicAttribute (G2).
+		// to DynamicAttribute.
 		if parentPath == "" {
 			panic(fmt.Sprintf("unsupported resource attribute %q: schema has no recognizable type or nested shape", path))
 		}
@@ -969,8 +959,8 @@ func frameworkResourceAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Ex
 
 	// Union types (oneOf/anyOf): a discriminated union renders via the
 	// dynamic-union strategy as a SingleNestedAttribute merging all variant
-	// fields plus the discriminator attribute, with a DiscriminatorValidator
-	// (D2); any other union falls back to DynamicAttribute because the
+	// fields plus the discriminator attribute, with a DiscriminatorValidator;
+	// any other union falls back to DynamicAttribute because the
 	// plugin-framework resource schema has no first-class union attribute. When
 	// a schema has both Type and Union set, the primitive Type branch wins.
 	if s.Union != nil {
@@ -995,15 +985,17 @@ func frameworkResourceAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Ex
 		return astgen.CompositeLit(astgen.QualExpr("schema", "SingleNestedAttribute"), d...)
 	}
 
-	// Unrepresentable shapes (e.g. a nested collection such as a List of Map of
-	// Dynamic) cannot map to a framework attribute. At the top level a
-	// DynamicAttribute is valid and honest; nested inside a collection it would
-	// be rejected by the framework, so the nested map builder drops it (G2).
-	if strings.Contains(attrPath, ".") {
+	// Other shapes become a DynamicAttribute, which is valid at the top level
+	// and in objects. The framework rejects it inside a collection, so the
+	// nested map builder drops it there and droppedAttributes reports it.
+	if insideCollection(attrPath) {
 		return nil
 	}
 	return dynamicResourceAttributeExpr(attr)
 }
+
+// collectionPathSuffix marks the elements of a collection in an attribute path.
+const collectionPathSuffix = ".*"
 
 // dynamicResourceAttributeExpr renders a DynamicAttribute, carrying any plan
 // modifiers (typed dynamicplanmodifier) the attribute declares. All
@@ -1011,22 +1003,23 @@ func frameworkResourceAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Ex
 // unwired-update RequiresReplace injection apply uniformly.
 func dynamicResourceAttributeExpr(attr ir.AttributeIR) ast.Expr {
 	d := resourceAttributeValues(attr, nil)
+	d = schema.AddValidators(d, attr, "Dynamic")
 	d = schema.AddPlanModifiers(d, attr, "Dynamic")
 	return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), d...)
 }
 
 // resourceCollectionAttributeExpr maps a collection-typed attribute to its
 // framework attribute, or nil when the shape falls through to the
-// primitive/union/unrepresentable handling below (G12).
+// primitive/union/unrepresentable handling below.
 func resourceCollectionAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Expr {
 	elem := schema.DynamicUnionElement(attr.Schema.Collection.ElementType)
 	// A collection whose element is directly dynamic/null cannot be represented
 	// as a typed framework collection (List{ElementType: DynamicType} is
 	// rejected). At the top level it degrades to DynamicAttribute; nested, it is
 	// dropped (nil) so the enclosing collection's ContainsNestedDynamic check
-	// can promote the ancestor (G12).
+	// can promote the ancestor.
 	if elem.Type == ir.TypeDynamic || elem.Type == ir.TypeNull {
-		if strings.Contains(attrPath, ".") {
+		if insideCollection(attrPath) {
 			return nil
 		}
 		return dynamicResourceAttributeExpr(attr)
@@ -1057,9 +1050,9 @@ func resourceCollectionAttributeExpr(attr ir.AttributeIR, attrPath string) ast.E
 // resourceListElementAttributeExpr maps a List/Set element to its framework
 // attribute (List*Attribute or Set*Attribute).
 func resourceListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attrPath, kind string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := resourceAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		d = schema.AddValidators(d, attr, kind)
 		d = schema.AddPlanModifiers(d, attr, kind)
@@ -1067,28 +1060,33 @@ func resourceListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, att
 	}
 	if schema.IsObjectLike(elem) {
 		d := resourceAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("NestedObject", astgen.CompositeLit(
-				astgen.QualExpr("schema", "NestedAttributeObject"),
-				astgen.KeyValue("Attributes", nestedResourceAttributesMapFromSchema(elem, attrPath)),
-			)),
+			resourceNestedObject(attr, elem, attrPath),
 		})
-		// The validators kind stays "Object" (element-level validators live on
-		// the nested attributes), but plan modifiers are typed by the
-		// attribute's own collection kind: a ListNestedAttribute takes
-		// []planmodifier.List, a SetNestedAttribute []planmodifier.Set.
-		d = schema.AddValidators(d, attr, "Object")
+		// Validators and plan modifiers are typed by the attribute's own
+		// collection kind: a ListNestedAttribute takes []validator.List and
+		// []planmodifier.List, a SetNestedAttribute the Set types.
+		d = schema.AddValidators(d, attr, kind)
 		d = schema.AddPlanModifiers(d, attr, kind)
 		return astgen.CompositeLit(astgen.QualExpr("schema", kind+"NestedAttribute"), d...)
 	}
 	return nil
 }
 
+// resourceNestedObject returns the NestedObject field for the elements of the
+// collection attr, which are objects of schema elem.
+func resourceNestedObject(attr ir.AttributeIR, elem ir.SchemaIR, attrPath string) ast.Expr {
+	fields := schema.AddNestedObjectValidators([]ast.Expr{
+		astgen.KeyValue("Attributes", nestedResourceAttributesMapFromSchema(elem, attrPath+collectionPathSuffix)),
+	}, attr)
+	return astgen.KeyValue("NestedObject", astgen.CompositeLit(astgen.QualExpr("schema", "NestedAttributeObject"), fields...))
+}
+
 // resourceMapElementAttributeExpr maps a Map element to its framework
 // attribute (MapAttribute or MapNestedAttribute).
 func resourceMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attrPath string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := resourceAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		d = schema.AddValidators(d, attr, "Map")
 		d = schema.AddPlanModifiers(d, attr, "Map")
@@ -1096,15 +1094,9 @@ func resourceMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attr
 	}
 	if schema.IsObjectLike(elem) {
 		d := resourceAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("NestedObject", astgen.CompositeLit(
-				astgen.QualExpr("schema", "NestedAttributeObject"),
-				astgen.KeyValue("Attributes", nestedResourceAttributesMapFromSchema(elem, attrPath)),
-			)),
+			resourceNestedObject(attr, elem, attrPath),
 		})
-		// Plan modifiers on a MapNestedAttribute are typed []planmodifier.Map,
-		// so the kind follows the attribute's collection kind, not its
-		// object-like element.
-		d = schema.AddValidators(d, attr, "Object")
+		d = schema.AddValidators(d, attr, "Map")
 		d = schema.AddPlanModifiers(d, attr, "Map")
 		return astgen.CompositeLit(astgen.QualExpr("schema", "MapNestedAttribute"), d...)
 	}
@@ -1136,10 +1128,9 @@ func resourcePrimitiveAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Ex
 		d = schema.AddPlanModifiers(d, attr, "Bool")
 		return astgen.CompositeLit(astgen.QualExpr("schema", "BoolAttribute"), d...)
 	case ir.TypeDynamic:
-		// A DynamicAttribute is only valid at the top level; nested inside a
-		// collection it is rejected by the framework, so the nested map
-		// builder drops it (G12).
-		if strings.Contains(attrPath, ".") {
+		// The framework rejects a DynamicAttribute inside a collection, so the
+		// nested map builder drops it there.
+		if insideCollection(attrPath) {
 			return nil
 		}
 		return dynamicResourceAttributeExpr(attr)
@@ -1153,6 +1144,9 @@ func resourcePrimitiveAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Ex
 func resourceBlockExpr(block ir.BlockIR, parentPath string) ast.Expr {
 	var kind string
 	path := fullAttrPath(parentPath, block.Name)
+	if block.NestingMode != ir.NestingSingle {
+		path += collectionPathSuffix
+	}
 	attrs := nestedResourceAttributesMap(block.Schema, path)
 
 	var elems []ast.Expr
@@ -1202,7 +1196,7 @@ func resourceBlockExpr(block ir.BlockIR, parentPath string) ast.Expr {
 // a block's MinItems/MaxItems cardinality constraints. pkg is the validator
 // package path segment ("listvalidator" or "setvalidator"), chosen by the
 // caller based on the block's NestingMode. The second parameter is unused
-// (L-53: the prior doc described a `kind` parameter that was removed from the
+// (the prior doc described a `kind` parameter that was removed from the
 // signature).
 func blockSizeValidatorExprs(block ir.BlockIR, _, pkg string) []ast.Expr {
 	if block.MinItems == nil && block.MaxItems == nil {
@@ -1227,7 +1221,7 @@ func blockSizeValidatorExprs(block ir.BlockIR, _, pkg string) []ast.Expr {
 // resourceAttributeValues builds the common field dictionary for a resource attribute.
 func resourceAttributeValues(attr ir.AttributeIR, extra []ast.Expr) []ast.Expr {
 	// Resolve a Required+Computed conflict before emitting flags so the render
-	// never produces a framework-invalid schema (N-25).
+	// never produces a framework-invalid schema.
 	attr = normalizeAttributeFlags(attr)
 
 	elems := []ast.Expr{}
@@ -1265,12 +1259,12 @@ func resourceAttributeValues(attr ir.AttributeIR, extra []ast.Expr) []ast.Expr {
 // object schema. parentPath is the dotted path of the enclosing attribute or block.
 func nestedResourceAttributesMap(s ir.ObjectSchemaIR, parentPath string) ast.Expr {
 	elems := make([]ast.Expr, 0, len(s.Attributes))
-	for _, attr := range s.Attributes {
+	for _, attr := range schema.WithSettableRequirements(s.Attributes) {
 		expr := resourceAttributeExprWithPath(attr, parentPath)
 		if expr == nil {
 			// Nested attribute is unrepresentable (e.g. a nested collection);
 			// drop it from the schema rather than emitting a framework-invalid
-			// DynamicAttribute inside a collection (G2).
+			// DynamicAttribute inside a collection.
 			continue
 		}
 		elems = append(elems, astgen.KeyValueExpr(

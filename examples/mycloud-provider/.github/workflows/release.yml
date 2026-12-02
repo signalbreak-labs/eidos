@@ -1,8 +1,7 @@
 # Generated release workflow for terraform-provider-mycloud.
-# Configure GPG_PRIVATE_KEY and GPG_PASSPHRASE repository secrets before cutting
-# a signed release. To disable signed checksums, set SignRelease to false when
-# generating this workflow and also remove (or comment out) the signs: block in
-# .goreleaser.yml.
+# Set the GPG_PRIVATE_KEY and GPG_PASSPHRASE repository secrets before releasing.
+# To release without signed checksums, set sign_release to false in
+# generator.yaml and generate this file and .goreleaser.yml again.
 
 name: Release
 
@@ -20,28 +19,48 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Import GPG key
         id: import_gpg
-        uses: crazy-max/ghaction-import-gpg@v6
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          home="$(gpgconf --list-dirs homedir)"
+          mkdir -p -m 700 "$home"
+          echo allow-preset-passphrase >> "$home/gpg-agent.conf"
+          gpgconf --kill gpg-agent
+          case "$GPG_PRIVATE_KEY" in
+            -----BEGIN*) printf '%s\n' "$GPG_PRIVATE_KEY" ;;
+            *) printf '%s' "$GPG_PRIVATE_KEY" | base64 --decode ;;
+          esac | gpg --batch --import
+          fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" && !n++ { print $10 }')"
+          if [ -n "$GPG_PASSPHRASE" ]; then
+            gpg --batch --with-colons --with-keygrip --list-secret-keys "$fingerprint" |
+              awk -F: '$1 == "grp" { print $10 }' |
+              while read -r keygrip; do
+                printf '%s' "$GPG_PASSPHRASE" |
+                  "$(gpgconf --list-dirs libexecdir)/gpg-preset-passphrase" --preset "$keygrip"
+              done
+          fi
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
         with:
-          version: "~> v2"
+          version: v2.17.0
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}

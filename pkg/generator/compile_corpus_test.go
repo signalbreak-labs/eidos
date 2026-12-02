@@ -11,18 +11,19 @@ import (
 
 	"github.com/signalbreak-labs/eidos/pkg/api"
 	"github.com/signalbreak-labs/eidos/pkg/generator"
+	"github.com/signalbreak-labs/eidos/pkg/pipeline"
 )
 
-// TestGoldenFiles_Compile is the per-spec compile corpus (REMAINING_GAPS §6): it
-// generates a full provider module from every reference spec in test/specs and
-// compiles it with `go test -run '^$' ./...`, which builds every package's test
-// binary without running any tests. The golden snapshot test only checks the
-// planned file list and scaffold markers; this test catches generation that
-// produces non-compiling Go on real-world spec shapes, and is the safety net
-// for any change (such as CRUD-inference grouping) that alters which resources
-// are produced and wired. `go build ./...` alone would not compile the emitted
+// TestGoldenFiles_Compile is the per-spec compile corpus: it generates a full
+// provider module from every reference spec in test/specs and compiles it with
+// `go test -run '^$' ./...`, which builds every package's test binary without
+// running any tests. The golden snapshot test only checks the planned file list
+// and scaffold markers; this test catches generation that produces
+// non-compiling Go on real-world spec shapes, and is the safety net for any
+// change (such as CRUD-inference grouping) that alters which resources are
+// produced and wired. `go build ./...` alone would not compile the emitted
 // *_test.go files (coverage, client, provider, mapper, acceptance), so the
-// test-compile form is used to keep those honest too (M-13). It is skipped in
+// test-compile form is used to keep those honest too. It is skipped in
 // -short mode because it runs go mod tidy + go test per spec.
 func TestGoldenFiles_Compile(t *testing.T) {
 	if testing.Short() {
@@ -36,7 +37,7 @@ func TestGoldenFiles_Compile(t *testing.T) {
 				t.Fatalf("read spec %s: %v", tc.spec, err)
 			}
 
-			resp := api.ValidateContextWithName(context.Background(), data, tc.spec, "")
+			resp := api.ValidateSpec(context.Background(), pipeline.Source{Data: data, Name: tc.spec}, nil)
 			if !resp.Valid {
 				t.Fatalf("spec %s produced invalid diagnostics", tc.spec)
 			}
@@ -45,16 +46,19 @@ func TestGoldenFiles_Compile(t *testing.T) {
 			}
 
 			tmp := t.TempDir()
+			opts := generator.DefaultCollectOptions()
+			opts.IncludeTerraformTests = true
 			if _, err := generator.Run(resp.IRPreview, generator.Options{
 				Mode:           generator.ModeWrite,
 				OutputDir:      tmp,
-				CollectOptions: generator.DefaultCollectOptions(),
+				CollectOptions: opts,
 			}); err != nil {
 				t.Fatalf("generator.Run write for %s: %v", tc.name, err)
 			}
+			addTerraformRunner(t, tmp)
 
 			// Guard against the test-compile step passing vacuously: the corpus
-			// must actually emit *_test.go files for the M-13 check to mean
+			// must actually emit *_test.go files for the check to mean
 			// anything. A future change that stops emitting them fails here.
 			// filepath.Glob has no ** recursion, so walk the tree.
 			testFileCount := 0
@@ -82,14 +86,14 @@ func TestGoldenFiles_Compile(t *testing.T) {
 				t.Fatalf("go mod tidy for %s failed: %v\n%s", tc.name, err, out)
 			}
 
-			// `go test -run '^$'` compiles every package's test binary (including
-			// the emitted *_test.go files) and runs no tests. This is the check
-			// `go build ./...` cannot provide: test files are only compiled by
-			// go test / go vet (M-13).
-			compile := exec.CommandContext(ctx, "go", "test", "-run", "^$", "./...")
+			// `go test` compiles every package's test binary (including the
+			// emitted *_test.go files), which `go build ./...` does not. It only
+			// runs the tests of addTerraformRunner: the generated configurations
+			// and acceptance tests have to work for every reference spec.
+			compile := exec.CommandContext(ctx, "go", "test", "-run", "^TestBehavior_(AcceptanceTests|Examples|TerraformTests)$", "./...")
 			compile.Dir = tmp
 			if out, err := compile.CombinedOutput(); err != nil {
-				t.Fatalf("go test -run '^$' ./... for %s failed: %v\n%s", tc.name, err, out)
+				t.Fatalf("go test for %s failed: %v\n%s", tc.name, err, out)
 			}
 		})
 	}

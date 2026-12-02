@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"path"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
@@ -19,7 +18,7 @@ import (
 // block has a NestingMode the generator does not recognize. Data source blocks
 // fail closed — like action blocks (ErrUnknownActionBlockNesting) — rather
 // than silently degrading to SingleNestedBlock, so an unexpected IR shape is
-// surfaced instead of producing a wrong schema (L-32).
+// surfaced instead of producing a wrong schema.
 var ErrUnknownDatasourceBlockNesting = errors.New("unknown data source block nesting mode")
 
 // DataSourceFile returns the generated internal/provider/data_source_<name>.go
@@ -27,7 +26,7 @@ var ErrUnknownDatasourceBlockNesting = errors.New("unknown data source block nes
 // DataSourceIR. clientImport is the import path of the generated internal/client
 // package, used when the data source Read is wired to the API client.
 func DataSourceFile(ds ir.DataSourceIR, clientImport string) File {
-	relPath := path.Join("internal", "provider", fmt.Sprintf("data_source_%s.go", naming.SnakeCase(ds.Name)))
+	relPath := constructGoPath(kindDataSourceFile, ds.Name, "")
 	file, err := renderEntitySafely(func() (*ast.File, error) {
 		return generateDataSourceFile(ds, clientImport), nil
 	})
@@ -120,13 +119,7 @@ func generateDataSourceFile(ds ir.DataSourceIR, clientImport string) *ast.File {
 			modelFieldTags(attr),
 		))
 	}
-	for _, block := range ds.Schema.Blocks {
-		modelFields = append(modelFields, astgen.Field(
-			naming.GoFieldName(block.Name),
-			blockModelFieldType(block),
-			fmt.Sprintf("tfsdk:%q", block.Name),
-		))
-	}
+	modelFields = append(modelFields, blockModelFields(ds.Schema.Blocks)...)
 	f.AddDecl(astgen.TypeDecl(modelName, astgen.StructType(modelFields...)))
 
 	// New constructor.
@@ -212,45 +205,25 @@ func generateDataSourceFile(ds ir.DataSourceIR, clientImport string) *ast.File {
 		f.AddImport("github.com/hashicorp/terraform-plugin-framework/types", "types")
 	}
 	if wiring.wired {
-		// Wired Read bodies build and send HTTP requests through the generated
-		// client and decode JSON responses. Data source reads have no request
-		// body. A list data source fetches pages via client.ListAllPages
-		// (url.Values) and decodes each page with a json.Decoder + UseNumber
-		// (so numeric item fields map to Int64/Number attributes, not float64),
-		// importing bytes for bytes.NewReader; a single-object read decodes one
-		// body with io.EOF handling, so it imports io instead. The two paths are
-		// mutually exclusive, so bytes and io are never imported together.
 		f.AddImport(clientImport, "client")
-		f.AddImports("encoding/json", "fmt", "net/http")
+		f.AddImports("fmt", "net/http")
 		if wiring.list {
-			f.AddImport("bytes", "")
-		} else {
-			f.AddImport("io", "")
+			// The pages are decoded here. Other responses are decoded by
+			// decodeResponse.
+			f.AddImports("bytes", "encoding/json")
 		}
-		if wiring.needsURL {
+		if wiring.needsURL() {
 			f.AddImport("net/url", "")
 		}
-		if wiring.needsStrings {
+		if len(wiring.read.subs) > 0 {
 			f.AddImport("strings", "")
 		}
-		if wiring.needsStrconv {
+		if wiring.read.needsStrconv() {
 			f.AddImport("strconv", "")
 		}
 	}
-	// Data source attributes emit per-attribute validators only for a
-	// discriminated union (the DiscriminatorValidator, D2); otherwise the
-	// schema/validator package is only referenced by block size validators
-	// ([]validator.List/Set). Gate the import on those conditions to avoid
-	// "imported and not used".
-	if objectSchemaNeedsBlockSizeValidators(ds.Schema) || schema.ObjectSchemaHasDiscriminatedUnion(ds.Schema) {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework/schema/validator", "validator")
-	}
-	needsList, needsSet := blockValidatorPackageImports(ds.Schema)
-	if needsList {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/listvalidator", "listvalidator")
-	}
-	if needsSet {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/setvalidator", "setvalidator")
+	for _, imp := range schema.UsedSchemaImports(schemaValues) {
+		f.AddImport(imp[0], imp[1])
 	}
 
 	return f.AST()
@@ -268,13 +241,13 @@ func dataSourceReadPlan(ds ir.DataSourceIR, wiring dataSourceWiringPlan, modelNa
 		return readBody, "", nil
 	}
 	if wiring.list {
-		return wiredListDataSourceReadBody(modelName),
+		return wiredListDataSourceReadBody(ds, wiring.read.crudOperationPlan, modelName),
 			"readListRemote performs the paginated read HTTP exchange and decodes the response array into config. Extracted from Read so the request/response logic is unit-testable without a tfsdk.Config.",
-			wiredListDataSourceReadHelperDecl(ds, wiring.read, modelName, structName)
+			wiredListDataSourceReadHelperDecl(ds, wiring.read.crudOperationPlan, modelName, structName)
 	}
-	return wiredDataSourceReadBody(wiring.read, modelName),
+	return wiredDataSourceReadBody(wiring.read.crudOperationPlan, modelName),
 		"readRemote performs the read HTTP exchange and decodes the response into config. Extracted from Read so the request/response logic is unit-testable without a tfsdk.Config.",
-		wiredDataSourceReadHelperDecl(ds, wiring.read, modelName, structName)
+		wiredDataSourceReadHelperDecl(ds, wiring.read.crudOperationPlan, modelName, structName)
 }
 
 // scaffoldDataSourceReadBody returns the honest scaffold Read body used when the
@@ -321,7 +294,7 @@ func dataSourceSchemaValues(ds ir.DataSourceIR) []ast.Expr {
 	}
 
 	// A data source whose source operation is deprecated carries a deprecation
-	// message on the schema so practitioners see it in plan output (M-10).
+	// message on the schema so practitioners see it in plan output.
 	if v := litOrOmit(ds.DeprecationMessage); v != nil {
 		elems = append(elems, astgen.KeyValue("DeprecationMessage", v))
 	}
@@ -378,7 +351,7 @@ func datasourceAttributeExprWithPath(attr ir.AttributeIR, parentPath string) ast
 		// A nested attribute that cannot be represented (e.g. a nested
 		// collection) is dropped by the nested map builder; a top-level
 		// attribute should never be nil because the framework expr falls back
-		// to DynamicAttribute (G2).
+		// to DynamicAttribute.
 		if parentPath == "" {
 			panic(fmt.Sprintf("unsupported data source attribute %q: schema has no recognizable type or nested shape", attrPath))
 		}
@@ -409,8 +382,8 @@ func dataSourceFrameworkAttributeExpr(attr ir.AttributeIR, attrPath string) ast.
 
 	// Union types (oneOf/anyOf): a discriminated union renders via the
 	// dynamic-union strategy as a SingleNestedAttribute merging all variant
-	// fields plus the discriminator attribute, with a DiscriminatorValidator
-	// (D2); any other union falls back to DynamicAttribute because the
+	// fields plus the discriminator attribute, with a DiscriminatorValidator;
+	// any other union falls back to DynamicAttribute because the
 	// plugin-framework datasource schema has no first-class union attribute.
 	// When a schema has both Type and Union set, the primitive Type branch wins.
 	if s.Union != nil {
@@ -433,10 +406,10 @@ func dataSourceFrameworkAttributeExpr(attr ir.AttributeIR, attrPath string) ast.
 	}
 
 	// Unrepresentable shapes (e.g. a nested collection such as a List of Map of
-	// Dynamic) cannot map to a framework attribute. At the top level a
-	// DynamicAttribute is valid and honest; nested inside a collection it would
-	// be rejected by the framework, so the nested map builder drops it (G2).
-	if strings.Contains(attrPath, ".") {
+	// Dynamic) cannot map to a framework attribute. A
+	// DynamicAttribute is valid and honest, but inside a collection it would
+	// be rejected by the framework, so the nested map builder drops it.
+	if insideCollection(attrPath) {
 		return nil
 	}
 	return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), datasourceAttributeValues(attr, nil)...)
@@ -444,14 +417,14 @@ func dataSourceFrameworkAttributeExpr(attr ir.AttributeIR, attrPath string) ast.
 
 // dataSourceCollectionAttributeExpr maps a collection-typed attribute to its
 // framework attribute, or nil when the shape falls through to the
-// primitive/union/unrepresentable handling below (G12).
+// primitive/union/unrepresentable handling below.
 func dataSourceCollectionAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Expr {
 	elem := schema.DynamicUnionElement(attr.Schema.Collection.ElementType)
 	// A collection whose element is dynamic/null cannot be represented as a
 	// framework collection (List{ElementType: DynamicType} is rejected by the
-	// framework); treat it as an unrepresentable shape (G12).
+	// framework); treat it as an unrepresentable shape.
 	if elem.Type == ir.TypeDynamic || elem.Type == ir.TypeNull {
-		if strings.Contains(attrPath, ".") {
+		if insideCollection(attrPath) {
 			return nil
 		}
 		return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), datasourceAttributeValues(attr, nil)...)
@@ -482,9 +455,9 @@ func dataSourceCollectionAttributeExpr(attr ir.AttributeIR, attrPath string) ast
 // dataSourceListElementAttributeExpr maps a List/Set element to its framework
 // attribute (List*Attribute or Set*Attribute).
 func dataSourceListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attrPath, kind string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := datasourceAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("schema", kind+"Attribute"), d...)
 	}
@@ -492,7 +465,7 @@ func dataSourceListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, a
 		d := datasourceAttributeValues(attr, []ast.Expr{
 			astgen.KeyValue("NestedObject", astgen.CompositeLit(
 				astgen.QualExpr("schema", "NestedAttributeObject"),
-				astgen.KeyValue("Attributes", dataSourceNestedAttributesMapFromSchema(elem, attrPath)),
+				astgen.KeyValue("Attributes", dataSourceNestedAttributesMapFromSchema(elem, elementPath(attrPath))),
 			)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("schema", kind+"NestedAttribute"), d...)
@@ -503,9 +476,9 @@ func dataSourceListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, a
 // dataSourceMapElementAttributeExpr maps a Map element to its framework
 // attribute (MapAttribute or MapNestedAttribute).
 func dataSourceMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attrPath string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := datasourceAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("schema", "MapAttribute"), d...)
 	}
@@ -513,7 +486,7 @@ func dataSourceMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, at
 		d := datasourceAttributeValues(attr, []ast.Expr{
 			astgen.KeyValue("NestedObject", astgen.CompositeLit(
 				astgen.QualExpr("schema", "NestedAttributeObject"),
-				astgen.KeyValue("Attributes", dataSourceNestedAttributesMapFromSchema(elem, attrPath)),
+				astgen.KeyValue("Attributes", dataSourceNestedAttributesMapFromSchema(elem, elementPath(attrPath))),
 			)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("schema", "MapNestedAttribute"), d...)
@@ -534,10 +507,10 @@ func dataSourcePrimitiveAttributeExpr(attr ir.AttributeIR, attrPath string) ast.
 	case ir.TypeBool:
 		return astgen.CompositeLit(astgen.QualExpr("schema", "BoolAttribute"), datasourceAttributeValues(attr, nil)...)
 	case ir.TypeDynamic, ir.TypeNull:
-		// A Dynamic/Null attribute is only valid at the top level; nested inside a
+		// A Dynamic/Null attribute is valid in objects, but inside a
 		// collection it is rejected by the framework, so the nested map builder
-		// drops it (G12, M-13).
-		if strings.Contains(attrPath, ".") {
+		// drops it.
+		if insideCollection(attrPath) {
 			return nil
 		}
 		return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), datasourceAttributeValues(attr, nil)...)
@@ -545,13 +518,35 @@ func dataSourcePrimitiveAttributeExpr(attr ir.AttributeIR, attrPath string) ast.
 	return nil
 }
 
+// blockModelFields returns the model fields of blocks. A model has to have them,
+// since the framework reads the whole configuration into it.
+func blockModelFields(blocks []ir.BlockIR) []*ast.Field {
+	fields := make([]*ast.Field, 0, len(blocks))
+	for _, block := range blocks {
+		fields = append(fields, astgen.Field(
+			naming.GoFieldName(block.Name),
+			blockModelFieldType(block),
+			fmt.Sprintf("tfsdk:%q", block.Name),
+		))
+	}
+	return fields
+}
+
+// blockAttributesPath returns the path of the attributes of a block.
+func blockAttributesPath(parentPath string, block ir.BlockIR) string {
+	path := fullAttrPath(parentPath, block.Name)
+	if block.NestingMode == ir.NestingSingle {
+		return path
+	}
+	return elementPath(path)
+}
+
 // datasourceBlockExpr returns an ast expression for a datasource/schema Block.
 // parentPath is the dotted path of the enclosing attribute and is propagated to
 // the block's nested attribute maps so panics can report the full dotted location.
 func datasourceBlockExpr(block ir.BlockIR, parentPath string) ast.Expr {
 	var kind string
-	attrPath := fullAttrPath(parentPath, block.Name)
-	attrs := dataSourceNestedAttributesMap(block.Schema, attrPath)
+	attrs := dataSourceNestedAttributesMap(block.Schema, blockAttributesPath(parentPath, block))
 
 	var elems []ast.Expr
 	switch block.NestingMode {
@@ -601,7 +596,7 @@ func datasourceBlockExpr(block ir.BlockIR, parentPath string) ast.Expr {
 // Required/Optional/Computed flag is set.
 func datasourceAttributeValues(attr ir.AttributeIR, extra []ast.Expr) []ast.Expr {
 	// Resolve a Required+Computed conflict before emitting flags so the render
-	// never produces a framework-invalid schema (N-25).
+	// never produces a framework-invalid schema.
 	attr = normalizeAttributeFlags(attr)
 
 	elems := []ast.Expr{}
@@ -650,7 +645,7 @@ func dataSourceNestedAttributesMap(s ir.ObjectSchemaIR, parentPath string) ast.E
 		if expr == nil {
 			// Nested attribute is unrepresentable (e.g. a nested collection);
 			// drop it from the schema rather than emitting a framework-invalid
-			// DynamicAttribute inside a collection (G2).
+			// DynamicAttribute inside a collection.
 			continue
 		}
 		elems = append(elems, astgen.KeyValueExpr(
@@ -670,9 +665,7 @@ func dataSourceNestedAttributesMap(s ir.ObjectSchemaIR, parentPath string) ast.E
 //
 // Blocks nested inside object-typed attributes are dropped: the Terraform
 // plugin-framework NestedAttributeObject type only supports Attributes, not
-// Blocks (M-14). This is a known limitation; see PROJECT_DESIGN.md and
-// CLAUDE.md "Current limitations". A spec that declares blocks under an object
-// attribute will not round-trip those blocks into the generated data source.
+// Blocks. Specs do not lead to such blocks.
 func dataSourceNestedAttributesMapFromSchema(s ir.SchemaIR, parentPath string) ast.Expr {
 	return dataSourceNestedAttributesMap(ir.ObjectSchemaIR{Attributes: s.Attributes}, parentPath)
 }

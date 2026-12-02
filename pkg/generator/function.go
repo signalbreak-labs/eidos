@@ -1,14 +1,11 @@
 package generator
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
-	"path"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
-	"github.com/signalbreak-labs/eidos/pkg/generator/internal/naming"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
@@ -16,10 +13,10 @@ import (
 // for a Terraform plugin-framework provider-defined function built from the
 // supplied FunctionIR. Like every other entity file, it routes AST construction
 // through renderEntitySafely, converting a render panic into an ErrorFile rather
-// than letting it crash the whole eidos generate run (N-23) — the documented
+// than letting it crash the whole eidos generate run — the documented
 // contract in harness.go applies to functions too.
 func FunctionFile(fn ir.FunctionIR) File {
-	relPath := path.Join("internal", "provider", fmt.Sprintf("function_%s.go", naming.SnakeCase(fn.Name)))
+	relPath := constructGoPath(kindFunctionFile, fn.Name, "")
 	file, err := renderEntitySafely(func() (*ast.File, error) {
 		return generateFunctionFile(fn), nil
 	})
@@ -52,7 +49,7 @@ func generateFunctionFile(fn ir.FunctionIR) *ast.File {
 	// function.StringParameter/Int64Return/etc. directly and never touch
 	// types. A function whose parameters and return are all primitive must
 	// not import types, or the import is unused and the generated provider
-	// does not compile (the §6 latent unused-import bug).
+	// does not compile.
 	if functionNeedsTypesImport(fn) {
 		f.AddImport("github.com/hashicorp/terraform-plugin-framework/types", "types")
 	}
@@ -116,7 +113,9 @@ func generateFunctionFile(fn ir.FunctionIR) *ast.File {
 		)),
 	))
 
-	// Run method.
+	// Run method. It cannot call the API like the methods of other constructs:
+	// see functionUnwiredReason. The framework also gives functions no
+	// Configure method to get the API client from.
 	f.AddComment("Run executes the function logic.")
 	f.AddDecl(astgen.MethodDecl(
 		"Run", "f", astgen.StarExpr(astgen.Ident(structName)),
@@ -131,7 +130,7 @@ func generateFunctionFile(fn ir.FunctionIR) *ast.File {
 				[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "Error")},
 				[]ast.Expr{astgen.Call(
 					astgen.QualExpr("function", "NewFuncError"),
-					astgen.Lit("Run is not wired to a remote API endpoint."),
+					astgen.Lit("Run is not wired to a remote API endpoint. "+functionUnwiredReason+"."),
 				)},
 				token.ASSIGN,
 			),
@@ -144,7 +143,7 @@ func generateFunctionFile(fn ir.FunctionIR) *ast.File {
 // functionName returns the Terraform function name. It prefers
 // FunctionIR.TypeName and falls back to a snake_cased FunctionIR.Name (via
 // typeNameFallback) so a camelCase operation-derived name produces a valid
-// Terraform function name rather than failing framework validation (M-19).
+// Terraform function name rather than failing framework validation.
 func functionName(fn ir.FunctionIR) string {
 	if strings.TrimSpace(fn.TypeName) != "" {
 		return strings.TrimSpace(fn.TypeName)
@@ -178,8 +177,7 @@ func functionNeedsAttrImport(fn ir.FunctionIR) bool {
 // primitive parameters/returns render as function.StringParameter/
 // Int64Return/etc. and never touch types. The gate is therefore whether any
 // argument or the return is a collection or object, matching the exact render
-// decision so a primitive-only function does not import types unused (the §6
-// latent unused-import bug).
+// decision so a primitive-only function does not import types unused.
 func functionNeedsTypesImport(fn ir.FunctionIR) bool {
 	for _, arg := range fn.Arguments {
 		if functionSchemaReferencesTypes(arg.Schema) {
@@ -256,14 +254,21 @@ func functionParameterForSchema(name string, s ir.SchemaIR, description, markdow
 	elems := []ast.Expr{
 		astgen.KeyValue("Name", astgen.Lit(name)),
 	}
+	// Unlike attributes, function parameters have no deprecation message.
+	if deprecationMessage != "" {
+		if description != "" {
+			description += " "
+		}
+		description += deprecationMessage
+		if markdownDescription != "" {
+			markdownDescription += " " + deprecationMessage
+		}
+	}
 	if description != "" {
 		elems = append(elems, astgen.KeyValue("Description", astgen.Lit(description)))
 	}
 	if markdownDescription != "" {
 		elems = append(elems, astgen.KeyValue("MarkdownDescription", astgen.Lit(markdownDescription)))
-	}
-	if deprecationMessage != "" {
-		elems = append(elems, astgen.KeyValue("DeprecationMessage", astgen.Lit(deprecationMessage)))
 	}
 
 	if s.Collection != nil {
@@ -281,7 +286,7 @@ func functionParameterForSchema(name string, s ir.SchemaIR, description, markdow
 		}
 		// An unknown collection kind falls through to the dynamic default below:
 		// representing the parameter as a typed String would silently mislabel
-		// its shape (N-27).
+		// its shape.
 	}
 
 	if s.Type != "" {
@@ -297,13 +302,12 @@ func functionParameterForSchema(name string, s ir.SchemaIR, description, markdow
 		case ir.TypeDynamic:
 			return astgen.CompositeLit(astgen.QualExpr("function", "DynamicParameter"), elems...)
 		}
-		// An unknown primitive type falls through to the dynamic default below
-		// (N-27).
+		// An unknown primitive type falls through to the dynamic default below.
 	}
 
 	// Union types (oneOf/anyOf) have no first-class function parameter. Render as
 	// Dynamic so the signature honestly accepts any type instead of silently
-	// degrading the union to String (N-27).
+	// degrading the union to String.
 	if s.Union != nil {
 		return astgen.CompositeLit(astgen.QualExpr("function", "DynamicParameter"), elems...)
 	}
@@ -317,7 +321,7 @@ func functionParameterForSchema(name string, s ir.SchemaIR, description, markdow
 	// information (empty primitive type, unknown collection kind, or no object
 	// attributes). DynamicParameter accepts any value, so the generated function
 	// signature stays honest about the parameter shape rather than silently
-	// degrading an unrecognized shape to String (N-27).
+	// degrading an unrecognized shape to String.
 	return astgen.CompositeLit(astgen.QualExpr("function", "DynamicParameter"), elems...)
 }
 
@@ -335,7 +339,7 @@ func functionReturnExpr(s ir.SchemaIR) ast.Expr {
 		}
 		// An unknown collection kind falls through to the dynamic default below:
 		// representing the return as a typed String would silently mislabel its
-		// shape (N-27).
+		// shape.
 	}
 
 	if s.Type != "" {
@@ -351,13 +355,12 @@ func functionReturnExpr(s ir.SchemaIR) ast.Expr {
 		case ir.TypeDynamic:
 			return astgen.CompositeLit(astgen.QualExpr("function", "DynamicReturn"))
 		}
-		// An unknown primitive type falls through to the dynamic default below
-		// (N-27).
+		// An unknown primitive type falls through to the dynamic default below.
 	}
 
 	// Union types (oneOf/anyOf) have no first-class function return. Render as
 	// Dynamic so the signature honestly accepts any result type instead of
-	// silently degrading the union to String (N-27).
+	// silently degrading the union to String.
 	if s.Union != nil {
 		return astgen.CompositeLit(astgen.QualExpr("function", "DynamicReturn"))
 	}
@@ -373,7 +376,7 @@ func functionReturnExpr(s ir.SchemaIR) ast.Expr {
 	// information (empty primitive type, unknown collection kind, or no object
 	// attributes). DynamicReturn accepts any value, so the generated function
 	// signature stays honest about the return shape rather than silently
-	// degrading an unrecognized shape to String (N-27).
+	// degrading an unrecognized shape to String.
 	return astgen.CompositeLit(astgen.QualExpr("function", "DynamicReturn"))
 }
 
@@ -398,12 +401,11 @@ func functionAttrType(s ir.SchemaIR) ast.Expr {
 				astgen.KeyValue("ElemType", functionAttrType(elem)),
 			)
 		}
-		// An unknown collection kind falls through to the dynamic default below
-		// (N-27).
+		// An unknown collection kind falls through to the dynamic default below.
 	}
 
 	// Union types have no first-class attr.Type; DynamicType is the honest
-	// representation of a value that may be any variant (N-27).
+	// representation of a value that may be any variant.
 	if s.Union != nil {
 		return astgen.QualExpr("types", "DynamicType")
 	}
@@ -429,7 +431,7 @@ func functionAttrType(s ir.SchemaIR) ast.Expr {
 	}
 
 	// Unknown primitive type: DynamicType accepts any value, keeping the element
-	// type honest instead of silently degrading to StringType (N-27).
+	// type honest instead of silently degrading to StringType.
 	return astgen.QualExpr("types", "DynamicType")
 }
 

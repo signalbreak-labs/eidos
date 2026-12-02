@@ -4,15 +4,24 @@ import (
 	"context"
 	"testing"
 )
-import "github.com/hashicorp/terraform-plugin-framework/datasource"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
 
 // TestGetTaskDataSource_Read_Happy exercises GetTaskDataSource.readRemote against an httptest mock: happy path returns the success status with no errors.
 func TestGetTaskDataSource_Read_Happy(t *testing.T) {
-	r := &GetTaskDataSource{client: newMockClientStatus(t, 200, "{}")}
-	m := GetTaskDataSourceModel{}
+	r := &GetTaskDataSource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/organizations/example-id/projects/example-id/tasks/1"}, 200, "{\"body\":\"value of body\",\"html_url\":\"value of html_url\",\"id\":1,\"number\":1,\"state\":\"value of state\",\"title\":\"value of title\"}"))}
+	m := GetTaskDataSourceModel{Organization: types.StringValue("example-id"), Project: types.StringValue("example-id"), TaskNumber: types.Int64Value(1)}
 	resp := &datasource.ReadResponse{}
 	r.readRemote(context.Background(), &m, resp)
 	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "body", m.Body, types.StringValue("value of body"))
+	requireValue(t, "html_url", m.HtmlUrl, types.StringValue("value of html_url"))
+	requireValue(t, "id", m.Id, types.Int64Value(1))
+	requireValue(t, "number", m.Number, types.Int64Value(1))
+	requireValue(t, "state", m.State, types.StringValue("value of state"))
+	requireValue(t, "title", m.Title, types.StringValue("value of title"))
 }
 
 // TestGetTaskDataSource_Read_NilClient exercises GetTaskDataSource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.

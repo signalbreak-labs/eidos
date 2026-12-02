@@ -1,0 +1,81 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestPetListResource_List_Happy exercises PetListResource.listRemote against an httptest mock: happy path returns the success status with a JSON array body and no errors.
+func TestPetListResource_List_Happy(t *testing.T) {
+	r := &PetListResource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/pets", query: map[string]string{"limit": "1"}}, 200, "[{}]"))}
+	m := PetListResourceModel{Limit: types.Int64Value(1)}
+	var diags diag.Diagnostics
+	items := 0
+	for _, err := range r.listRemote(context.Background(), &m) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+		items++
+	}
+	requireNoErrors(t, diags)
+	if items != 1 {
+		t.Errorf("listed %d objects, want %d", items, 1)
+	}
+}
+
+// TestPetListResource_List_APIError exercises PetListResource.listRemote against an httptest mock: non-success status is a read list response error carrying the API error status and body.
+func TestPetListResource_List_APIError(t *testing.T) {
+	r := &PetListResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := PetListResourceModel{}
+	var diags diag.Diagnostics
+	for _, err := range r.listRemote(context.Background(), &m) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+	}
+	hasErrorContaining(t, diags, "read list response")
+	hasErrorContaining(t, diags, "{\"message\":\"boom\"}")
+}
+
+// TestPetListResource_List_BuildError exercises PetListResource.listRemote against an httptest mock: malformed base URL is a read list response error.
+func TestPetListResource_List_BuildError(t *testing.T) {
+	r := &PetListResource{client: newMalformedBaseURLClient(t)}
+	m := PetListResourceModel{}
+	var diags diag.Diagnostics
+	for _, err := range r.listRemote(context.Background(), &m) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+	}
+	hasErrorContaining(t, diags, "read list response")
+}
+
+// TestPetListResource_List_SendError exercises PetListResource.listRemote against an httptest mock: transport error is a read list response error.
+func TestPetListResource_List_SendError(t *testing.T) {
+	r := &PetListResource{client: newTransportErrorClient(t)}
+	m := PetListResourceModel{}
+	var diags diag.Diagnostics
+	for _, err := range r.listRemote(context.Background(), &m) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+	}
+	hasErrorContaining(t, diags, "read list response")
+}
+
+// TestPetListResource_List_InvalidJSON exercises PetListResource.listRemote against an httptest mock: success status with a non-array body is a decode list page error.
+func TestPetListResource_List_InvalidJSON(t *testing.T) {
+	r := &PetListResource{client: newMockClientStatus(t, 200, "{{")}
+	m := PetListResourceModel{}
+	var diags diag.Diagnostics
+	for _, err := range r.listRemote(context.Background(), &m) {
+		if err != nil {
+			diags.AddError("List error", err.Error())
+		}
+	}
+	hasErrorContaining(t, diags, "decode list page")
+}

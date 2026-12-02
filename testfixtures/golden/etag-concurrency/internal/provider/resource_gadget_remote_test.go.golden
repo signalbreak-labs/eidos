@@ -1,0 +1,548 @@
+package provider
+
+import (
+	"context"
+	"net/http"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestGadgetResource_Create_Happy exercises GadgetResource.createRemote against an httptest mock: happy path returns the success status and an identifier in the body.
+func TestGadgetResource_Create_Happy(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/gadgets", body: "{\"label\":\"value of label\"}"}, 201, "{\"id\":\"example-id\",\"label\":\"value of label\"}"))}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown(), Label: types.StringValue("value of label")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGadgetResource_Create_NilClient exercises GadgetResource.createRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestGadgetResource_Create_NilClient(t *testing.T) {
+	r := &GadgetResource{}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestGadgetResource_Create_BuildError exercises GadgetResource.createRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestGadgetResource_Create_BuildError(t *testing.T) {
+	r := &GadgetResource{client: newMalformedBaseURLClient(t)}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestGadgetResource_Create_SendError exercises GadgetResource.createRemote against an httptest mock: transport error surfaces Could not send request.
+func TestGadgetResource_Create_SendError(t *testing.T) {
+	r := &GadgetResource{client: newTransportErrorClient(t)}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestGadgetResource_Create_APIError exercises GadgetResource.createRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestGadgetResource_Create_APIError(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error creating inventory-api_gadget")
+}
+
+// TestGadgetResource_Create_APIErrorReadBody exercises GadgetResource.createRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestGadgetResource_Create_APIErrorReadBody(t *testing.T) {
+	r := &GadgetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestGadgetResource_Create_InvalidJSON exercises GadgetResource.createRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestGadgetResource_Create_InvalidJSON(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{{")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created, _ := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestGadgetResource_Create_MapError exercises GadgetResource.createRemote against an httptest mock: a wrong-typed identifier surfaces Could not map response to state, and the object still counts as created.
+func TestGadgetResource_Create_MapError(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{\"id\":12345}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created, _ := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestGadgetResource_Create_MissingID exercises GadgetResource.createRemote against an httptest mock: a response without an identifier surfaces the missing-identifier diagnostic, and the object still counts as created.
+func TestGadgetResource_Create_MissingID(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created, _ := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "which identifies the new object")
+}
+
+// TestGadgetResource_Create_LocationFallback exercises GadgetResource.createRemote against an httptest mock: success status with no body id but a Location header sets the string identifier from the header's trailing path segment.
+func TestGadgetResource_Create_LocationFallback(t *testing.T) {
+	r := &GadgetResource{client: newMockClientWithLocation(t, 200, "http://example.test/folders/example-id", "{}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if m.Id.ValueString() != "example-id" {
+		t.Fatalf("identifier = %q, want %q", m.Id.ValueString(), "example-id")
+	}
+}
+
+// TestGadgetResource_Read_Happy exercises GadgetResource.readRemote against an httptest mock: happy path returns the success status and reports removed=false with no errors.
+func TestGadgetResource_Read_Happy(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/gadgets/example-id"}, 200, "{\"id\":\"example-id\",\"label\":\"value of label\"}"))}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed, _ := r.readRemote(context.Background(), &m, resp)
+	if removed {
+		t.Fatalf("expected removed=false on happy path")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "label", m.Label, types.StringValue("value of label"))
+}
+
+// TestGadgetResource_Read_NilClient exercises GadgetResource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestGadgetResource_Read_NilClient(t *testing.T) {
+	r := &GadgetResource{}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestGadgetResource_Read_BuildError exercises GadgetResource.readRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestGadgetResource_Read_BuildError(t *testing.T) {
+	r := &GadgetResource{client: newMalformedBaseURLClient(t)}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestGadgetResource_Read_SendError exercises GadgetResource.readRemote against an httptest mock: transport error surfaces Could not send request.
+func TestGadgetResource_Read_SendError(t *testing.T) {
+	r := &GadgetResource{client: newTransportErrorClient(t)}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestGadgetResource_Read_NotFound exercises GadgetResource.readRemote against an httptest mock: 404 reports removed=true with no error so the framework drops the resource from state.
+func TestGadgetResource_Read_NotFound(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 404, "")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed, _ := r.readRemote(context.Background(), &m, resp)
+	if !removed {
+		t.Fatalf("expected removed=true on 404")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGadgetResource_Read_APIError exercises GadgetResource.readRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestGadgetResource_Read_APIError(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error reading inventory-api_gadget")
+}
+
+// TestGadgetResource_Read_APIErrorReadBody exercises GadgetResource.readRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestGadgetResource_Read_APIErrorReadBody(t *testing.T) {
+	r := &GadgetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestGadgetResource_Read_InvalidJSON exercises GadgetResource.readRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestGadgetResource_Read_InvalidJSON(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{{")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestGadgetResource_Read_MapError exercises GadgetResource.readRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestGadgetResource_Read_MapError(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{\"id\":12345}")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestGadgetResource_Read_MissingPathValue exercises GadgetResource.readRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestGadgetResource_Read_MissingPathValue(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 404, "")}
+	m := GadgetResourceModel{}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestGadgetResource_Update_MissingPathValue exercises GadgetResource.updateRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestGadgetResource_Update_MissingPathValue(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 404, "")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestGadgetResource_Update_Happy exercises GadgetResource.updateRemote against an httptest mock: happy path returns the success status with no errors.
+func TestGadgetResource_Update_Happy(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "PATCH", path: "/gadgets/example-id", body: "{\"label\":\"value of label\"}"}, 200, "{\"id\":\"example-id\",\"label\":\"value of label\"}"))}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown(), Label: types.StringValue("value of label")}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGadgetResource_Update_NilClient exercises GadgetResource.updateRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestGadgetResource_Update_NilClient(t *testing.T) {
+	r := &GadgetResource{}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestGadgetResource_Update_BuildError exercises GadgetResource.updateRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestGadgetResource_Update_BuildError(t *testing.T) {
+	r := &GadgetResource{client: newMalformedBaseURLClient(t)}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestGadgetResource_Update_SendError exercises GadgetResource.updateRemote against an httptest mock: transport error surfaces Could not send request.
+func TestGadgetResource_Update_SendError(t *testing.T) {
+	r := &GadgetResource{client: newTransportErrorClient(t)}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestGadgetResource_Update_APIError exercises GadgetResource.updateRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestGadgetResource_Update_APIError(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error updating inventory-api_gadget")
+}
+
+// TestGadgetResource_Update_APIErrorReadBody exercises GadgetResource.updateRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestGadgetResource_Update_APIErrorReadBody(t *testing.T) {
+	r := &GadgetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestGadgetResource_Update_InvalidJSON exercises GadgetResource.updateRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestGadgetResource_Update_InvalidJSON(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{{")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	updated, _ := r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	if !updated {
+		t.Fatalf("the API accepted the request, so updated must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestGadgetResource_Update_MapError exercises GadgetResource.updateRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestGadgetResource_Update_MapError(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{\"id\":12345}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestGadgetResource_Delete_MissingPathValue exercises GadgetResource.deleteRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestGadgetResource_Delete_MissingPathValue(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 404, "")}
+	m := GadgetResourceModel{}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestGadgetResource_Delete_Happy exercises GadgetResource.deleteRemote against an httptest mock: happy path returns the success status with no errors.
+func TestGadgetResource_Delete_Happy(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "DELETE", path: "/gadgets/example-id"}, 200, "{\"id\":\"example-id\"}"))}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGadgetResource_Delete_NilClient exercises GadgetResource.deleteRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestGadgetResource_Delete_NilClient(t *testing.T) {
+	r := &GadgetResource{}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestGadgetResource_Delete_BuildError exercises GadgetResource.deleteRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestGadgetResource_Delete_BuildError(t *testing.T) {
+	r := &GadgetResource{client: newMalformedBaseURLClient(t)}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestGadgetResource_Delete_SendError exercises GadgetResource.deleteRemote against an httptest mock: transport error surfaces Could not send request.
+func TestGadgetResource_Delete_SendError(t *testing.T) {
+	r := &GadgetResource{client: newTransportErrorClient(t)}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestGadgetResource_Delete_NotFoundSuccess exercises GadgetResource.deleteRemote against an httptest mock: 404 is treated as already deleted and surfaces no error.
+func TestGadgetResource_Delete_NotFoundSuccess(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 404, "")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGadgetResource_Delete_APIError exercises GadgetResource.deleteRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestGadgetResource_Delete_APIError(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error deleting inventory-api_gadget")
+}
+
+// TestGadgetResource_Delete_APIErrorReadBody exercises GadgetResource.deleteRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestGadgetResource_Delete_APIErrorReadBody(t *testing.T) {
+	r := &GadgetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestGadgetResource_Create_CapturesETag exercises GadgetResource.createRemote against an httptest mock: the ETag response header is returned for private state.
+func TestGadgetResource_Create_CapturesETag(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("ETag", "\"c1\"")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{\"id\":\"example-id\"}"))
+	})}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	_, etag := r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "\"c1\"" {
+		t.Fatalf("etag = %q, want %q", etag, "\"c1\"")
+	}
+}
+
+// TestGadgetResource_Read_CapturesETag exercises GadgetResource.readRemote against an httptest mock: the ETag response header is returned for private state.
+func TestGadgetResource_Read_CapturesETag(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("ETag", "W/\"r1\"")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{}"))
+	})}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	_, etag := r.readRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "W/\"r1\"" {
+		t.Fatalf("etag = %q, want %q", etag, "W/\"r1\"")
+	}
+}
+
+// TestGadgetResource_Read_NoETag exercises GadgetResource.readRemote against an httptest mock: a response without an ETag returns an empty ETag so the stored one is cleared.
+func TestGadgetResource_Read_NoETag(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{}")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	_, etag := r.readRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "" {
+		t.Fatalf("etag = %q, want %q", etag, "")
+	}
+}
+
+// TestGadgetResource_Read_ETagFromBody exercises GadgetResource.readRemote against an httptest mock: with no ETag header the body's ETag property is used.
+func TestGadgetResource_Read_ETagFromBody(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{\"etag\":\"\\\"b1\\\"\",\"id\":\"example-id\"}")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	_, etag := r.readRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "\"b1\"" {
+		t.Fatalf("etag = %q, want %q", etag, "\"b1\"")
+	}
+}
+
+// TestGadgetResource_Update_SendsIfMatch exercises GadgetResource.updateRemote against an httptest mock: the stored ETag is sent as If-Match and the new ETag is returned.
+func TestGadgetResource_Update_SendsIfMatch(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if got := req.Header.Get("If-Match"); got != "\"u0\"" {
+			t.Errorf("If-Match = %q, want %q", got, "\"u0\"")
+		}
+		w.Header().Set("ETag", "\"u1\"")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{}"))
+	})}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	_, etag := r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "\"u0\"", resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "\"u1\"" {
+		t.Fatalf("etag = %q, want %q", etag, "\"u1\"")
+	}
+}
+
+// TestGadgetResource_Update_NoIfMatchWithoutETag exercises GadgetResource.updateRemote against an httptest mock: with no stored ETag the optional If-Match is omitted.
+func TestGadgetResource_Update_NoIfMatchWithoutETag(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if got := req.Header.Get("If-Match"); got != "" {
+			t.Errorf("If-Match = %q, want %q", got, "")
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{}"))
+	})}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGadgetResource_Update_ETagFromBody exercises GadgetResource.updateRemote against an httptest mock: with no ETag header a new body ETag is used.
+func TestGadgetResource_Update_ETagFromBody(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{\"etag\":\"\\\"u1\\\"\",\"id\":\"example-id\"}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	_, etag := r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "\"u0\"", resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "\"u1\"" {
+		t.Fatalf("etag = %q, want %q", etag, "\"u1\"")
+	}
+}
+
+// TestGadgetResource_Update_StaleBodyETagIgnored exercises GadgetResource.updateRemote against an httptest mock: a body ETag equal to the If-Match just sent is stale and is not stored.
+func TestGadgetResource_Update_StaleBodyETagIgnored(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 200, "{\"etag\":\"\\\"u0\\\"\",\"id\":\"example-id\"}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	_, etag := r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "\"u0\"", resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "" {
+		t.Fatalf("etag = %q, want %q", etag, "")
+	}
+}
+
+// TestGadgetResource_Update_PreconditionFailed exercises GadgetResource.updateRemote against an httptest mock: 412 surfaces the changed-outside-Terraform diagnostic.
+func TestGadgetResource_Update_PreconditionFailed(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 412, "{\"message\":\"precondition\"}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "\"stale\"", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error updating inventory-api_gadget")
+	hasErrorContaining(t, resp.Diagnostics, "changed since Terraform last read it")
+}
+
+// TestGadgetResource_Update_PreconditionRequired exercises GadgetResource.updateRemote against an httptest mock: 428 surfaces the refresh-to-record-the-ETag diagnostic.
+func TestGadgetResource_Update_PreconditionRequired(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 428, "{\"message\":\"precondition\"}")}
+	m := GadgetResourceModel{Etag: types.StringUnknown(), Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GadgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "requires a conditional request")
+}
+
+// TestGadgetResource_Delete_SendsIfMatch exercises GadgetResource.deleteRemote against an httptest mock: the stored ETag is sent as If-Match.
+func TestGadgetResource_Delete_SendsIfMatch(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if got := req.Header.Get("If-Match"); got != "\"d0\"" {
+			t.Errorf("If-Match = %q, want %q", got, "\"d0\"")
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(""))
+	})}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "\"d0\"", resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGadgetResource_Delete_IfMatchWildcard exercises GadgetResource.deleteRemote against an httptest mock: with no stored ETag the required If-Match is sent as "*".
+func TestGadgetResource_Delete_IfMatchWildcard(t *testing.T) {
+	r := &GadgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if got := req.Header.Get("If-Match"); got != "*" {
+			t.Errorf("If-Match = %q, want %q", got, "*")
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(""))
+	})}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGadgetResource_Delete_PreconditionFailed exercises GadgetResource.deleteRemote against an httptest mock: 412 surfaces the changed-outside-Terraform diagnostic.
+func TestGadgetResource_Delete_PreconditionFailed(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 412, "{\"message\":\"precondition\"}")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "\"stale\"", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error deleting inventory-api_gadget")
+	hasErrorContaining(t, resp.Diagnostics, "changed since Terraform last read it")
+}
+
+// TestGadgetResource_Delete_PreconditionRequired exercises GadgetResource.deleteRemote against an httptest mock: 428 surfaces the refresh-to-record-the-ETag diagnostic.
+func TestGadgetResource_Delete_PreconditionRequired(t *testing.T) {
+	r := &GadgetResource{client: newMockClientStatus(t, 428, "{\"message\":\"precondition\"}")}
+	m := GadgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "requires a conditional request")
+}

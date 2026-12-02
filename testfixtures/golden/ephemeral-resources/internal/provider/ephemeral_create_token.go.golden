@@ -1,0 +1,126 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+)
+import (
+	ephemeral "github.com/hashicorp/terraform-plugin-framework/ephemeral"
+	ephemeralschema "github.com/hashicorp/terraform-plugin-framework/ephemeral/schema"
+	types "github.com/hashicorp/terraform-plugin-framework/types"
+	client "github.com/token-api/terraform-provider-token-api/internal/client"
+)
+
+// Compile-time interface assertion.
+var _ ephemeral.EphemeralResource = (*CreateTokenEphemeralResource)(nil)
+var _ ephemeral.EphemeralResourceWithConfigure = (*CreateTokenEphemeralResource)(nil)
+
+// CreateTokenEphemeralResource is the generated Terraform ephemeral resource implementation.
+type CreateTokenEphemeralResource struct {
+	client *client.Client
+}
+
+// CreateTokenEphemeralResourceModel describes the ephemeral resource config and result shape.
+type CreateTokenEphemeralResourceModel struct {
+	ExpiresIn  types.Int64  `tfsdk:"expires_in"`
+	Name       types.String `tfsdk:"name"`
+	Token      types.String `tfsdk:"token"`
+	TtlSeconds types.Int64  `tfsdk:"ttl_seconds"`
+}
+
+// NewCreateTokenEphemeralResource returns a new instance of the generated ephemeral resource.
+func NewCreateTokenEphemeralResource() ephemeral.EphemeralResource {
+	return &CreateTokenEphemeralResource{}
+}
+
+// Metadata returns the ephemeral resource type name.
+func (e *CreateTokenEphemeralResource) Metadata(_ context.Context, _ ephemeral.MetadataRequest, resp *ephemeral.MetadataResponse) {
+	resp.TypeName = "token-api_create_token"
+}
+
+// Schema returns the ephemeral resource schema.
+func (e *CreateTokenEphemeralResource) Schema(_ context.Context, _ ephemeral.SchemaRequest, resp *ephemeral.SchemaResponse) {
+	resp.Schema = ephemeralschema.Schema{MarkdownDescription: "Create a temporary API token", Attributes: map[string]ephemeralschema.Attribute{"expires_in": ephemeralschema.Int64Attribute{Computed: true}, "name": ephemeralschema.StringAttribute{Required: true}, "token": ephemeralschema.StringAttribute{Computed: true, Sensitive: true}, "ttl_seconds": ephemeralschema.Int64Attribute{Optional: true}}}
+}
+
+// Open generates a new ephemeral resource value.
+func (e *CreateTokenEphemeralResource) Open(ctx context.Context, req ephemeral.OpenRequest, resp *ephemeral.OpenResponse) {
+	var config CreateTokenEphemeralResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	result := config
+	e.openRemote(ctx, &result, resp)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	keepConfigured(&result, &config)
+	resp.Diagnostics.Append(resp.Result.Set(ctx, &result)...)
+}
+
+// openRemote performs the open HTTP exchange and decodes the response into config. Extracted from Open so the request/response logic is unit-testable without a tfsdk.Config.
+func (e *CreateTokenEphemeralResource) openRemote(ctx context.Context, config *CreateTokenEphemeralResourceModel, resp *ephemeral.OpenResponse) {
+	if e.client == nil {
+		resp.Diagnostics.AddError("Client Not Configured", "The API client was not set on the resource. The provider Configure method must run before resource operations; this is a bug in the generated provider.")
+		return
+	}
+	reqPath := "/tokens/create"
+	body, err := requestBody(config, "name", "ttl_seconds")
+	if err != nil {
+		resp.Diagnostics.AddError("Error opening ephemeral resource token-api_create_token", fmt.Sprintf("Could not build request body: %s", err))
+		return
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error opening ephemeral resource token-api_create_token", fmt.Sprintf("Could not encode request body: %s", err))
+		return
+	}
+	httpReq, err := e.client.NewRequest(ctx, http.MethodPost, reqPath, bytes.NewReader(payload))
+	if err != nil {
+		resp.Diagnostics.AddError("Error opening ephemeral resource token-api_create_token", fmt.Sprintf("Could not build request: %s", err))
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpResp, err := e.client.Do(httpReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error opening ephemeral resource token-api_create_token", fmt.Sprintf("Could not send request: %s", err))
+		return
+	}
+	defer httpResp.Body.Close()
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
+		apiErr, err := client.NewAPIError(httpResp)
+		if err != nil {
+			resp.Diagnostics.AddError("Error opening ephemeral resource token-api_create_token", fmt.Sprintf("Could not read error response: %s", err))
+			return
+		}
+		resp.Diagnostics.AddError("Error opening ephemeral resource token-api_create_token", apiErr.Error())
+		return
+	}
+	data, err := decodeResponse(httpResp, "")
+	if err != nil {
+		resp.Diagnostics.AddError("Error opening ephemeral resource token-api_create_token", fmt.Sprintf("Could not decode response body: %s", err))
+		return
+	}
+	err = applyJSONToModel(&config, data)
+	if err != nil {
+		resp.Diagnostics.AddError("Error opening ephemeral resource token-api_create_token", fmt.Sprintf("Could not map response to state: %s", err))
+		return
+	}
+}
+
+// Configure stores the API client supplied by the provider.
+func (e *CreateTokenEphemeralResource) Configure(_ context.Context, req ephemeral.ConfigureRequest, resp *ephemeral.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected Ephemeral Resource Configure Type", fmt.Sprintf("Expected *client.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData))
+		return
+	}
+	e.client = c
+}

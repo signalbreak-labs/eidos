@@ -1,11 +1,12 @@
 package client
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 )
 
 // maxAPIErrorBodyBytes limits how much of a response body is stored in an
@@ -61,20 +62,44 @@ func IsNotFound(err error) bool {
 	return false
 }
 
-// IsRetryable reports whether err indicates a request should be retried.
-// It returns true for transient network/transport errors, HTTP 5xx responses,
-// and HTTP 429 Too Many Requests. Context cancellation and deadline errors are
-// not retryable.
-func IsRetryable(err error) bool {
-	if err == nil {
-		return false
+// requestError is the error of a request that got no response, with the
+// secrets removed from its text. Unwrap gives the cause without the *url.Error
+// around it, whose text includes the full URL.
+type requestError struct {
+	text string
+	err  error
+}
+
+func (e *requestError) Error() string { return e.text }
+func (e *requestError) Unwrap() error { return e.err }
+
+// redactRequestError rewrites err, returned for a request to u, so that it can
+// be shown to practitioners and logged.
+func redactRequestError(method string, u *url.URL, err error) error {
+	cause := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		cause = urlErr.Err
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
+	// The cause can quote what the server sent, which may echo the query.
+	text := cause.Error()
+	for _, values := range u.Query() {
+		text = redactValues(text, values...)
 	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.StatusCode >= http.StatusInternalServerError || apiErr.StatusCode == http.StatusTooManyRequests
+	return &requestError{text: method + " " + redactURL(u) + ": " + text, err: cause}
+}
+
+// redactValues replaces every occurrence of the given secrets in text. Very
+// short values are left alone: replacing them would garble the text without
+// hiding anything worth hiding.
+func redactValues(text string, secrets ...string) string {
+	for _, secret := range secrets {
+		if len(secret) < 4 {
+			continue
+		}
+		for _, form := range []string{secret, url.QueryEscape(secret)} {
+			text = strings.ReplaceAll(text, form, redacted)
+		}
 	}
-	return true
+	return text
 }

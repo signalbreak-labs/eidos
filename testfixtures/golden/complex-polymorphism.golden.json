@@ -3,193 +3,220 @@
     {
       "path": ".github/workflows/release.yml",
       "reason": "GitHub Actions release workflow",
-      "body_hash": "99f0c0375c39c26f"
+      "sha256": "0fc01656f674e8a088eb02ea42676ee97f3c88f8e110d5b826f82a8e804e91f5",
+      "same_as": "mycloud"
     },
     {
       "path": ".goreleaser.yml",
       "reason": "GoReleaser release configuration",
-      "body_hash": "bf8932f04be571be"
+      "sha256": "a140ec763ac065a4fc89121ca9a061988d541f621c5204db3cf66dba214f502a",
+      "same_as": "mycloud"
     },
     {
       "path": "GNUmakefile",
       "reason": "build and test automation",
-      "body_hash": "771e0e9e2aefba94"
+      "sha256": "8ff8104d8cb16d7fd5f80861ce1f11f55241c54eb8361fb59f2f04912f7d2e88",
+      "same_as": "mycloud"
     },
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "c2098388f87451d7"
+      "sha256": "2e6684577746df7316bc8910290515706f76c4f2084be05e5f59087b70749ae3"
     },
     {
       "path": "docs/actions/create_polymorphic_pet.md",
       "reason": "documentation for action create_polymorphic_pet",
-      "body_hash": "a69a641fa8a4b998"
+      "sha256": "c7015b2e27a8a916b5dcd98b5773d02f104617a5aa8752407d15b1e3ce2fcd82"
     },
     {
       "path": "docs/data-sources/get_polymorphic_pet.md",
       "reason": "documentation for data source get_polymorphic_pet",
-      "body_hash": "cb4389261728fc0c"
+      "sha256": "72c6127ef8b010305a26e319667d6bcecdf6668d53e7f6b07d2e9449c788f105"
     },
     {
       "path": "docs/data-sources/list_animals.md",
       "reason": "documentation for data source list_animals",
-      "body_hash": "acfe928928ff59f1"
+      "sha256": "10a0e3d6ac402f1151d7434fb85ee3fe891387cfd4b51352a94d5f7683f73fe1"
     },
     {
       "path": "docs/index.md",
       "reason": "provider overview and authentication guide",
-      "body_hash": "30492ffc5777ea14"
+      "sha256": "7cd883e631c7f9cfc53aaa6b63ff714f58b72170ce9e21a1e99365a63d488023"
     },
     {
       "path": "examples/actions/create_polymorphic_pet/action.tf",
       "reason": "example for action create_polymorphic_pet",
-      "body_hash": "5b39fd57c12ddbb5"
+      "sha256": "1060f56c8fe934db339b15e65097d0d24ab11de14bc248c1eb0fe40758f6dcfe"
     },
     {
       "path": "examples/data-sources/get_polymorphic_pet/data-source.tf",
       "reason": "example for data source get_polymorphic_pet",
-      "body_hash": "3652d0dd367a9eaa"
+      "sha256": "a827e04d0d00de83cdd7467a708d751e87f676ff75dfc6dffc5bb735fd2566c5"
     },
     {
       "path": "examples/data-sources/list_animals/data-source.tf",
       "reason": "example for data source list_animals",
-      "body_hash": "ad55f66887014fab"
+      "sha256": "ed0181fafaafbaebc96630029087d402acb7b7a078f2b03e502aa5ab1ce859da"
     },
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "181276d2bd537b89"
+      "sha256": "ed1f5510e1552348403fd294c6f0d91e49f9b5c4d92d038ee61fc1d601d55022"
     },
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "9c78c1810eb24fde"
+      "sha256": "11a87072aab036559506ed936c3cad71d06b94f622851c5ebef138aba308b21a",
+      "same_as": "mycloud-data"
     },
     {
       "path": "internal/client/auth.go",
       "reason": "authentication middleware",
-      "body_hash": "0beee19e2c55a414"
+      "sha256": "c27a33f2760cce0d27ac0233e97bb0e21c6ddd139662d722a7e33e3d170a2fcc",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/auth_test.go",
       "reason": "authentication middleware unit tests",
-      "body_hash": "e7953227ea13b9b9"
+      "sha256": "6def06b8aad8709f52f71de62628dad7c8a5dbaade97a8127bf9718399f514b4",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/client.go",
       "reason": "generated HTTP client",
-      "body_hash": "9bab96253170c1a7"
+      "sha256": "f92f77860077ea0610d8f6bb77fdbca9d54caba40df26b5e4221233b0eff6339",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/client_test.go",
       "reason": "generated HTTP client unit tests",
-      "body_hash": "d341cf60884e0fbb"
+      "sha256": "176917594d8bc35f9062b70a0142643347153b8477e535ee6607adccf5cc00d1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/errors.go",
       "reason": "typed API error helpers",
-      "body_hash": "7b69b0dda148a6d5"
+      "sha256": "0150e7fcdcb9e12c7e4106bf1a6ff6f33c20ea4f091d8038b1d63fc6777c2182",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging.go",
       "reason": "request/response trace logging",
-      "body_hash": "9defaf534cc08195"
+      "sha256": "b30898112ee5f5bad6513b73f2f13552b4036363b26b378b7e400922fa1605e1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging_test.go",
       "reason": "trace logging unit tests",
-      "body_hash": "3d1b897c8a09d762"
-    },
-    {
-      "path": "internal/client/models.go",
-      "reason": "request/response model structs",
-      "body_hash": "1efd23827e83c14f"
+      "sha256": "8551156e0f55dd5a9de7a2847cac35d26845989c2afbca4c5ab022a405554af2",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/pagination.go",
       "reason": "pagination helpers",
-      "body_hash": "6c9d24e71e7e339c"
+      "sha256": "efc5d309b5451f0d50fb6a8193ba51e9bf706033543dd64cc9a31beb73a9a1ae",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/retry.go",
       "reason": "retry logic with exponential backoff",
-      "body_hash": "bf53c919903fb008"
+      "sha256": "f5a0f1f5fd588e018cd4d2059e962a0a2bea581fb5f4e70849feedb088336252",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/action_create_polymorphic_pet.go",
       "reason": "action complex-polymorphism-api_create_polymorphic_pet",
-      "body_hash": "8070277e5bf8a9b2"
+      "sha256": "a1a48cb949f0973fdb5725af052c70798a1f78391a05809e76cf9a194a1a20c4"
     },
     {
       "path": "internal/provider/data_source_get_polymorphic_pet.go",
       "reason": "data source complex-polymorphism-api_get_polymorphic_pet",
-      "body_hash": "45a6a7f71e2f7cd1"
+      "sha256": "ac5cb72d58daeb395d0ad5183a8e6ef6958f32d75a86d7f86506370a26ba72a1"
     },
     {
       "path": "internal/provider/data_source_get_polymorphic_pet_remote_test.go",
       "reason": "coverage tests for data source get_polymorphic_pet remote helpers",
-      "body_hash": "695a94a29f35242b"
+      "sha256": "a99ec1b6e577061fb0055afd0bd7ac37e70b447b23db62e3f661da9d16278505"
     },
     {
       "path": "internal/provider/data_source_get_polymorphic_pet_test.go",
       "reason": "unit tests for data source get_polymorphic_pet",
-      "body_hash": "dbb232060fb45cc1"
+      "sha256": "f76642ea8dc5e819b3496aa0ac2b1e71ac9d6e32d4882c51e1446ecf620a3ba2"
     },
     {
       "path": "internal/provider/data_source_list_animals.go",
       "reason": "data source complex-polymorphism-api_list_animals",
-      "body_hash": "44b61270c67ddcbd"
+      "sha256": "cbb1e878d99d7fa1a8ea182afa17b75b0b88151c1e99883b215c2c30fbf1cd13"
     },
     {
       "path": "internal/provider/data_source_list_animals_remote_test.go",
       "reason": "coverage tests for data source list_animals remote helpers",
-      "body_hash": "21e8936ee6556a09"
+      "sha256": "9ce4dbe2bca5c31462e11804f2c383ab92c6efd45e2efc40dc5ebf9266a70518"
     },
     {
       "path": "internal/provider/data_source_list_animals_test.go",
       "reason": "unit tests for data source list_animals",
-      "body_hash": "ce0a32a13f5bf903"
+      "sha256": "6864e6438312d1da1fbd5d4367452c02d15250405b3d5be6d411eedd68a0b171"
     },
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "d55741424fc66d24"
+      "sha256": "8d93f3d0c343b447e49a6999236d95680add653ff1942cd52f422bc34dc6b6b4",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/provider.go",
       "reason": "provider schema and registration",
-      "body_hash": "a4a42c22d5a0a64f"
+      "sha256": "cc93b9c6ff6158d5bb22814cd364b94bf94dbed37b7394b51b388cb5029b951d"
     },
     {
       "path": "internal/provider/provider_test.go",
       "reason": "provider-level unit tests",
-      "body_hash": "2f7f2a66dbb9d1af"
+      "sha256": "6c7d26eac0cc2add5d5345d2d8aa956a58264cacbc3760855ef4850dbe61f19d",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/request_check_test.go",
+      "reason": "checks of the requests in coverage tests",
+      "sha256": "58965a9e721b98f830ef83c37afeaf18da405a25bc90579e9900e49675f1fe25",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/response.go",
+      "reason": "decoding of API responses",
+      "sha256": "7225d452a0a4ea7ff90a831f9bab0eec20a805c005d82bdf08963aba09bc2f75",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/testing_helpers_test.go",
       "reason": "shared httptest helpers for coverage tests",
-      "body_hash": "7048b5f7842bef2e"
+      "sha256": "ba3f4b751c3fab44e7f4e296c6e5733c9d15f95ccbdd4cec261301100d5cf98c"
     },
     {
       "path": "internal/provider/validators.go",
       "reason": "custom schema validators",
-      "body_hash": "05809b4c121df503"
+      "sha256": "7c543b46a7407866165563c59492b69c2c251c8c3b84b2ab813fef677f4d9cdf"
+    },
+    {
+      "path": "internal/provider/wire_names.go",
+      "reason": "API names of nested attributes",
+      "sha256": "b259802f0ba487eaebf335486a4c17b74a0d7cd0788a9f540f3e02796b3f5383"
     },
     {
       "path": "main.go",
       "reason": "provider server entrypoint",
-      "body_hash": "28ab931b5e5aa85e"
+      "sha256": "9d6bddeefac1f4ce1baa4b43b449adf9cb990b62d41c24cfde5f522d3b4efdd3"
     },
     {
       "path": "terraform-registry-manifest.json",
       "reason": "Terraform Registry manifest",
-      "body_hash": "76ac85aa7f3a523b"
+      "sha256": "f809ab383cca0a5f83072981c64208cbd7fa67e986a86ee02dd2c82333221e32",
+      "same_as": "mycloud"
     }
   ],
   "warnings": [
-    "anyOf composition not modeled",
-    "anyOf composition not modeled",
-    "anyOf composition not modeled",
-    "anyOf composition not modeled"
+    "Undeclared path parameter",
+    "Schema keyword is not enforced",
+    "Action \"complex-polymorphism-api_create_polymorphic_pet\" is not wired to a remote API endpoint"
   ]
 }

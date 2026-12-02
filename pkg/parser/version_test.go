@@ -165,7 +165,7 @@ info:
 func TestDetectVersionUnsupportedOpenAPI(t *testing.T) {
 	// "3.0.0.1" has more than three segments and must be rejected; the prior
 	// check validated only the first three and silently ignored the trailing
-	// segment (L-91).
+	// segment.
 	cases := []string{"2.0", "3.2.0", "4.0.0", "3.0.0.1"}
 	for _, v := range cases {
 		t.Run(v, func(t *testing.T) {
@@ -255,13 +255,21 @@ func TestDetectVersionNilRoot(t *testing.T) {
 
 func TestDetectVersionNonStringValues(t *testing.T) {
 	cases := []struct {
-		name  string
-		value string
+		name    string
+		value   string
+		summary string
 	}{
-		{"boolean", "true"},
-		{"null", "null"},
-		{"out_of_range_integer", "4.0"},
-		{"out_of_range_float", "4.5"},
+		{"boolean", "true", "Unsupported OpenAPI version"},
+		{"null", "null", "Invalid version value"},
+		{"out_of_range_integer", "4.0", "Unsupported OpenAPI version"},
+		{"out_of_range_float", "4.5", "Unsupported OpenAPI version"},
+		{"list", "[3.0.3]", "Invalid version value"},
+		{"signed_major", "+3.0.3", "Unsupported OpenAPI version"},
+		{"negative_patch", "3.0.-5", "Unsupported OpenAPI version"},
+		{"leading_zeros", "03.00.3", "Unsupported OpenAPI version"},
+		{"leading_zero_patch", "3.0.03", "Unsupported OpenAPI version"},
+		{"empty_patch", "3.0.", "Unsupported OpenAPI version"},
+		{"later_minor", "3.10", "Unsupported OpenAPI version"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,7 +288,7 @@ info:
 			if len(diags) != 1 {
 				t.Fatalf("expected one diagnostic, got %v", diags)
 			}
-			if diags[0].Severity != SeverityError || diags[0].Summary != "Unsupported OpenAPI version" {
+			if diags[0].Severity != SeverityError || diags[0].Summary != tc.summary {
 				t.Fatalf("unexpected diagnostic: %+v", diags[0])
 			}
 		})

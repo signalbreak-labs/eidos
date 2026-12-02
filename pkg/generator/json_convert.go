@@ -1,47 +1,61 @@
 package generator
 
 import (
-	"fmt"
-	"sort"
+	"go/ast"
+	"maps"
+	"slices"
 	"strings"
 
+	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/schema"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
-// JSONConvertFile returns the generated internal/provider/json_convert.go file
-// containing generic conversions between the Terraform Plugin Framework model
-// structs and JSON-ready maps. Resource CRUD bodies that are wired to the
-// generated API client use these helpers to build request bodies and to apply
-// response payloads back to Terraform state, so no per-attribute mapping code
-// has to be generated. The file carries a per-provider wire-name map so nested
-// object attributes round-trip under the API's original property names (G18).
-// The XML serialization helpers (mapToXML and friends) and their imports are
-// emitted only when a resource wired CRUD body serializes application/xml
-// (N-37); JSON-only providers carry no dead XML code.
-func JSONConvertFile(provider *ir.ProviderIR) File {
-	return Template("internal/provider/json_convert.go", schema.JSONConvertTemplate, map[string]any{
-		"WireNamesBody":   renderWireNames(provider),
-		"IncludeXML":      AnyResourceXMLBody(provider.Resources),
-		"IncludeWirePath": providerHasWirePath(provider.Resources),
-	})
-}
-
-func providerHasWirePath(resources []ir.ResourceIR) bool {
-	for _, resource := range resources {
-		for _, attr := range resource.Schema.Attributes {
-			if attr.WirePath != "" {
-				return true
-			}
-		}
+// JSONConvertFiles returns the generated conversions between the Terraform
+// Plugin Framework model structs and JSON-ready maps, and the wire names that
+// they use. Wired bodies build requests and apply responses with them, so no
+// per-attribute mapping code has to be generated. The XML encoding is only
+// there when a wired resource sends XML.
+func JSONConvertFiles(provider *ir.ProviderIR) []File {
+	files := []File{
+		GoSource("internal/provider/json_convert.go", schema.JSONConvertSource),
+		wireNamesFile(provider),
 	}
-	return false
+	if AnyResourceXMLBody(provider.Resources) {
+		files = append(files, GoSource("internal/provider/xml_convert.go", schema.XMLConvertSource))
+	}
+	return files
 }
 
-// renderWireNames builds the body of the generated wireNames map, keyed by
-// model struct name. Entries are sorted by model name and attribute path so
-// generation stays deterministic.
-func renderWireNames(provider *ir.ProviderIR) string {
+// wireNamesFile returns internal/provider/wire_names.go, which declares the
+// wireNames of every model. Models and paths are sorted, so generation stays
+// deterministic.
+func wireNamesFile(provider *ir.ProviderIR) File {
+	names := providerWireNames(provider)
+	models := make([]ast.Expr, 0, len(names))
+	for _, model := range slices.Sorted(maps.Keys(names)) {
+		paths := make([]ast.Expr, 0, len(names[model]))
+		for _, path := range slices.Sorted(maps.Keys(names[model])) {
+			paths = append(paths, astgen.KeyValueExpr(astgen.Lit(path), astgen.Lit(names[model][path])))
+		}
+		models = append(models, astgen.KeyValueExpr(astgen.Lit(model), astgen.MultilineCompositeLit(nil, paths...)))
+	}
+	str := astgen.Ident("string")
+	f := astgen.NewFile("provider")
+	f.AddComment(
+		"wireNames maps each generated model struct's nested attribute paths to the",
+		"API's original property names when they differ from the snake_case Terraform",
+		"attribute names. Paths are dot-joined tfsdk attribute names; collection",
+		"elements are denoted with a \"*\" segment (e.g. \"modules.*.symbol\"). Request",
+		"bodies and responses use the API's names for nested objects through this map.",
+	)
+	f.AddDecl(astgen.VarDeclGen(astgen.VarSpec("wireNames", nil,
+		astgen.MultilineCompositeLit(astgen.MapType(str, astgen.MapType(str, str)), models...))))
+	return GoCodeAST("internal/provider/wire_names.go", f.AST())
+}
+
+// providerWireNames returns the wireNames entries by model struct name.
+func providerWireNames(provider *ir.ProviderIR) map[string]map[string]string {
 	byModel := map[string]map[string]string{}
 	for _, r := range provider.Resources {
 		wireNamesForModel(byModel, resourceModelName(r), r.Schema)
@@ -57,27 +71,7 @@ func renderWireNames(provider *ir.ProviderIR) string {
 		wireNamesForModel(byModel, ephemeralResourceModelName(er), er.ConfigSchema)
 		wireNamesForModel(byModel, ephemeralResourceModelName(er), er.ResultSchema)
 	}
-
-	models := make([]string, 0, len(byModel))
-	for m := range byModel {
-		models = append(models, m)
-	}
-	sort.Strings(models)
-
-	var b strings.Builder
-	for _, m := range models {
-		paths := make([]string, 0, len(byModel[m]))
-		for p := range byModel[m] {
-			paths = append(paths, p)
-		}
-		sort.Strings(paths)
-		fmt.Fprintf(&b, "\t%q: {\n", m)
-		for _, p := range paths {
-			fmt.Fprintf(&b, "\t\t%q: %q,\n", p, byModel[m][p])
-		}
-		fmt.Fprintf(&b, "\t},\n")
-	}
-	return b.String()
+	return byModel
 }
 
 // wireNamesForModel records the wire names of a model's schema into byModel.
@@ -108,10 +102,19 @@ func collectObjectWireNames(s ir.ObjectSchemaIR, prefix string, out map[string]s
 		if attr.WireName != "" && attr.WireName != attr.Name {
 			out[path] = attr.WireName
 		}
+		if attr.WireDirection == ir.WireRequest && prefix != "" {
+			// Responses never have the property. Top-level attributes say so
+			// in the tag of their model field.
+			out[path+"#request"] = "true"
+		}
 		collectSchemaWireNames(attr.Schema, path+".", out)
 	}
 	for _, block := range s.Blocks {
-		collectObjectWireNames(block.Schema, prefix+block.Name+".", out)
+		path := prefix + block.Name + "."
+		if block.NestingMode != ir.NestingSingle {
+			path += "*."
+		}
+		collectObjectWireNames(block.Schema, path, out)
 	}
 }
 
@@ -127,7 +130,22 @@ func collectSchemaWireNames(s ir.SchemaIR, prefix string, out map[string]string)
 		for _, variant := range s.Union.Variants {
 			collectSchemaWireNames(variant, prefix, out)
 		}
+		// The variants need not declare the discriminator themselves.
+		if merged := schema.MergedDiscriminatedUnion(s); merged != nil {
+			collectObjectWireNames(ir.ObjectSchemaIR{Attributes: merged.Attributes[:1]}, prefix, out)
+		}
 		return
+	}
+	if s.VariantUnion {
+		// A variant object is marked with the reserved "#union" suffix (an
+		// attribute name cannot contain "#"); the value lists the variant
+		// attributes in spec order, the order the conversion tries them when
+		// decoding a response value.
+		names := make([]string, 0, len(s.Attributes))
+		for _, attr := range s.Attributes {
+			names = append(names, attr.Name)
+		}
+		out[strings.TrimSuffix(prefix, ".")+"#union"] = strings.Join(names, ",")
 	}
 	collectObjectWireNames(ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks}, prefix, out)
 }

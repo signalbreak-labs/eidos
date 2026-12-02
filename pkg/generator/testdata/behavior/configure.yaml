@@ -1,0 +1,27 @@
+openapi: 3.0.3
+info: {title: Configured, version: "1"}
+servers: [{url: "https://default.example.com/v1"}]
+security: [{tok: []}, {header: []}]
+paths:
+  /default:
+    get:
+      operationId: getDefault
+      responses: &ok
+        "200": {description: ok, content: {application/json: {schema: {type: object, properties: {state: {type: string}}}}}}
+  /public:
+    get: {operationId: getPublic, security: [], responses: *ok}
+  /both:
+    get: {operationId: getBoth, security: [{header: [], query: []}], responses: *ok}
+  /basic:
+    get: {operationId: getBasic, security: [{user: []}], responses: *ok}
+  /machine:
+    get: {operationId: getMachine, security: [{machine: []}], responses: *ok}
+components:
+  securitySchemes:
+    tok: {type: http, scheme: Bearer}
+    user: {type: http, scheme: BASIC}
+    header: {type: apiKey, in: header, name: X-Unusual}
+    query: {type: apiKey, in: query, name: q}
+    machine:
+      type: oauth2
+      flows: {clientCredentials: {tokenUrl: "https://default.example.com/token", scopes: {}}}

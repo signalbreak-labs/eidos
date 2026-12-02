@@ -1,0 +1,368 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestNoteResource_Create_Happy exercises NoteResource.createRemote against an httptest mock: happy path returns the success status and an identifier in the body.
+func TestNoteResource_Create_Happy(t *testing.T) {
+	r := &NoteResource{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/notes", form: map[string]string{"body": "example-id", "pages": "1", "pinned": "true", "title": "example-id"}}, 201, "{\"noteId\":\"example-id\"}"))}
+	m := NoteResourceModel{Body: types.StringValue("example-id"), NoteId: types.StringUnknown(), Pages: types.Int64Value(1), Pinned: types.BoolValue(true), Title: types.StringValue("example-id")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestNoteResource_Create_NilClient exercises NoteResource.createRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestNoteResource_Create_NilClient(t *testing.T) {
+	r := &NoteResource{}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestNoteResource_Create_BuildError exercises NoteResource.createRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestNoteResource_Create_BuildError(t *testing.T) {
+	r := &NoteResource{client: newMalformedBaseURLClient(t)}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestNoteResource_Create_SendError exercises NoteResource.createRemote against an httptest mock: transport error surfaces Could not send request.
+func TestNoteResource_Create_SendError(t *testing.T) {
+	r := &NoteResource{client: newTransportErrorClient(t)}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestNoteResource_Create_APIError exercises NoteResource.createRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestNoteResource_Create_APIError(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error creating form-data-api_note")
+}
+
+// TestNoteResource_Create_APIErrorReadBody exercises NoteResource.createRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestNoteResource_Create_APIErrorReadBody(t *testing.T) {
+	r := &NoteResource{client: newMockClientReadErrorBody(t, 500)}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestNoteResource_Create_InvalidJSON exercises NoteResource.createRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestNoteResource_Create_InvalidJSON(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 200, "{{")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestNoteResource_Create_MapError exercises NoteResource.createRemote against an httptest mock: a wrong-typed identifier surfaces Could not map response to state, and the object still counts as created.
+func TestNoteResource_Create_MapError(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 200, "{\"noteId\":12345}")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestNoteResource_Create_MissingID exercises NoteResource.createRemote against an httptest mock: a response without an identifier surfaces the missing-identifier diagnostic, and the object still counts as created.
+func TestNoteResource_Create_MissingID(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 200, "{}")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "which identifies the new object")
+}
+
+// TestNoteResource_Create_LocationFallback exercises NoteResource.createRemote against an httptest mock: success status with no body id but a Location header sets the string identifier from the header's trailing path segment.
+func TestNoteResource_Create_LocationFallback(t *testing.T) {
+	r := &NoteResource{client: newMockClientWithLocation(t, 200, "http://example.test/folders/example-id", "{}")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if m.NoteId.ValueString() != "example-id" {
+		t.Fatalf("identifier = %q, want %q", m.NoteId.ValueString(), "example-id")
+	}
+}
+
+// TestNoteResource_Read_Happy exercises NoteResource.readRemote against an httptest mock: happy path returns the success status and reports removed=false with no errors.
+func TestNoteResource_Read_Happy(t *testing.T) {
+	r := &NoteResource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/notes/example-id"}, 200, "{\"body\":\"value of body\",\"noteId\":\"example-id\",\"pages\":1,\"pinned\":true,\"title\":\"value of title\"}"))}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed := r.readRemote(context.Background(), &m, resp)
+	if removed {
+		t.Fatalf("expected removed=false on happy path")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "body", m.Body, types.StringValue("value of body"))
+	requireValue(t, "pages", m.Pages, types.Int64Value(1))
+	requireValue(t, "pinned", m.Pinned, types.BoolValue(true))
+	requireValue(t, "title", m.Title, types.StringValue("value of title"))
+}
+
+// TestNoteResource_Read_NilClient exercises NoteResource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestNoteResource_Read_NilClient(t *testing.T) {
+	r := &NoteResource{}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestNoteResource_Read_BuildError exercises NoteResource.readRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestNoteResource_Read_BuildError(t *testing.T) {
+	r := &NoteResource{client: newMalformedBaseURLClient(t)}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestNoteResource_Read_SendError exercises NoteResource.readRemote against an httptest mock: transport error surfaces Could not send request.
+func TestNoteResource_Read_SendError(t *testing.T) {
+	r := &NoteResource{client: newTransportErrorClient(t)}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestNoteResource_Read_NotFound exercises NoteResource.readRemote against an httptest mock: 404 reports removed=true with no error so the framework drops the resource from state.
+func TestNoteResource_Read_NotFound(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 404, "")}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed := r.readRemote(context.Background(), &m, resp)
+	if !removed {
+		t.Fatalf("expected removed=true on 404")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestNoteResource_Read_APIError exercises NoteResource.readRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestNoteResource_Read_APIError(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error reading form-data-api_note")
+}
+
+// TestNoteResource_Read_APIErrorReadBody exercises NoteResource.readRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestNoteResource_Read_APIErrorReadBody(t *testing.T) {
+	r := &NoteResource{client: newMockClientReadErrorBody(t, 500)}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestNoteResource_Read_InvalidJSON exercises NoteResource.readRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestNoteResource_Read_InvalidJSON(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 200, "{{")}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestNoteResource_Read_MapError exercises NoteResource.readRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestNoteResource_Read_MapError(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 200, "{\"noteId\":12345}")}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestNoteResource_Read_MissingPathValue exercises NoteResource.readRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestNoteResource_Read_MissingPathValue(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 404, "")}
+	m := NoteResourceModel{}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestNoteResource_Update_MissingPathValue exercises NoteResource.updateRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestNoteResource_Update_MissingPathValue(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 404, "")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &NoteResourceModel{}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestNoteResource_Update_Happy exercises NoteResource.updateRemote against an httptest mock: happy path returns the success status with no errors.
+func TestNoteResource_Update_Happy(t *testing.T) {
+	r := &NoteResource{client: newMockClient(t, respondTo(t, wantRequest{method: "PUT", path: "/notes/example-id", form: map[string]string{"body": "example-id", "pages": "1", "pinned": "true", "title": "example-id"}}, 200, "{\"noteId\":\"example-id\"}"))}
+	m := NoteResourceModel{Body: types.StringValue("example-id"), NoteId: types.StringUnknown(), Pages: types.Int64Value(1), Pinned: types.BoolValue(true), Title: types.StringValue("example-id")}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &NoteResourceModel{NoteId: types.StringValue("example-id")}, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestNoteResource_Update_NilClient exercises NoteResource.updateRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestNoteResource_Update_NilClient(t *testing.T) {
+	r := &NoteResource{}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &NoteResourceModel{NoteId: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestNoteResource_Update_BuildError exercises NoteResource.updateRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestNoteResource_Update_BuildError(t *testing.T) {
+	r := &NoteResource{client: newMalformedBaseURLClient(t)}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &NoteResourceModel{NoteId: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestNoteResource_Update_SendError exercises NoteResource.updateRemote against an httptest mock: transport error surfaces Could not send request.
+func TestNoteResource_Update_SendError(t *testing.T) {
+	r := &NoteResource{client: newTransportErrorClient(t)}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &NoteResourceModel{NoteId: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestNoteResource_Update_APIError exercises NoteResource.updateRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestNoteResource_Update_APIError(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &NoteResourceModel{NoteId: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error updating form-data-api_note")
+}
+
+// TestNoteResource_Update_APIErrorReadBody exercises NoteResource.updateRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestNoteResource_Update_APIErrorReadBody(t *testing.T) {
+	r := &NoteResource{client: newMockClientReadErrorBody(t, 500)}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &NoteResourceModel{NoteId: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestNoteResource_Update_InvalidJSON exercises NoteResource.updateRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestNoteResource_Update_InvalidJSON(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 200, "{{")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	updated := r.updateRemote(context.Background(), &m, &NoteResourceModel{NoteId: types.StringValue("example-id")}, resp)
+	if !updated {
+		t.Fatalf("the API accepted the request, so updated must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestNoteResource_Update_MapError exercises NoteResource.updateRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestNoteResource_Update_MapError(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 200, "{\"noteId\":12345}")}
+	m := NoteResourceModel{NoteId: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &NoteResourceModel{NoteId: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestNoteResource_Delete_MissingPathValue exercises NoteResource.deleteRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestNoteResource_Delete_MissingPathValue(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 404, "")}
+	m := NoteResourceModel{}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestNoteResource_Delete_Happy exercises NoteResource.deleteRemote against an httptest mock: happy path returns the success status with no errors.
+func TestNoteResource_Delete_Happy(t *testing.T) {
+	r := &NoteResource{client: newMockClient(t, respondTo(t, wantRequest{method: "DELETE", path: "/notes/example-id"}, 200, "{\"noteId\":\"example-id\"}"))}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestNoteResource_Delete_NilClient exercises NoteResource.deleteRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestNoteResource_Delete_NilClient(t *testing.T) {
+	r := &NoteResource{}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestNoteResource_Delete_BuildError exercises NoteResource.deleteRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestNoteResource_Delete_BuildError(t *testing.T) {
+	r := &NoteResource{client: newMalformedBaseURLClient(t)}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestNoteResource_Delete_SendError exercises NoteResource.deleteRemote against an httptest mock: transport error surfaces Could not send request.
+func TestNoteResource_Delete_SendError(t *testing.T) {
+	r := &NoteResource{client: newTransportErrorClient(t)}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestNoteResource_Delete_NotFoundSuccess exercises NoteResource.deleteRemote against an httptest mock: 404 is treated as already deleted and surfaces no error.
+func TestNoteResource_Delete_NotFoundSuccess(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 404, "")}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestNoteResource_Delete_APIError exercises NoteResource.deleteRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestNoteResource_Delete_APIError(t *testing.T) {
+	r := &NoteResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error deleting form-data-api_note")
+}
+
+// TestNoteResource_Delete_APIErrorReadBody exercises NoteResource.deleteRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestNoteResource_Delete_APIErrorReadBody(t *testing.T) {
+	r := &NoteResource{client: newMockClientReadErrorBody(t, 500)}
+	m := NoteResourceModel{NoteId: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

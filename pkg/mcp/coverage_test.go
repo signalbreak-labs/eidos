@@ -12,7 +12,6 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/signalbreak-labs/eidos/pkg/generator"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
@@ -24,17 +23,32 @@ paths:
   /pets:
     post:
       operationId: createPet
+      requestBody:
+        content: {application/json: {schema: {$ref: "#/components/schemas/Pet"}}}
       responses:
-        "201": {description: created}
+        "201":
+          description: created
+          content: {application/json: {schema: {$ref: "#/components/schemas/Pet"}}}
   /pets/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
     get:
       operationId: getPet
       responses:
-        "200": {description: ok}
+        "200":
+          description: ok
+          content: {application/json: {schema: {$ref: "#/components/schemas/Pet"}}}
     delete:
       operationId: deletePet
       responses:
         "200": {description: ok}
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        id: {type: string}
+        name: {type: string}
 `
 
 // TestHandleGenerate_DryRun asserts the generate tool runs the pipeline and
@@ -100,7 +114,7 @@ func TestHandleGenerate_InvalidSpec(t *testing.T) {
 // output dir (the success path) leaves StaleFiles as a non-nil slice so it
 // serializes as [] rather than null. A null stale_files is rejected by the SDK's
 // structured-output validation, which made a successful dry-run return an MCP
-// error (M-80).
+// error.
 func TestHandleGenerate_DryRunStaleFilesNeverNil(t *testing.T) {
 	outDir := t.TempDir()
 	_, out, err := HandleGenerate(context.Background(), nil, GenerateArgs{Spec: petStoreSpec, Output: outDir, DryRun: true})
@@ -111,21 +125,21 @@ func TestHandleGenerate_DryRunStaleFilesNeverNil(t *testing.T) {
 		t.Fatalf("expected valid result, got diagnostics: %+v", out.Diagnostics)
 	}
 	if out.StaleFiles == nil {
-		t.Fatalf("StaleFiles must be non-nil so it serializes as [] not null (M-80)")
+		t.Fatalf("StaleFiles must be non-nil so it serializes as [] not null")
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
 		t.Fatalf("marshal result: %v", err)
 	}
 	if bytes.Contains(b, []byte(`"stale_files":null`)) {
-		t.Errorf("stale_files serialized as null (M-80): %s", b)
+		t.Errorf("stale_files serialized as null: %s", b)
 	}
 }
 
 // TestHandleGenerate_EmitsDocsAndCoverageTests verifies MCP generate emits the
 // same complete provider the CLI does (docs, Go coverage tests) rather than a
 // bare build-only set, and that it does NOT write a canonical generator.yaml
-// into the output dir (clobber safety; the MCP caller owns the config) (M-81).
+// into the output dir (clobber safety; the MCP caller owns the config).
 func TestHandleGenerate_EmitsDocsAndCoverageTests(t *testing.T) {
 	outDir := t.TempDir()
 	_, out, err := HandleGenerate(context.Background(), nil, GenerateArgs{Spec: petStoreSpec, Output: outDir})
@@ -136,61 +150,17 @@ func TestHandleGenerate_EmitsDocsAndCoverageTests(t *testing.T) {
 		t.Fatalf("expected valid result, got diagnostics: %+v", out.Diagnostics)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "docs", "index.md")); err != nil {
-		t.Errorf("MCP generate should emit docs/index.md (M-81): %v", err)
+		t.Errorf("MCP generate should emit docs/index.md: %v", err)
 	}
 	matches, err := filepath.Glob(filepath.Join(outDir, "internal", "provider", "*_test.go"))
 	if err != nil {
 		t.Fatalf("glob test files: %v", err)
 	}
 	if len(matches) == 0 {
-		t.Errorf("MCP generate should emit Go coverage tests under internal/provider (M-81)")
+		t.Errorf("MCP generate should emit Go coverage tests under internal/provider")
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "generator.yaml")); err == nil {
-		t.Errorf("MCP generate should not write a canonical generator.yaml into the output dir (M-81)")
-	}
-}
-
-// TestSummarizeEntities_WiredFlags drives every summarizer through both wired
-// and scaffolded (unwired) entities.
-func TestSummarizeEntities_WiredFlags(t *testing.T) {
-	ds := summarizeDataSources([]ir.DataSourceIR{
-		{Name: "stats", TypeName: "stats", ReadMapping: ir.OperationMappingIR{Method: "GET", PathTemplate: "/stats"}},
-		{Name: "stub", TypeName: "stub"},
-	})
-	if len(ds) != 2 || !ds[0].Wired || ds[1].Wired {
-		t.Errorf("data sources = %+v", ds)
-	}
-
-	actions := summarizeActions([]ir.ActionIR{
-		{Name: "reboot", TypeName: "reboot", InvokeMapping: ir.OperationMappingIR{Method: "POST", PathTemplate: "/reboot"}},
-		{Name: "stub", TypeName: "stub"},
-	})
-	if len(actions) != 2 || !actions[0].Wired || actions[1].Wired {
-		t.Errorf("actions = %+v", actions)
-	}
-
-	ephs := summarizeEphemerals([]ir.EphemeralResourceIR{
-		{Name: "session", TypeName: "session", OpenMapping: ir.OperationMappingIR{Method: "POST", PathTemplate: "/sessions"}},
-		{Name: "stub", TypeName: "stub"},
-	})
-	if len(ephs) != 2 || !ephs[0].Wired || ephs[1].Wired {
-		t.Errorf("ephemerals = %+v", ephs)
-	}
-
-	lists := summarizeLists([]ir.ListResourceIR{
-		{Name: "pets", TypeName: "pets", ListMapping: ir.OperationMappingIR{Method: "GET", PathTemplate: "/pets"}},
-		{Name: "stub", TypeName: "stub"},
-	})
-	if len(lists) != 2 || !lists[0].Wired || lists[1].Wired {
-		t.Errorf("lists = %+v", lists)
-	}
-
-	fns := summarizeFunctions([]ir.FunctionIR{
-		{Name: "now", TypeName: "now", SourceOperation: "getNow"},
-		{Name: "stub", TypeName: "stub"},
-	})
-	if len(fns) != 2 || !fns[0].Wired || fns[1].Wired {
-		t.Errorf("functions = %+v", fns)
+		t.Errorf("MCP generate should not write a canonical generator.yaml into the output dir")
 	}
 }
 
@@ -245,7 +215,7 @@ func TestCollectionSchemaIssues(t *testing.T) {
 }
 
 // TestInspectErrorResult asserts the per-tool error-result constructor produces
-// a body that validates against eidos/inspect's OutputSchema: valid=false with
+// a body that validates against eidos_inspect's OutputSchema: valid=false with
 // an error diagnostic and every required array field a non-nil empty slice. The
 // SDK validates the structured return value against the OutputSchema, so a
 // zero-value InspectResult{} (nil slices → JSON null) would be rejected with
@@ -291,33 +261,6 @@ func TestRecoverHandler_PanicPath(t *testing.T) {
 	}
 }
 
-// TestWriteProvider_WritesFiles asserts writeProvider emits files into dir.
-func TestWriteProvider_WritesFiles(t *testing.T) {
-	pir := &ir.ProviderIR{
-		Name:    "petstore",
-		Version: "1.0.0",
-		Resources: []ir.ResourceIR{{
-			Name:     "pet",
-			TypeName: "pet",
-			Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
-				{Name: "id", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
-			}},
-			CRUDMapping: ir.CRUDMappingIR{
-				Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/pets"},
-				Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: "/pets/{id}"},
-				Delete: ir.OperationMappingIR{Method: "DELETE", PathTemplate: "/pets/{id}"},
-			},
-		}},
-	}
-	entries, err := writeProvider(t.TempDir(), pir, generator.DefaultCollectOptions(), true, nil)
-	if err != nil {
-		t.Fatalf("writeProvider error: %v", err)
-	}
-	if len(entries) == 0 {
-		t.Error("expected provider files to be planned")
-	}
-}
-
 // TestHandleInspect_Counts asserts the explicit counts block matches the
 // resource/data-source/action slices and the wired/scaffolded split. The pet
 // store fixture yields one wired managed resource and nothing else.
@@ -348,7 +291,7 @@ func TestHandleInspect_Counts(t *testing.T) {
 
 // TestHandleGenerate_DryRunFlagFileListAndStale asserts dry_run returns the
 // planned file list without writing, flags pre-existing planned files as
-// would-overwrite, and lists unrelated files in --output as stale.
+// would-overwrite, and says nothing about files eidos did not generate.
 func TestHandleGenerate_DryRunFlagFileListAndStale(t *testing.T) {
 	outDir := t.TempDir()
 
@@ -373,7 +316,7 @@ func TestHandleGenerate_DryRunFlagFileListAndStale(t *testing.T) {
 	}
 
 	// Pre-create one planned file (to trigger would-overwrite) and one unrelated
-	// file (to surface as stale), then re-run the dry-run.
+	// file, then re-run the dry-run.
 	plannedPath := filepath.Join(outDir, filepath.FromSlash(out.Files[0].Path))
 	if err := os.MkdirAll(filepath.Dir(plannedPath), 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -392,14 +335,8 @@ func TestHandleGenerate_DryRunFlagFileListAndStale(t *testing.T) {
 	if !out2.Files[0].WouldOverwrite {
 		t.Errorf("expected %q to be flagged would-overwrite", out2.Files[0].Path)
 	}
-	found := false
-	for _, s := range out2.StaleFiles {
-		if s == "leftover.go" {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("expected leftover.go in stale files, got %v", out2.StaleFiles)
+	if len(out2.StaleFiles) != 0 {
+		t.Errorf("stale files = %v, want none: the directory has no files from a previous run", out2.StaleFiles)
 	}
 	// Dry-run must not have written anything: the pre-created planned file is
 	// unchanged.
@@ -458,7 +395,7 @@ func TestHandleGenerate_VerifyCompiles(t *testing.T) {
 	if !out.Valid {
 		t.Fatalf("expected valid result, got diagnostics: %+v", out.Diagnostics)
 	}
-	if !out.VerifyOK {
+	if out.VerifyOK == nil || !*out.VerifyOK {
 		t.Fatalf("expected verify_ok=true, got false; verify_output=%s diagnostics=%+v", out.VerifyOutput, out.Diagnostics)
 	}
 }
@@ -492,7 +429,7 @@ func TestTruncateForJSON(t *testing.T) {
 }
 
 // TestHandleValidateSchemas_ErrorPaths drives the normalizeSpec, normalizeConfig,
-// and mergeConfigIntoSpec error branches of HandleValidateSchemas, each of which
+// and spec parse error branches of HandleValidateSchemas, each of which
 // must produce a valid=false result with diagnostics rather than an error.
 func TestHandleValidateSchemas_ErrorPaths(t *testing.T) {
 	// normalizeSpec rejects an unsupported spec type.
@@ -513,7 +450,7 @@ func TestHandleValidateSchemas_ErrorPaths(t *testing.T) {
 		t.Errorf("expected invalid result for unresolvable config, got %+v", out)
 	}
 
-	// mergeConfigIntoSpec fails when the spec is not JSON/YAML and a config is set.
+	// The spec is not JSON/YAML and a config is set.
 	_, out, err = HandleValidateSchemas(context.Background(), nil, ValidateSchemasArgs{Spec: "not: [valid", Config: "provider:\n  name: x\n"})
 	if err != nil {
 		t.Fatalf("HandleValidateSchemas error: %v", err)
@@ -524,7 +461,7 @@ func TestHandleValidateSchemas_ErrorPaths(t *testing.T) {
 }
 
 // TestHandleOverridePreview_ErrorPaths drives the same three error branches for
-// eidos/override-preview.
+// eidos_override_preview.
 func TestHandleOverridePreview_ErrorPaths(t *testing.T) {
 	// normalizeSpec rejects an unsupported spec type.
 	_, out, err := HandleOverridePreview(context.Background(), nil, OverridePreviewArgs{Spec: 42, Config: "provider:\n  name: x\n"})
@@ -544,7 +481,7 @@ func TestHandleOverridePreview_ErrorPaths(t *testing.T) {
 		t.Errorf("expected invalid result for unresolvable config, got %+v", out)
 	}
 
-	// mergeConfigIntoSpec fails when the spec is not JSON/YAML and a config is set.
+	// The spec is not JSON/YAML and a config is set.
 	_, out, err = HandleOverridePreview(context.Background(), nil, OverridePreviewArgs{Spec: "not: [valid", Config: "provider:\n  name: x\n"})
 	if err != nil {
 		t.Fatalf("HandleOverridePreview error: %v", err)
@@ -560,6 +497,9 @@ func TestSummarizeResources_UpdateAndWired(t *testing.T) {
 	rs := summarizeResources([]ir.ResourceIR{
 		{
 			Name: "pet", TypeName: "pet",
+			Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+				{Name: "id", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+			}},
 			CRUDMapping: ir.CRUDMappingIR{
 				Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/pets"},
 				Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: "/pets/{id}"},

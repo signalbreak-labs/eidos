@@ -1,17 +1,21 @@
 package mcp
 
 import (
+	"log/slog"
+
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// NewServer returns an MCP server that advertises the eidos/* tools —
-// generate-config, inspect, generate, validate-schemas, override-preview,
-// lookup, and suggest-resources. It can be connected to a reference MCP host or
-// run over stdio by the command wiring in cmd/eidos.
-func NewServer(version string) *sdkmcp.Server {
+// NewServer returns an MCP server that advertises the eidos tools:
+// eidos_generate_config, eidos_inspect, eidos_generate, eidos_validate_schemas,
+// eidos_override_preview, eidos_lookup and eidos_suggest_resources. It can be
+// connected to a reference MCP host or run over stdio by the command wiring in
+// cmd/eidos. The SDK reports its problems (invalid tool definitions, session
+// errors) to logger.
+func NewServer(version string, logger *slog.Logger) *sdkmcp.Server {
 	server := sdkmcp.NewServer(
 		&sdkmcp.Implementation{Name: "eidos", Version: version},
-		nil,
+		&sdkmcp.ServerOptions{Logger: logger},
 	)
 
 	sdkmcp.AddTool(server, GenerateConfigTool(), HandleGenerateConfig)

@@ -1,0 +1,4 @@
+ephemeral "token-api_create_token" "example" {
+  name        = "example"
+  ttl_seconds = 0
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -26,6 +27,7 @@ const (
 	DefaultProtocolVersion = 6
 
 	namingTransformSnakeCase           = "snake_case"
+	polymorphismStrategyDynamicUnion   = "dynamic_union"
 	polymorphismStrategySplitResources = "split_resources"
 )
 
@@ -53,12 +55,12 @@ type Config struct {
 	// UsePutAsCreate is the kill-switch for PUT-as-create inference. When nil
 	// (the field is absent, the auto-generator's natural state) or true, a CRUD
 	// group with no collection POST but an instance PUT+GET+DELETE uses the PUT
-	// as the Create (upsert) — default-on. When false, PUT-as-create is disabled
-	// globally and those groups revert to the legacy scaffold behavior. It is a
+	// as the Create (upsert) — default-on. When false, such groups are no
+	// resources: their operations become data sources and actions. It is a
 	// *bool so the absent field is distinguishable from an explicit false (the
 	// zero value of a plain bool), which is what makes "unset = on" legible. The
 	// per-resource escape hatch is skip: true, not generate_resource: false
-	// (GenerateResource is opt-in only and silently ignores false).
+	// (GenerateResource is opt-in only, and Validate warns about false).
 	UsePutAsCreate *bool `yaml:"use_put_as_create,omitempty" json:"use_put_as_create,omitempty"`
 	// SignRelease is the opt-out for GPG signing of generated release
 	// artifacts. Signed checksums are default-on: when nil (the field is absent,
@@ -72,6 +74,16 @@ type Config struct {
 	SignRelease *bool            `yaml:"sign_release,omitempty" json:"sign_release,omitempty"`
 	Generation  GenerationConfig `yaml:"generation,omitempty" json:"generation,omitempty"`
 	Spec        SpecConfig       `yaml:"spec,omitempty" json:"spec,omitempty"`
+	// GoModule tunes the generated provider's go.mod: the go directive, an
+	// optional toolchain line, and minimum module versions (e.g. to pick up a
+	// security fix in an indirect dependency before eidos raises its floors).
+	// Nil uses the built-in defaults.
+	GoModule *GoModuleConfig `yaml:"go_module,omitempty" json:"go_module,omitempty"`
+	// MaxRecursionDepth is how many times a recursive schema (an item that
+	// contains items) is expanded before the recursion is cut; the property
+	// that would recurse deeper is left out of the generated schema. Zero
+	// uses the default (2).
+	MaxRecursionDepth int `yaml:"max_recursion_depth,omitempty" json:"max_recursion_depth,omitempty"`
 	// Limits caps generated output sizes against Terraform platform limits
 	// (provider schema, docs files, descriptions). Nil uses the built-in
 	// defaults; see LimitsConfig.
@@ -83,16 +95,70 @@ type Config struct {
 	Warnings []string `yaml:"-" json:"-"`
 }
 
-// SpecConfig captures the source OpenAPI spec referenced by a starter
-// generator.yaml. It is documentary today but is part of Config so that the
-// spec section round-trips through LoadBytes instead of being silently dropped.
+// GoModuleConfig customizes the generated provider's go.mod.
+//
+// GoVersion is the go directive ("1.26.0"); it replaces eidos's default, the
+// lowest version that the pinned dependencies allow. Toolchain adds a toolchain line ("go1.26.10") so
+// builds use a patched toolchain. Require maps a module path to the version to
+// require; it overrides eidos's pin for the same module (direct or indirect)
+// and adds any other module as an indirect requirement.
+type GoModuleConfig struct {
+	GoVersion string            `yaml:"go_version,omitempty" json:"go_version,omitempty"`
+	Toolchain string            `yaml:"toolchain,omitempty" json:"toolchain,omitempty"`
+	Require   map[string]string `yaml:"require,omitempty" json:"require,omitempty"`
+}
+
+var (
+	goDirectiveRe   = regexp.MustCompile(`^1\.\d+(\.\d+)?$`)
+	goToolchainRe   = regexp.MustCompile(`^go1\.\d+(\.\d+)?$`)
+	moduleVersionRe = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+incompatible)?$`)
+	modulePathRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~/-]*$`)
+)
+
+// maxRecursionDepthLimit caps max_recursion_depth: every level multiplies
+// the generated schema of a recursive type, so an unbounded value could
+// produce a provider schema too large to load.
+const maxRecursionDepthLimit = 10
+
+// validateGoModuleConfig rejects malformed go_module values fail-loud: each
+// value is written verbatim into go.mod, so a typo would otherwise produce a
+// module that does not parse.
+func validateGoModuleConfig(gm *GoModuleConfig) []error {
+	if gm == nil {
+		return nil
+	}
+	var errs []error
+	if v := strings.TrimSpace(gm.GoVersion); v != "" && !goDirectiveRe.MatchString(v) {
+		errs = append(errs, fmt.Errorf("go_module.go_version %q must look like 1.26 or 1.26.0", gm.GoVersion))
+	}
+	if v := strings.TrimSpace(gm.Toolchain); v != "" && !goToolchainRe.MatchString(v) {
+		errs = append(errs, fmt.Errorf("go_module.toolchain %q must look like go1.26.10", gm.Toolchain))
+	}
+	paths := make([]string, 0, len(gm.Require))
+	for path := range gm.Require {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		if !modulePathRe.MatchString(path) || !strings.Contains(path, ".") {
+			errs = append(errs, fmt.Errorf("go_module.require: %q is not a module path", path))
+		}
+		if v := gm.Require[path]; !moduleVersionRe.MatchString(v) {
+			errs = append(errs, fmt.Errorf("go_module.require[%q]: %q is not a semantic version such as v1.2.3", path, v))
+		}
+	}
+	return errs
+}
+
+// SpecConfig says where the OpenAPI spec is. The CLI uses Path and Auth when
+// there are no flags for them. Format is for information only.
 type SpecConfig struct {
 	Path   string `yaml:"path,omitempty" json:"path,omitempty"`
 	Format string `yaml:"format,omitempty" json:"format,omitempty"`
 	// Auth is optional authentication for fetching a remote (http/https) spec
 	// URL. Credentials are referenced only by environment variable name — never
 	// by inline value — and are resolved at fetch time, mirroring AuthConfig's
-	// EnvVar pattern (PROJECT_DESIGN §23). CLI flags override it when both are set.
+	// EnvVar pattern. CLI flags override it when both are set.
 	Auth *SpecAuthConfig `yaml:"auth,omitempty" json:"auth,omitempty"`
 }
 
@@ -142,7 +208,7 @@ type ProviderConfig struct {
 // (e.g. "github.com/JUSTINWMYLES/gigavuecore" → "JUSTINWMYLES"); empty when
 // neither is set, so the caller falls back to the provider name. Without this,
 // the generated README advertised a registry address under a namespace that
-// may not exist (§3.9).
+// may not exist.
 func (p ProviderConfig) RegistryNamespace() string {
 	if ns := strings.TrimSpace(p.Namespace); ns != "" {
 		return ns
@@ -216,15 +282,27 @@ type ServerVariableConfig struct {
 // Providing ResourceName overwrites the resource's Name, TypeName, and
 // FullName with toHumanName(ResourceName).
 type ResourceOverride struct {
-	Schema             string         `yaml:"schema,omitempty" json:"schema,omitempty"`
-	Operation          string         `yaml:"operation,omitempty" json:"operation,omitempty"`
-	ResourceName       string         `yaml:"resource_name,omitempty" json:"resource_name,omitempty"`
-	DatasourceName     string         `yaml:"datasource_name,omitempty" json:"datasource_name,omitempty"`
-	IDAttribute        string         `yaml:"id_attribute,omitempty" json:"id_attribute,omitempty"`
-	ImportFormat       string         `yaml:"import_format,omitempty" json:"import_format,omitempty"`
-	Timeouts           *TimeoutConfig `yaml:"timeouts,omitempty" json:"timeouts,omitempty"`
-	ForceNew           []string       `yaml:"force_new,omitempty" json:"force_new,omitempty"`
-	ComputedAttributes []string       `yaml:"computed_attributes,omitempty" json:"computed_attributes,omitempty"`
+	Schema         string `yaml:"schema,omitempty" json:"schema,omitempty"`
+	Operation      string `yaml:"operation,omitempty" json:"operation,omitempty"`
+	ResourceName   string `yaml:"resource_name,omitempty" json:"resource_name,omitempty"`
+	DatasourceName string `yaml:"datasource_name,omitempty" json:"datasource_name,omitempty"`
+	IDAttribute    string `yaml:"id_attribute,omitempty" json:"id_attribute,omitempty"`
+	ImportFormat   string `yaml:"import_format,omitempty" json:"import_format,omitempty"`
+	// AllowComputedImport says whether the resource can be imported by a
+	// Computed-only (server-assigned) identifier, whose value the practitioner
+	// looks up in the API or its UI. It can unless this is false.
+	AllowComputedImport *bool          `yaml:"allow_computed_import,omitempty" json:"allow_computed_import,omitempty"`
+	Timeouts            *TimeoutConfig `yaml:"timeouts,omitempty" json:"timeouts,omitempty"`
+	ForceNew            []string       `yaml:"force_new,omitempty" json:"force_new,omitempty"`
+	ComputedAttributes  []string       `yaml:"computed_attributes,omitempty" json:"computed_attributes,omitempty"`
+	// UseStateForUnknown names Computed attributes whose value does not change
+	// on an in-place update (e.g. created_at), so the plan reuses the prior
+	// state value instead of showing "(known after apply)". Like force_new it
+	// is scoped: a bare name matches a top-level attribute and a nested
+	// attribute is addressed by path ("items[].id"). A Computed-only resource
+	// identifier gets UseStateForUnknown automatically. Attributes the server
+	// changes on update (version, updated_at) must not be listed.
+	UseStateForUnknown []string `yaml:"use_state_for_unknown,omitempty" json:"use_state_for_unknown,omitempty"`
 	// ExcludeAttributes names attributes to remove from the resource schema
 	// entirely. A child resource that manages a nested collection separately
 	// (e.g. port_filter_rule) needs the parent to stop exposing the collection
@@ -241,8 +319,8 @@ type ResourceOverride struct {
 	// override wire a resource whose create path differs from its read/delete
 	// path (e.g. MyCloud dashboards: POST /dashboards/db vs
 	// GET|DELETE /dashboards/uid/{uid}). When set, the override builds a
-	// managed resource from these operations instead of relying on inference
-	// (G8). Operation is the seed/match operation.
+	// managed resource from these operations instead of relying on inference.
+	// Operation is the seed/match operation.
 	CreateOperation string `yaml:"create_operation,omitempty" json:"create_operation,omitempty"`
 	ReadOperation   string `yaml:"read_operation,omitempty" json:"read_operation,omitempty"`
 	UpdateOperation string `yaml:"update_operation,omitempty" json:"update_operation,omitempty"`
@@ -294,11 +372,16 @@ type ResourceOverride struct {
 	// value at that level, which sidesteps a collection split across sibling
 	// arrays (passRules/dropRules) since the child's identifier is unique
 	// across them. The generated read selects the element whose identifier
-	// matches state (G39) instead of applying the whole parent.
+	// matches state instead of applying the whole parent.
 	ReadCollectionPath string               `yaml:"read_collection_path,omitempty" json:"read_collection_path,omitempty"`
 	SchemaVersion      int                  `yaml:"schema_version,omitempty" json:"schema_version,omitempty"`
 	StateUpgrades      []StateUpgradeConfig `yaml:"state_upgrades,omitempty" json:"state_upgrades,omitempty"`
 	Description        string               `yaml:"description,omitempty" json:"description,omitempty"`
+	// DatasourceDescription replaces the description of the data source the
+	// generate_datasource opt-in emits for this resource (which otherwise comes
+	// from the read operation's description or summary), e.g. to document the
+	// permissions the read needs.
+	DatasourceDescription string `yaml:"datasource_description,omitempty" json:"datasource_description,omitempty"`
 }
 
 // StateUpgradeConfig describes a single state migration from a prior schema
@@ -329,7 +412,7 @@ type StateUpgradeConfig struct {
 // dotted location of the attribute within the resource schema (e.g.
 // "owner.password" for a nested attribute); for a top-level attribute Path
 // equals Name. Path is recorded so that two attributes sharing a leaf name at
-// different nesting levels do not collapse into a single config entry (L-30).
+// different nesting levels do not collapse into a single config entry.
 type WriteOnlyAttribute struct {
 	Name        string `yaml:"name" json:"name"`
 	Path        string `yaml:"path,omitempty" json:"path,omitempty"`
@@ -354,6 +437,9 @@ type DatasourceOverride struct {
 	Operation      string `yaml:"operation,omitempty" json:"operation,omitempty"`
 	Name           string `yaml:"name,omitempty" json:"name,omitempty"`
 	DatasourceName string `yaml:"datasource_name,omitempty" json:"datasource_name,omitempty"`
+	// Description replaces the data source's description (which otherwise
+	// comes from the read operation's description or summary).
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 }
 
 // ActionOverride customizes an action mapping.
@@ -424,7 +510,7 @@ type ListResourceOverride struct {
 //
 // Optional is a *bool so an omitted `optional:` key is distinguishable from an
 // explicit `optional: false`. A description-only override must not flip an
-// existing spec-optional filter to Required (M-7).
+// existing spec-optional filter to Required.
 type ListConfigSchema struct {
 	Name        string `yaml:"name" json:"name"`
 	Type        string `yaml:"type,omitempty" json:"type,omitempty"`
@@ -476,13 +562,17 @@ type ClientConfig struct {
 	BaseURLTemplate string    `yaml:"base_url_template,omitempty" json:"base_url_template,omitempty"`
 	UserAgent       string    `yaml:"user_agent,omitempty" json:"user_agent,omitempty"`
 	Timeout         *Duration `yaml:"timeout,omitempty" json:"timeout,omitempty"`
-	RetryMax        int       `yaml:"retry_max,omitempty" json:"retry_max,omitempty"`
+	RetryMax        *int      `yaml:"retry_max,omitempty" json:"retry_max,omitempty"`
 	RetryWaitMin    *Duration `yaml:"retry_wait_min,omitempty" json:"retry_wait_min,omitempty"`
 	RetryWaitMax    *Duration `yaml:"retry_wait_max,omitempty" json:"retry_wait_max,omitempty"`
 }
 
 // AuthConfig describes provider-level authentication configuration.
 type AuthConfig struct {
+	// Name is the name of the security scheme in the specification that the
+	// entry is for. Without it, the entry is for the first scheme of its type
+	// that no other entry is for.
+	Name            string `yaml:"name,omitempty" json:"name,omitempty"`
 	Scheme          string `yaml:"scheme" json:"scheme"`
 	HeaderName      string `yaml:"header_name,omitempty" json:"header_name,omitempty"`
 	EnvVar          string `yaml:"env_var,omitempty" json:"env_var,omitempty"`
@@ -495,12 +585,16 @@ type AuthConfig struct {
 
 // SecurityConfig selects which security scheme the generated provider uses when
 // the spec declares multiple global security requirements (OpenAPI OR: any one
-// suffices). When unset, eidos applies every declared scheme (AND) and warns
-// (G6). Setting Scheme to a declared scheme name restricts the provider to that
+// suffices). When unset, eidos applies every declared scheme (AND) and warns.
+// Setting Scheme to a declared scheme name restricts the provider to that
 // scheme, so practitioners authenticate with one alternative.
 type SecurityConfig struct {
 	Scheme string `yaml:"scheme,omitempty" json:"scheme,omitempty"`
 }
+
+// OpenIDConnectFlow is the flow of oauth2 auth entries for OpenID Connect
+// schemes.
+const OpenIDConnectFlow = "openIdConnect"
 
 // ValidateAuth reports the validation errors for a single AuthConfig entry. It
 // is exported so callers that build auth configuration programmatically (e.g.
@@ -515,25 +609,40 @@ func ValidateAuth(ac AuthConfig) []error {
 	if !validAuthSchemes[ac.Scheme] {
 		return []error{fmt.Errorf("scheme must be one of: apiKey, oauth2, basic, bearer")}
 	}
+	// An entry with a name only changes what it sets. One without a name has to
+	// describe its scheme.
+	named := strings.TrimSpace(ac.Name) != ""
+	require := func(value, format string, args ...any) {
+		if !named && strings.TrimSpace(value) == "" {
+			errs = append(errs, fmt.Errorf(format, args...))
+		}
+	}
 	switch ac.Scheme {
 	case "apiKey":
-		if strings.TrimSpace(ac.HeaderName) == "" && strings.TrimSpace(ac.EnvVar) == "" {
-			errs = append(errs, fmt.Errorf("apiKey requires header_name or env_var"))
-		}
+		require(ac.HeaderName+ac.EnvVar, "apiKey requires header_name or env_var")
 	case "oauth2":
-		if strings.TrimSpace(ac.Flow) == "" {
-			errs = append(errs, fmt.Errorf("oauth2 requires flow"))
+		switch ac.Flow {
+		case "client_credentials", "authorization_code":
+			require(ac.TokenURL, "oauth2 requires token_url")
+			require(ac.ClientIDEnv, "oauth2 flow %q requires client_id_env", ac.Flow)
+			require(ac.ClientSecretEnv, "oauth2 flow %q requires client_secret_env", ac.Flow)
+		case "password":
+			require(ac.TokenURL, "oauth2 requires token_url")
+		case "implicit", OpenIDConnectFlow:
+			// There is no token endpoint, or discovery finds it.
+		case "":
+			require(ac.Flow, "oauth2 requires flow")
+		default:
+			errs = append(errs, fmt.Errorf("oauth2 flow must be one of: client_credentials, password, authorization_code, implicit, %s; got %q", OpenIDConnectFlow, ac.Flow))
 		}
-		if strings.TrimSpace(ac.TokenURL) == "" {
-			errs = append(errs, fmt.Errorf("oauth2 requires token_url"))
-		}
-		if ac.Flow == "client_credentials" || ac.Flow == "authorization_code" {
-			if strings.TrimSpace(ac.ClientIDEnv) == "" {
-				errs = append(errs, fmt.Errorf("oauth2 flow %q requires client_id_env", ac.Flow))
-			}
-			if strings.TrimSpace(ac.ClientSecretEnv) == "" {
-				errs = append(errs, fmt.Errorf("oauth2 flow %q requires client_secret_env", ac.Flow))
-			}
+	}
+	for _, err := range []error{
+		validateEnvVar("env_var", ac.EnvVar),
+		validateEnvVar("client_id_env", ac.ClientIDEnv),
+		validateEnvVar("client_secret_env", ac.ClientSecretEnv),
+	} {
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errs
@@ -559,10 +668,14 @@ type TimeoutConfig struct {
 type PaginationConfig struct {
 	Style            string `yaml:"style,omitempty" json:"style,omitempty"`
 	PageParam        string `yaml:"page_param,omitempty" json:"page_param,omitempty"`
+	PageStart        *int   `yaml:"page_start,omitempty" json:"page_start,omitempty"`
+	PageUnit         string `yaml:"page_unit,omitempty" json:"page_unit,omitempty"`
 	PerPageParam     string `yaml:"per_page_param,omitempty" json:"per_page_param,omitempty"`
+	PageSize         int    `yaml:"page_size,omitempty" json:"page_size,omitempty"`
 	TotalCountHeader string `yaml:"total_count_header,omitempty" json:"total_count_header,omitempty"`
 	NextLinkHeader   string `yaml:"next_link_header,omitempty" json:"next_link_header,omitempty"`
 	CursorField      string `yaml:"cursor_field,omitempty" json:"cursor_field,omitempty"`
+	CursorParam      string `yaml:"cursor_param,omitempty" json:"cursor_param,omitempty"`
 }
 
 // PolymorphismConfig controls oneOf/anyOf generation strategy.
@@ -580,7 +693,9 @@ type DiscriminatorConfig struct {
 
 // OneOfOverride maps a schema's oneOf to a set of variants.
 type OneOfOverride struct {
-	Schema        string               `yaml:"schema" json:"schema"`
+	Schema string `yaml:"schema" json:"schema"`
+	// Strategy overrides the global strategy for this schema.
+	Strategy      string               `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 	Variants      []Variant            `yaml:"variants,omitempty" json:"variants,omitempty"`
 	Discriminator *DiscriminatorConfig `yaml:"discriminator,omitempty" json:"discriminator,omitempty"`
 }
@@ -621,11 +736,11 @@ type DynamicReleaseConfig struct {
 	// Enabled turns on generation of the regenerate-and-release workflow.
 	Enabled bool `yaml:"enabled" json:"enabled"`
 	// Image is the eidos CI image reference the workflow runs in. Defaults to
-	// ghcr.io/signalbreak-labs/eidos:latest when empty.
+	// the image of the running release, or the latest one, when empty.
 	Image string `yaml:"image,omitempty" json:"image,omitempty"`
 	// SpecPath is the path to the OpenAPI spec, relative to the provider repo
-	// root, that the workflow regenerates from. Defaults to spec.yaml when
-	// empty.
+	// root, that the workflow regenerates from, or a URL. Defaults to
+	// spec.path, or else to the spec of the run if that is in the repository.
 	SpecPath string `yaml:"spec_path,omitempty" json:"spec_path,omitempty"`
 }
 
@@ -715,7 +830,7 @@ func formatDuration(d time.Duration) string {
 	// d == math.MinInt64 (|MinInt64| = 2^63 does not fit), and the previous
 	// workaround time.Duration(uint64(d)) merely wrapped back to MinInt64 — a
 	// no-op that produced a malformed "-" output. -(d+1)+1 equals -d for every
-	// negative d while never overflowing (d+1 is representable) (N-43).
+	// negative d while never overflowing (d+1 is representable).
 	var mag uint64
 	if d < 0 {
 		sign = "-"
@@ -766,7 +881,7 @@ func Load(path string) (*Config, error) {
 // LoadBytes parses generator.yaml bytes into a Config, applies defaults, and validates it.
 func LoadBytes(data []byte) (*Config, error) {
 	// Empty, whitespace-only, or comment-only configs fail yaml's Decode with a
-	// bare "EOF" — accurate but useless (N-41). Reject them with an actionable
+	// bare "EOF" — accurate but useless. Reject them with an actionable
 	// message before decoding.
 	if !hasYAMLContent(data) {
 		return nil, fmt.Errorf("generator.yaml is empty or contains only whitespace/comments; provide a config with at least a provider.name")
@@ -782,7 +897,7 @@ func LoadBytes(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("failed to unmarshal generator.yaml: %w", err)
 	}
 	// A concatenated config (or an accidental "---") silently drops everything
-	// after the first document (N-40). Detect a second document and reject
+	// after the first document. Detect a second document and reject
 	// fail-loud instead of generating a provider with half the overrides. A
 	// trailing empty document (a stray "---" at EOF with nothing after) decodes
 	// to a nil value and is tolerated; only a real second document is an error.
@@ -832,16 +947,22 @@ func Validate(cfg *Config) error {
 	if strings.TrimSpace(cfg.Provider.Name) == "" {
 		errs = append(errs, fmt.Errorf("provider.name is required"))
 	}
+	if strings.HasPrefix(strings.ToLower(cfg.Provider.Name), "terraform-provider-") {
+		errs = append(errs, fmt.Errorf("provider.name %q must not start with terraform-provider-, which is added to the repository name; Terraform rejects such a provider type", cfg.Provider.Name))
+	}
 	if strings.TrimSpace(cfg.Provider.Version) == "" {
 		errs = append(errs, fmt.Errorf("provider.version is required"))
 	}
 	if cfg.Provider.ProtocolVersion != 0 && cfg.Provider.ProtocolVersion != 5 && cfg.Provider.ProtocolVersion != 6 {
 		errs = append(errs, fmt.Errorf("provider.protocol_version must be 5 or 6, got %d", cfg.Provider.ProtocolVersion))
 	}
+	if cfg.Provider.ProtocolVersion == 5 {
+		cfg.Warnings = append(cfg.Warnings, "provider.protocol_version: 5 has no effect; generated providers only serve protocol 6")
+	}
 
 	if cfg.Naming != nil {
 		if strings.TrimSpace(cfg.Naming.Transform) != "" {
-			// N-46: camelCase and PascalCase were validated and documented but
+			// camelCase and PascalCase were validated and documented but
 			// never implemented — applyNamingOverrides treats transform as a no-op
 			// because inferred names are already snake_case. Reject them fail-loud
 			// instead of advertising a config surface that does nothing.
@@ -851,7 +972,7 @@ func Validate(cfg *Config) error {
 		}
 	}
 
-	// Empty skip/include patterns are rejected fail-loud (M-15): a pasted
+	// Empty skip/include patterns are rejected fail-loud: a pasted
 	// trailing "- " (or an empty string threaded through an LLM) would otherwise
 	// silently exclude every operation — MatchName("", opID) is false for every
 	// non-empty operationId — and generate a provider with zero resources. This
@@ -867,6 +988,15 @@ func Validate(cfg *Config) error {
 		}
 	}
 
+	errs = append(errs, validateValues(cfg)...)
+	errs = append(errs, validateGoModuleConfig(cfg.GoModule)...)
+	if cfg.MaxRecursionDepth < 0 || cfg.MaxRecursionDepth > maxRecursionDepthLimit {
+		errs = append(errs, fmt.Errorf("max_recursion_depth must be between 0 (default) and %d, got %d", maxRecursionDepthLimit, cfg.MaxRecursionDepth))
+	}
+
+	if err := validateClientConfig(cfg.Client); err != nil {
+		errs = append(errs, err)
+	}
 	if err := validatePaginationConfig(cfg.Pagination, "pagination"); err != nil {
 		errs = append(errs, err)
 	}
@@ -890,7 +1020,7 @@ func Validate(cfg *Config) error {
 		if strings.TrimSpace(ro.Schema) != "" && strings.TrimSpace(ro.Operation) != "" {
 			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("resource_overrides[%d]: both schema %q and operation %q are set; operation takes precedence and schema is ignored", i, ro.Schema, ro.Operation))
 		}
-		// N-45: generate_resource: true builds a resource from an operation (or
+		// generate_resource: true builds a resource from an operation (or
 		// create_operation). Without a seed operation applyResourceCreationOverrides
 		// silently continues, so the opt-in would pass Validate and then do
 		// nothing. Require the seed here fail-loud instead.
@@ -898,7 +1028,7 @@ func Validate(cfg *Config) error {
 			strings.TrimSpace(ro.Operation) == "" && strings.TrimSpace(ro.CreateOperation) == "" {
 			errs = append(errs, fmt.Errorf("resource_overrides[%d]: generate_resource: true requires an operation (or create_operation) to build the resource from", i))
 		}
-		// N-45: generate_resource: false is silently ignored by design (the escape
+		// generate_resource: false has no effect by design (the escape
 		// hatch is skip: true). Surface a warning so a practitioner who wrote
 		// generate_resource: false expecting it to skip gets pointed at the
 		// supported knob instead of a silent no-op.
@@ -973,9 +1103,6 @@ func Validate(cfg *Config) error {
 		if strings.TrimSpace(lo.Operation) == "" && strings.TrimSpace(lo.Resource) == "" {
 			errs = append(errs, fmt.Errorf("list_resource_overrides[%d]: either operation or resource is required", i))
 		}
-		if strings.TrimSpace(lo.Operation) != "" && strings.TrimSpace(lo.Resource) != "" {
-			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("list_resource_overrides[%d]: both operation and resource are set; operation takes precedence and resource is ignored", i))
-		}
 		for j, cs := range lo.ConfigSchema {
 			if strings.TrimSpace(cs.Name) == "" {
 				errs = append(errs, fmt.Errorf("list_resource_overrides[%d].config_schema[%d].name is required", i, j))
@@ -1008,6 +1135,9 @@ func Validate(cfg *Config) error {
 			if strings.TrimSpace(oo.Schema) == "" {
 				errs = append(errs, fmt.Errorf("polymorphism.oneOf[%d].schema is required", i))
 			}
+			if oo.Strategy != "" && oo.Strategy != polymorphismStrategyDynamicUnion && oo.Strategy != polymorphismStrategySplitResources {
+				errs = append(errs, fmt.Errorf("polymorphism.oneOf[%d].strategy must be %s or %s, got %q", i, polymorphismStrategyDynamicUnion, polymorphismStrategySplitResources, oo.Strategy))
+			}
 			seen := make(map[string]struct{})
 			for j, v := range oo.Variants {
 				if strings.TrimSpace(v.Schema) == "" {
@@ -1032,17 +1162,56 @@ func Validate(cfg *Config) error {
 	return errors.Join(errs...)
 }
 
-// validatePaginationConfig checks that a pagination style, if set, is one of the
-// supported values. A nil config or empty style is valid.
-func validatePaginationConfig(p *PaginationConfig, path string) error {
-	if p == nil || strings.TrimSpace(p.Style) == "" {
+// validateClientConfig checks the retry and timeout settings of the generated
+// client. Zero disables retries and the timeout, but a wait must be positive.
+func validateClientConfig(c *ClientConfig) error {
+	if c == nil {
 		return nil
 	}
-	valid := map[string]bool{"offset": true, "cursor": true, "link_header": true, "none": true}
-	if !valid[p.Style] {
-		return fmt.Errorf("%s.style must be one of: offset, cursor, link_header, none", path)
+	var errs []error
+	if c.RetryMax != nil && *c.RetryMax < 0 {
+		errs = append(errs, errors.New("client.retry_max must not be negative"))
 	}
-	return nil
+	if c.Timeout != nil && c.Timeout.Duration() < 0 {
+		errs = append(errs, errors.New("client.timeout must not be negative"))
+	}
+	for name, wait := range map[string]*Duration{"retry_wait_max": c.RetryWaitMax, "retry_wait_min": c.RetryWaitMin} {
+		if wait != nil && wait.Duration() <= 0 {
+			errs = append(errs, fmt.Errorf("client.%s must be a positive duration", name))
+		}
+	}
+	if c.RetryWaitMin != nil && c.RetryWaitMax != nil && c.RetryWaitMin.Duration() > c.RetryWaitMax.Duration() {
+		errs = append(errs, errors.New("client.retry_wait_min must not be longer than client.retry_wait_max"))
+	}
+	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
+	return errors.Join(errs...)
+}
+
+// validatePaginationConfig checks the values of a pagination section. A nil
+// config or empty style is valid: without a style, the other settings refine
+// the one the spec declares.
+func validatePaginationConfig(p *PaginationConfig, path string) error {
+	if p == nil {
+		return nil
+	}
+	var errs []error
+	switch p.Style {
+	case "", "offset", "cursor", "link_header", "none":
+	default:
+		errs = append(errs, fmt.Errorf("%s.style must be one of: offset, cursor, link_header, none", path))
+	}
+	switch p.PageUnit {
+	case "", "page", "item":
+	default:
+		errs = append(errs, fmt.Errorf("%s.page_unit must be page or item", path))
+	}
+	if p.PageStart != nil && *p.PageStart < 0 {
+		errs = append(errs, fmt.Errorf("%s.page_start must not be negative", path))
+	}
+	if p.PageSize < 0 {
+		errs = append(errs, fmt.Errorf("%s.page_size must not be negative", path))
+	}
+	return errors.Join(errs...)
 }
 
 // validateTimeoutConfig checks that every configured timeout duration is
@@ -1071,7 +1240,7 @@ func validateTimeoutConfig(t *TimeoutConfig, path string) error {
 // structurally valid. It returns a slice of validation errors.
 // validateGenerationConfig checks the generation.* include/exclude/override
 // surface. The caller always passes &cfg.Generation (a value field), so cfg is
-// never nil; the guard is deliberately omitted (N-44).
+// never nil; the guard is deliberately omitted.
 func validateGenerationConfig(cfg *GenerationConfig) []error {
 	errs := make([]error, 0, 6)
 	errs = append(errs, validateResourceGenerationConfig("resources", &cfg.Resources)...)
@@ -1172,7 +1341,7 @@ func validateStateUpgrades(schemaVersion int, upgrades []StateUpgradeConfig, idx
 		fromVersions = append(fromVersions, su.From)
 		// Iterate renames in sorted key order so the reported error (when several
 		// entries are invalid) is deterministic across runs; a raw map range over a
-		// Go map is non-deterministic (N-42).
+		// Go map is non-deterministic.
 		for _, oldName := range sortedKeys(su.Renames) {
 			if strings.TrimSpace(oldName) == "" {
 				return fmt.Errorf("resource_overrides[%d].state_upgrades[%d].renames contains empty old attribute name", idx, j)
@@ -1269,7 +1438,7 @@ func sortedKeys(m map[string]string) []string {
 // nor a YAML comment (a '#' as the first non-whitespace character). A line like
 // `name: "value # not a comment"` still counts as content because the '#' is not
 // leading. Used to reject empty/whitespace/comment-only configs with an
-// actionable error instead of yaml's bare "EOF" (N-41).
+// actionable error instead of yaml's bare "EOF".
 func hasYAMLContent(data []byte) bool {
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)

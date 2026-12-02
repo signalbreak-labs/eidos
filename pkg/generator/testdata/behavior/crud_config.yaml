@@ -1,0 +1,20 @@
+provider: {name: crud, version: 1.0.0}
+resource_overrides:
+  - operation: createWidget
+    write_only_attributes: [{name: password, sensitive: true}]
+    schema_version: 3
+    state_upgrades:
+      - {from: 0, renames: {title: label}, removed_attributes: [legacy, flavors]}
+      - {from: 1, renames: {label: name, desc: description}, removed_attributes: [password]}
+      - {from: 2, added_attributes: [settings]}
+    timeouts: {create: 5m}
+  - operation: createGadget
+    timeouts: {create: 5m, delete: 5m}
+  - operation: createHost
+    timeouts: {update: 5m}
+  - operation: createRule
+    generate_resource: true
+    create_operation: createRule
+    read_operation: listRules
+    delete_operation: deleteRule
+    resource_name: rule

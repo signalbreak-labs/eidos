@@ -1,0 +1,93 @@
+package provider
+
+import "context"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
+	"github.com/hashicorp/terraform-plugin-framework/function"
+	"github.com/hashicorp/terraform-plugin-framework/list"
+	tfframeworkprovider "github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	types "github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+var _ tfframeworkprovider.Provider = (*searchApiProvider)(nil)
+var _ tfframeworkprovider.ProviderWithFunctions = (*searchApiProvider)(nil)
+var _ tfframeworkprovider.ProviderWithEphemeralResources = (*searchApiProvider)(nil)
+var _ tfframeworkprovider.ProviderWithListResources = (*searchApiProvider)(nil)
+
+// searchApiProvider is the generated Terraform provider implementation.
+type searchApiProvider struct {
+	configured bool
+	version    string
+}
+
+// searchApiProviderModel describes the provider-level configuration shape.
+type searchApiProviderModel struct {
+	LogFile                   types.String `tfsdk:"log_file"`
+	LogCaptureRequestHeaders  types.Bool   `tfsdk:"log_capture_request_headers"`
+	LogCaptureRequestBody     types.Bool   `tfsdk:"log_capture_request_body"`
+	LogCaptureResponseHeaders types.Bool   `tfsdk:"log_capture_response_headers"`
+	LogCaptureResponseBody    types.Bool   `tfsdk:"log_capture_response_body"`
+	LogMaxBodyBytes           types.Int64  `tfsdk:"log_max_body_bytes"`
+	TlsSkipVerify             types.Bool   `tfsdk:"tls_skip_verify"`
+}
+
+// New returns a constructor of the generated provider, which reports the given version.
+func New(version string) func() tfframeworkprovider.Provider {
+	return func() tfframeworkprovider.Provider {
+		return &searchApiProvider{version: version}
+	}
+}
+
+// Metadata returns the provider type name and version.
+func (p *searchApiProvider) Metadata(_ context.Context, _ tfframeworkprovider.MetadataRequest, resp *tfframeworkprovider.MetadataResponse) {
+	resp.TypeName = "search-api"
+	resp.Version = p.version
+}
+
+// Schema returns the provider configuration schema.
+func (p *searchApiProvider) Schema(_ context.Context, _ tfframeworkprovider.SchemaRequest, resp *tfframeworkprovider.SchemaResponse) {
+	resp.Schema = schema.Schema{Description: "Reference spec exercising provider-defined function inference: GET operations on function-keyword paths (search/lookup) infer function signatures from parameters and the response schema. Function bodies stay honestly scaffolded by design (no remote endpoint modeled for the generated call).", Attributes: map[string]schema.Attribute{"log_file": schema.StringAttribute{MarkdownDescription: "Path to a file that receives HTTP request/response trace logs. When unset, trace logging is disabled.", Optional: true}, "log_capture_request_headers": schema.BoolAttribute{MarkdownDescription: "Capture request headers in the trace log. Sensitive headers are redacted.", Optional: true}, "log_capture_request_body": schema.BoolAttribute{MarkdownDescription: "Capture request bodies in the trace log. Disabled by default to avoid writing sensitive payloads to disk.", Optional: true}, "log_capture_response_headers": schema.BoolAttribute{MarkdownDescription: "Capture response headers in the trace log. Sensitive headers are redacted.", Optional: true}, "log_capture_response_body": schema.BoolAttribute{MarkdownDescription: "Capture response bodies in the trace log. Disabled by default to avoid writing sensitive payloads to disk.", Optional: true}, "log_max_body_bytes": schema.Int64Attribute{MarkdownDescription: "Maximum number of body bytes captured per log entry before truncation. Defaults to 4096.", Optional: true}, "tls_skip_verify": schema.BoolAttribute{MarkdownDescription: "Disable TLS certificate verification for API requests. Defaults to false; enable only against endpoints with self-signed or otherwise untrusted certificates.", Optional: true}}}
+}
+
+// Configure decodes practitioner configuration and marks the provider as configured.
+func (p *searchApiProvider) Configure(ctx context.Context, req tfframeworkprovider.ConfigureRequest, resp *tfframeworkprovider.ConfigureResponse) {
+	var config searchApiProviderModel
+	diags := req.Config.Get(ctx, &config)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	p.configured = true
+}
+
+// DataSources returns the data sources registered with this provider.
+func (p *searchApiProvider) DataSources(_ context.Context) []func() datasource.DataSource {
+	return nil
+}
+
+// Resources returns the managed resources registered with this provider.
+func (p *searchApiProvider) Resources(_ context.Context) []func() resource.Resource {
+	return nil
+}
+
+// Functions returns the provider-defined functions registered with this provider.
+func (p *searchApiProvider) Functions(_ context.Context) []func() function.Function {
+	return []func() function.Function{func() function.Function {
+		return &LookupTagsFunction{SourceOperation: "lookupTags"}
+	}, func() function.Function {
+		return &SearchUsersFunction{SourceOperation: "searchUsers"}
+	}}
+}
+
+// EphemeralResources returns the ephemeral resources registered with this provider.
+func (p *searchApiProvider) EphemeralResources(_ context.Context) []func() ephemeral.EphemeralResource {
+	return nil
+}
+
+// ListResources returns the list resources registered with this provider.
+func (p *searchApiProvider) ListResources(_ context.Context) []func() list.ListResource {
+	return nil
+}

@@ -211,13 +211,10 @@ components:
 func TestValidateLocalReferences_EnforcesLimits(t *testing.T) {
 	t.Run("bytes", func(t *testing.T) {
 		dir := t.TempDir()
-		entry := writeParserRefFile(t, dir, "openapi.yaml", localRefLimitEntry("./schema.yaml#/Schema"))
-		writeParserRefFile(t, dir, "schema.yaml", "Schema:\n  type: string\n")
-		root, spec := parseParserRefEntry(t, entry)
-		spec.localRefs.totalBytes = maxReferenceBytes
-		diags := Validate(root, spec, Version3_0)
-		if findParserDiagnostic(diags, "Reference byte limit exceeded") == nil {
-			t.Fatalf("diagnostics = %v, want byte-limit error", diags)
+		schema := writeParserRefFile(t, dir, "schema.yaml", "Schema:\n  type: string\n")
+		files := &refFiles{root: dir, totalBytes: maxReferenceBytes}
+		if _, summary, _ := files.load(schema); summary != "Reference byte limit exceeded" {
+			t.Fatalf("load() = %q, want the byte-limit error", summary)
 		}
 	})
 
@@ -236,24 +233,24 @@ func TestValidateLocalReferences_EnforcesLimits(t *testing.T) {
 			t.Fatalf("diagnostics = %v, want document-limit error", diags)
 		}
 	})
+}
 
-	t.Run("depth", func(t *testing.T) {
-		dir := t.TempDir()
-		entry := writeParserRefFile(t, dir, "openapi.yaml", localRefLimitEntry("./chain.yaml#/n0"))
-		entries := make([]string, 0, maxReferenceDepth+1)
-		for i := 0; i <= maxReferenceDepth; i++ {
-			if i == maxReferenceDepth {
-				entries = append(entries, fmt.Sprintf("n%d:\n  type: string", i))
-				continue
-			}
-			entries = append(entries, fmt.Sprintf("n%d:\n  $ref: '#/n%d'", i, i+1))
-		}
-		writeParserRefFile(t, dir, "chain.yaml", strings.Join(entries, "\n")+"\n")
-		diags := loadParserSpecWithLocalRefs(t, entry)
-		if findParserDiagnostic(diags, "Reference depth limit exceeded") == nil {
-			t.Fatalf("diagnostics = %v, want depth-limit error", diags)
-		}
-	})
+// The length of a reference chain is bounded by the size of the documents, so
+// it needs no limit of its own: in a large API most schemas reach each other
+// and any walk over them forms a long path.
+func TestValidateLocalReferences_LongChain(t *testing.T) {
+	const length = 2000
+	dir := t.TempDir()
+	entry := writeParserRefFile(t, dir, "openapi.yaml", localRefLimitEntry("./chain.yaml#/n0"))
+	var b strings.Builder
+	for i := range length {
+		fmt.Fprintf(&b, "n%d:\n  type: object\n  properties:\n    next: {$ref: '#/n%d'}\n", i, i+1)
+	}
+	fmt.Fprintf(&b, "n%d:\n  type: string\n", length)
+	writeParserRefFile(t, dir, "chain.yaml", b.String())
+	if diags := loadParserSpecWithLocalRefs(t, entry); len(diags) != 0 {
+		t.Fatalf("diagnostics = %v, want none", diags)
+	}
 }
 
 func localRefLimitEntry(ref string) string {
@@ -302,7 +299,7 @@ func parseParserRefEntryVersion(t *testing.T, entry string, version Version) (No
 	if findParserDiagnostic(diags, "") != nil {
 		t.Fatalf("unexpected conversion diagnostics: %v", diags)
 	}
-	if err := EnableLocalReferences(spec, root, entry, version); err != nil {
+	if err := EnableLocalReferences(spec, root, entry, "", version); err != nil {
 		t.Fatalf("EnableLocalReferences() error = %v", err)
 	}
 	return root, spec

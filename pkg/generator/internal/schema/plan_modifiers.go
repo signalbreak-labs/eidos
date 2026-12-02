@@ -41,7 +41,7 @@ var planModifierKindPackage = map[string]string{
 // forward-compatibly but no producer emits today), or an unrecognized
 // constructor panics: the surrounding file render catches panics as render
 // errors (renderFileSafely), so the mismatch fails loud instead of silently
-// emitting an attribute whose declared modifiers never applied (H-15).
+// emitting an attribute whose declared modifiers never applied.
 func AddPlanModifiers(elems []ast.Expr, attr ir.AttributeIR, kind string) []ast.Expr {
 	typedPkg, ok := planModifierKindPackage[kind]
 	if !ok {
@@ -61,20 +61,22 @@ func AddPlanModifiers(elems []ast.Expr, attr ir.AttributeIR, kind string) []ast.
 }
 
 // planModifierExprs returns the plan-modifier constructor calls that apply to
-// the attribute: the explicit force_new override first (so a force_new entry
-// always yields the leading RequiresReplace), then the IR entries in order.
-// RequiresReplace is stored once, generically, in the IR
+// the attribute. Those that keep the prior state come first: RequiresReplace
+// compares the planned value with the state, and a value that is still unknown
+// would count as a change. RequiresReplace is stored once, generically, in the IR
 // (PlanModifierTypeRequiresReplace) because force_new is type-agnostic; the
 // emission site resolves it to the typed constructor the framework requires.
 func planModifierExprs(attr ir.AttributeIR, typedPkg string) []ast.Expr {
-	var exprs []ast.Expr
-	if attr.ForceNew {
-		exprs = append(exprs, requiresReplaceExpr(typedPkg))
-	}
+	var keep []ast.Expr
+	replace := attr.ForceNew
 	for _, pm := range attr.PlanModifiers {
 		switch {
 		case pm.Type == ir.PlanModifierTypeRequiresReplace:
-			exprs = append(exprs, requiresReplaceExpr(typedPkg))
+			replace = true
+		case pm.Type == ir.PlanModifierTypeUseStateForUnknown:
+			keep = append(keep, astgen.Call(astgen.QualExpr(typedPkg, "UseStateForUnknown")))
+		case pm.Type == ir.PlanModifierTypeKeepComputed:
+			keep = append(keep, astgen.Call(astgen.Ident("keepComputed")))
 		case len(pm.Args) > 0:
 			panic(fmt.Sprintf("plan modifier %q carries arguments; argument-bearing modifiers (static defaults) have no emission path", pm.Type))
 		default:
@@ -88,15 +90,23 @@ func planModifierExprs(attr ir.AttributeIR, typedPkg string) []ast.Expr {
 			if fn != "UseStateForUnknown" {
 				panic(fmt.Sprintf("plan modifier constructor %q is not supported; only RequiresReplace and UseStateForUnknown are emitted", pm.Type))
 			}
-			exprs = append(exprs, astgen.Call(astgen.QualExpr(pkg, fn)))
+			keep = append(keep, astgen.Call(astgen.QualExpr(pkg, fn)))
 		}
 	}
-	return exprs
+	if replace {
+		keep = append(keep, requiresReplaceExpr(attr, typedPkg))
+	}
+	return keep
 }
 
-// requiresReplaceExpr returns the typed RequiresReplace() constructor call for
-// the attribute's plan-modifier package.
-func requiresReplaceExpr(typedPkg string) ast.Expr {
+// requiresReplaceExpr returns the typed constructor call that makes a change of
+// attr replace the resource. The framework plans every computed value that is
+// not configured as unknown as soon as anything else changes. That is no change
+// of the value, so for a computed attribute only a configured value counts.
+func requiresReplaceExpr(attr ir.AttributeIR, typedPkg string) ast.Expr {
+	if attr.Computed {
+		return astgen.Call(astgen.QualExpr(typedPkg, "RequiresReplaceIfConfigured"))
+	}
 	return astgen.Call(astgen.QualExpr(typedPkg, "RequiresReplace"))
 }
 

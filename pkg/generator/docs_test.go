@@ -35,7 +35,7 @@ func TestProviderDocsIndex_Render(t *testing.T) {
 		`provider "mycloud" {`,
 		"## Schema",
 		"### Arguments",
-		"* `api_key` (String, required)",
+		"* `api_key` (String, required, sensitive)",
 		"* `endpoint` (String, optional)",
 		"* `tls_skip_verify` (Boolean, optional)",
 	}
@@ -204,7 +204,7 @@ func TestResourceDocsFile_ImportFormat(t *testing.T) {
 		Importable:     true,
 		ImportIDFormat: "{project_id}/{pet_id}",
 		// An import is only emitted for a wired resource (a scaffolded Read
-		// always fails, so the import could never succeed) (G39).
+		// always fails, so the import could never succeed).
 		CRUDMapping: ir.CRUDMappingIR{
 			Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/pets"},
 			Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: "/pets/{pet_id}"},
@@ -393,15 +393,11 @@ func TestEscapeDescription_MarkdownSpecialChars(t *testing.T) {
 	}
 }
 
-// TestEscapeDescription_ReEscapesPrecededSpecialChars verifies that
-// escapeDescription does not recognize or preserve existing backslash escapes:
-// it re-escapes every special character regardless of a preceding backslash.
-// So an input like `\*` (already escaped) becomes `\\*` (the original backslash
-// plus the freshly escaped `*`). The prior name "PreservesExistingEscapes" was
-// misleading because the function does the opposite (L-55).
-func TestEscapeDescription_ReEscapesPrecededSpecialChars(t *testing.T) {
+// TestEscapeDescription_KeepsBackslashes verifies that a backslash stays visible
+// and does not undo the escaping of the character after it.
+func TestEscapeDescription_KeepsBackslashes(t *testing.T) {
 	got := escapeDescription(`already \*escaped\*`)
-	want := `already \\*escaped\\*`
+	want := `already \\\*escaped\\\*`
 	if got != want {
 		t.Errorf("escapeDescription() = %q, want %q", got, want)
 	}
@@ -464,7 +460,7 @@ func TestBlockQualifier(t *testing.T) {
 // last bullet by a blank line. Without it, CommonMark parses the header as a
 // lazy continuation of the bullet and the Registry renders it glued to the
 // bullet text (e.g. "type (String) - Alert clear type Optional:") — the
-// alert_policy report (G39).
+// alert_policy report.
 func TestResourceDocsFile_NestedSchemaGroupHeadersNotGlued(t *testing.T) {
 	r := ir.ResourceIR{
 		Name:        "alert_policy",
@@ -507,7 +503,7 @@ func TestResourceDocsFile_NestedSchemaGroupHeadersNotGlued(t *testing.T) {
 	}
 }
 
-// TestRenderDocsSections_OptionalComputedNotDuplicated locks in the G39 fix:
+// TestRenderDocsSections_OptionalComputedNotDuplicated locks in the fix:
 // an Optional+Computed attribute is an argument the server also echoes, so it
 // is listed under Arguments (as optional) only — never duplicated under
 // Attributes. The Attributes section is reserved for Computed-only attributes.
@@ -534,7 +530,7 @@ func TestRenderDocsSections_OptionalComputedNotDuplicated(t *testing.T) {
 	}
 }
 
-// TestResourceDocsFile_TimeoutsSection locks in the G39 fix: a resource with
+// TestResourceDocsFile_TimeoutsSection checks that a resource with
 // configured CRUD timeouts documents its `timeouts` block — a Blocks-section
 // row linking to a "### Nested Schema for `timeouts`" section listing each
 // configured operation as an optional number of seconds — instead of the block
@@ -574,5 +570,29 @@ func TestResourceDocsFile_TimeoutsSection(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "timeouts") {
 		t.Errorf("resource without configured timeouts must not document a timeouts block\ncontent:\n%s", buf.String())
+	}
+}
+
+// TestProviderDocsIndex_Endpoint checks that the example sets endpoint only
+// when it is required, and then to a URL, which Configure insists on.
+func TestProviderDocsIndex_Endpoint(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		pir := ir.ProviderIR{Name: "mycloud", ConfigSchema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+			{Name: EndpointAttribute, Required: required, Optional: !required, Schema: ir.SchemaIR{Type: ir.TypeString}},
+		}}}
+		var buf bytes.Buffer
+		if err := ProviderDocsIndex(pir).Render(&buf); err != nil {
+			t.Fatal(err)
+		}
+		example, schema, _ := strings.Cut(buf.String(), "## Schema")
+		if got := strings.Contains(example, `endpoint = "https://api.example.com"`); got != required {
+			t.Errorf("required = %v: example = %s", required, example)
+		}
+		if !strings.Contains(schema, "`endpoint`") {
+			t.Errorf("endpoint is not documented: %s", schema)
+		}
+		if len(pir.ConfigSchema.Attributes) != 1 {
+			t.Error("the provider was modified")
+		}
 	}
 }

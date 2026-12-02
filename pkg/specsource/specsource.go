@@ -1,43 +1,52 @@
 // Package specsource is the single source of truth for loading OpenAPI spec
-// (and generator.yaml) inputs across the CLI and the MCP server.
+// (and generator.yaml) inputs across the CLI and the MCP server: one reference
+// resolution (local path, file:// URL, http(s):// URL, or inline content
+// sentinel) and one hardened remote fetch, so the entry points cannot drift
+// apart.
 //
-// Both the CLI (cmd/eidos/remote_spec.go) and the MCP tools (pkg/mcp/specsource.go)
-// previously carried ~200 lines each of the same resolution + SSRF-guard logic,
-// with knobs that had already drifted apart (the CLI lacked file:// support that
-// the MCP had, N-62). This package unifies them: the same reference resolution
-// (local path, file:// URL, http(s):// URL, or inline content sentinel) and the
-// same hardened remote fetch (https-only by default with an opt-in http scheme,
-// an SSRF guard that rejects private/loopback/link-local hosts, a 30s timeout,
-// and a 10 MiB response cap).
-//
-// The remote fetch also fixes two latent issues that lived in both copies:
-//   - Cancellation (N-53): the fetch runs on the caller's context, so a Ctrl-C
-//     in the CLI or a client disconnect in the MCP server aborts an in-flight
-//     download instead of only being bounded by the client timeout.
-//   - DNS-rebinding TOCTOU (N-55): the host guard resolves the hostname to the
-//     validated IP set and the transport dials exactly those IPs via a pinned
-//     DialContext, so a host whose DNS flips between public and private between
-//     the check and the connect cannot reach an internal address.
+// Local reads are bounded while reading, so a device or an endless file cannot
+// exhaust memory. A remote fetch, and the OAuth2 token request that may precede
+// it, is https-only by default, refuses hosts that are not on the public
+// internet, has a timeout that includes DNS resolution and a response cap, and:
+//   - runs on the caller's context, so a Ctrl-C in the CLI or a client
+//     disconnect in the MCP server aborts an in-flight download;
+//   - dials exactly the IP addresses the host guard validated, so a host whose
+//     DNS answer changes between the check and the connect cannot reach an
+//     internal address (a request through a configured proxy is the exception:
+//     the proxy resolves and connects to the host);
+//   - never sends credentials to a redirect target on another origin.
 package specsource
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	// DefaultTimeout caps a remote spec/config fetch, including DNS resolution.
+	// DefaultTimeout caps a remote spec fetch, including DNS resolution and the
+	// OAuth2 token request, if any.
 	DefaultTimeout = 30 * time.Second
-	// DefaultMaxBytes caps a remote spec/config response body (10 MiB).
+	// DefaultMaxBytes caps a remote response body and, unless
+	// Options.MaxLocalBytes says otherwise, a local file (10 MiB).
 	DefaultMaxBytes = 10 << 20
+	// maxConfigBytes caps a generator.yaml file. Options.MaxBytes does not
+	// apply: raising the spec limit says nothing about the config.
+	maxConfigBytes = 10 << 20
 )
+
+// maxBytesHint tells the user how to raise the spec size limit. It applies to
+// every entry point that loads specs through this package.
+const maxBytesHint = "raise the limit with --spec-max-bytes or EIDOS_SPEC_MAX_BYTES, or use a smaller spec"
 
 // ErrNotASourceRef signals that a string is not a file path or URL, so the
 // caller can treat it as inline spec/config content.
@@ -66,10 +75,6 @@ type Options struct {
 	// redirect targets). Set from EIDOS_SPEC_ALLOW_PRIVATE=1, an explicit
 	// operator escape hatch for local development against a private mock server.
 	AllowPrivate bool
-	// SkipHostCheck bypasses the SSRF guard entirely. No production caller sets
-	// it; it exists solely to make FetchURL testable against httptest (127.0.0.1,
-	// which the guard rejects).
-	SkipHostCheck bool
 	// InlineFallback controls how a string that is neither a URL nor a resolvable
 	// file reference is treated. When true (MCP tools), the string is returned as
 	// ErrNotASourceRef so the caller treats it as inline content. When false
@@ -83,6 +88,21 @@ type Options struct {
 	Timeout time.Duration
 	// MaxBytes caps a remote response body; zero selects DefaultMaxBytes.
 	MaxBytes int64
+	// MaxLocalBytes caps a local spec file; zero selects MaxBytes.
+	MaxLocalBytes int64
+	// RegularFilesOnly rejects local references to anything but a regular file.
+	// It is for callers whose references are untrusted (MCP tools): opening a
+	// FIFO would block the call forever. The CLI leaves it unset so shell
+	// process substitution (--spec <(...)) works.
+	RegularFilesOnly bool
+
+	// proxy selects the proxy for a request; nil uses the standard proxy
+	// environment variables. Tests set it because net/http reads those
+	// variables only once per process.
+	proxy func(*http.Request) (*url.URL, error)
+	// isPublic is the host policy; nil uses isPublicIP. Tests replace it to
+	// follow redirects between servers on 127.0.0.1.
+	isPublic func(net.IP) bool
 }
 
 // withDefaults fills zero-valued tuning fields so callers can pass a partial
@@ -94,7 +114,34 @@ func (o Options) withDefaults() Options {
 	if o.MaxBytes <= 0 {
 		o.MaxBytes = DefaultMaxBytes
 	}
+	if o.MaxLocalBytes <= 0 {
+		o.MaxLocalBytes = o.MaxBytes
+	}
+	if o.proxy == nil {
+		o.proxy = http.ProxyFromEnvironment
+	}
+	if o.isPublic == nil {
+		o.isPublic = isPublicIP
+	}
 	return o
+}
+
+// ApplyEnv sets the options an operator controls through the environment, which
+// are the same for the CLI and the MCP server:
+//   - EIDOS_SPEC_ALLOW_HTTP=1 permits http:// URLs;
+//   - EIDOS_SPEC_ALLOW_PRIVATE=1 permits a private initial host;
+//   - EIDOS_SPEC_MAX_BYTES overrides both size limits.
+func (o *Options) ApplyEnv() error {
+	o.AllowHTTP = os.Getenv("EIDOS_SPEC_ALLOW_HTTP") == "1"
+	o.AllowPrivate = os.Getenv("EIDOS_SPEC_ALLOW_PRIVATE") == "1"
+	if value := os.Getenv("EIDOS_SPEC_MAX_BYTES"); value != "" {
+		limit, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || limit <= 0 {
+			return fmt.Errorf("EIDOS_SPEC_MAX_BYTES must be a positive number of bytes, got %q", value)
+		}
+		o.MaxBytes, o.MaxLocalBytes = limit, limit
+	}
+	return nil
 }
 
 // IsURL reports whether ref names a remote http(s) URL rather than a local file
@@ -124,7 +171,9 @@ func LocalPath(ref string) (string, bool) {
 		case "http", "https":
 			return "", false
 		case "file":
-			path = fileURLPath(u)
+			if path, err = fileURLPath(u); err != nil {
+				return "", false
+			}
 		case "":
 		default:
 			return "", false
@@ -159,7 +208,11 @@ func LoadSpec(ctx context.Context, ref string, opts Options) ([]byte, string, er
 		case "http", "https":
 			return FetchURL(ctx, ref, opts)
 		case "file":
-			return readSpecFile(fileURLPath(u), opts.MaxBytes)
+			path, err := fileURLPath(u)
+			if err != nil {
+				return nil, "", err
+			}
+			return readSpecFile(path, opts)
 		}
 		// Other schemes (ftp://, etc.) are not supported; fall through to the
 		// path check, then inline content.
@@ -168,7 +221,7 @@ func LoadSpec(ctx context.Context, ref string, opts Options) ([]byte, string, er
 	// Absolute or explicitly relative path references.
 	if strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "./") ||
 		strings.HasPrefix(ref, "../") || strings.HasPrefix(ref, "~/") {
-		return readSpecFile(expandHome(ref), opts.MaxBytes)
+		return readSpecFile(expandHome(ref), opts)
 	}
 
 	// A bare relative filename that resolves to an existing file (e.g.
@@ -177,13 +230,13 @@ func LoadSpec(ctx context.Context, ref string, opts Options) ([]byte, string, er
 	// inline spec is reported as an OpenAPI parse error rather than a missing
 	// file.
 	if info, err := os.Stat(ref); err == nil && !info.IsDir() {
-		return readSpecFile(ref, opts.MaxBytes)
+		return readSpecFile(ref, opts)
 	}
 
 	if !opts.InlineFallback {
 		// CLI-style: a bare filename that does not exist is still a required
 		// file path; report the read error instead of re-parsing it as inline.
-		return readSpecFile(ref, opts.MaxBytes)
+		return readSpecFile(ref, opts)
 	}
 	return nil, "", ErrNotASourceRef
 }
@@ -197,7 +250,7 @@ func LoadSpec(ctx context.Context, ref string, opts Options) ([]byte, string, er
 func LoadConfig(ctx context.Context, ref string, opts Options) ([]byte, error) {
 	// Honor cancellation before the file read (a local file read is not
 	// itself cancellable): a client disconnect aborts the load instead of
-	// doing the I/O into a dead connection (N-54).
+	// doing the I/O into a dead connection.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -207,49 +260,87 @@ func LoadConfig(ctx context.Context, ref string, opts Options) ([]byte, error) {
 	}
 
 	if u, err := url.Parse(ref); err == nil && strings.EqualFold(u.Scheme, "file") {
-		return readConfigFile(fileURLPath(u))
+		path, err := fileURLPath(u)
+		if err != nil {
+			return nil, err
+		}
+		return readConfigFile(path, opts)
 	}
 
 	// Absolute or explicitly relative path references.
 	if strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "./") ||
 		strings.HasPrefix(ref, "../") || strings.HasPrefix(ref, "~/") {
-		return readConfigFile(expandHome(ref))
+		return readConfigFile(expandHome(ref), opts)
 	}
 
 	// A bare relative filename that resolves to an existing file (e.g.
 	// "generator.yaml") is treated as a config file reference.
 	if info, err := os.Stat(ref); err == nil && !info.IsDir() {
-		return readConfigFile(ref)
+		return readConfigFile(ref, opts)
 	}
 
 	if !opts.InlineFallback {
-		return readConfigFile(ref)
+		return readConfigFile(ref, opts)
 	}
 	return nil, ErrNotASourceRef
 }
 
-// readSpecFile reads a local spec file, expanding a leading ~ to the user's
-// home directory. maxBytes caps the file size so an accidental giant path (or a
-// spec that has grown far beyond practical size) fails with a clear error
-// instead of allocating unbounded memory; remote responses get the same cap via
-// io.LimitReader in FetchURL, so the local and remote paths agree (N-58).
-func readSpecFile(path string, maxBytes int64) ([]byte, string, error) {
-	data, err := os.ReadFile(filepath.Clean(path))
+// errTooLarge reports that a file is larger than the limit it was read with.
+var errTooLarge = errors.New("file is too large")
+
+// readSpecFile reads a local spec file of at most opts.MaxLocalBytes.
+func readSpecFile(path string, opts Options) ([]byte, string, error) {
+	data, err := readLimited(path, opts.MaxLocalBytes, opts.RegularFilesOnly)
+	if errors.Is(err, errTooLarge) {
+		return nil, "", fmt.Errorf("spec file %q exceeds the %d-byte maximum; %s", path, opts.MaxLocalBytes, maxBytesHint)
+	}
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to read spec file %q: %w", path, err)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, "", fmt.Errorf("spec file %q exceeds the %d-byte maximum; use a smaller spec or split it into multiple files", path, maxBytes)
 	}
 	return data, "", nil
 }
 
-// readConfigFile reads a local generator.yaml file, expanding a leading ~ to
-// the user's home directory.
-func readConfigFile(path string) ([]byte, error) {
-	data, err := os.ReadFile(filepath.Clean(path))
+// readConfigFile reads a local generator.yaml file.
+func readConfigFile(path string, opts Options) ([]byte, error) {
+	data, err := readLimited(path, maxConfigBytes, opts.RegularFilesOnly)
+	if errors.Is(err, errTooLarge) {
+		return nil, fmt.Errorf("config file %q exceeds the %d-byte maximum", path, maxConfigBytes)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file %q: %w", path, err)
+	}
+	return data, nil
+}
+
+// readLimited reads at most maxBytes from path. The limit applies while
+// reading, not to the finished buffer, so a device such as /dev/zero or a huge
+// file fails without being held in memory first.
+func readLimited(path string, maxBytes int64, regularOnly bool) ([]byte, error) {
+	path = filepath.Clean(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("is a directory")
+	}
+	if regularOnly && !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, errTooLarge
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }() //nolint:errcheck // read-only file; nothing to flush
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errTooLarge
 	}
 	return data, nil
 }
@@ -264,24 +355,16 @@ func expandHome(p string) string {
 	return p
 }
 
-// fileURLPath returns the local filesystem path for a file:// URL.
-func fileURLPath(u *url.URL) string {
-	return expandHome(u.Path)
-}
-
-// RedactURL strips any userinfo from a URL for inclusion in error text (the URL
-// is otherwise safe to log; query parameters are preserved for diagnosability).
-func RedactURL(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
+// fileURLPath returns the local filesystem path for a file:// URL. A host other
+// than localhost names a file on another machine, which is usually a mistake
+// for a relative path (file://specs/api.yaml): reading the path without the
+// host would open an unrelated file.
+func fileURLPath(u *url.URL) (string, error) {
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", fmt.Errorf("file URL %q names the host %q; use file:///absolute/path, or a plain path for a relative one", u.Redacted(), u.Host)
 	}
-	u.User = nil
-	return u.String()
-}
-
-// isPrivateOrLocalIP reports whether ip is a private, loopback, or link-local
-// address — the families most commonly targeted by SSRF attacks.
-func isPrivateOrLocalIP(ip net.IP) bool {
-	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	if u.Path == "" {
+		return "", fmt.Errorf("file URL %q has no absolute path; use file:///absolute/path, or a plain path for a relative one", u.Redacted())
+	}
+	return expandHome(u.Path), nil
 }

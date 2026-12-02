@@ -1,0 +1,95 @@
+package provider
+
+import (
+	"context"
+	"net/http"
+	"testing"
+)
+import "github.com/hashicorp/terraform-plugin-framework/diag"
+
+// fakeETagPrivateState is an in-memory stand-in for the framework's resource private state.
+type fakeETagPrivateState struct {
+	data map[string][]byte
+}
+
+func (f *fakeETagPrivateState) GetKey(_ context.Context, key string) ([]byte, diag.Diagnostics) {
+	return f.data[key], nil
+}
+func (f *fakeETagPrivateState) SetKey(_ context.Context, key string, value []byte) diag.Diagnostics {
+	if len(value) == 0 {
+		delete(f.data, key)
+		return nil
+	}
+	f.data[key] = value
+	return nil
+}
+
+// TestPrivateETag_RoundTrip stores an ETag (weak validators included) and reads it back verbatim.
+func TestPrivateETag_RoundTrip(t *testing.T) {
+	store := &fakeETagPrivateState{data: map[string][]byte{}}
+	if setPrivateETag(context.Background(), store, "W/\"v1\"").HasError() {
+		t.Fatalf("unexpected diagnostics: %v", setPrivateETag(context.Background(), store, "W/\"v1\""))
+	}
+	got, diags := privateETag(context.Background(), store)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	if got != "W/\"v1\"" {
+		t.Fatalf("privateETag = %q, want %q", got, "W/\"v1\"")
+	}
+}
+
+// TestPrivateETag_EmptyClears removes the stored ETag when the response carried none, so a stale ETag is never sent.
+func TestPrivateETag_EmptyClears(t *testing.T) {
+	store := &fakeETagPrivateState{data: map[string][]byte{}}
+	if setPrivateETag(context.Background(), store, "\"v1\"").HasError() {
+		t.Fatalf("unexpected diagnostics: %v", setPrivateETag(context.Background(), store, "\"v1\""))
+	}
+	if setPrivateETag(context.Background(), store, "").HasError() {
+		t.Fatalf("unexpected diagnostics: %v", setPrivateETag(context.Background(), store, ""))
+	}
+	if len(store.data) != 0 {
+		t.Fatalf("store = %v, want empty", store.data)
+	}
+	got, diags := privateETag(context.Background(), store)
+	if got != "" || diags.HasError() {
+		t.Fatalf("privateETag = %q, %v; want empty and no errors", got, diags)
+	}
+}
+
+// TestPrivateETag_Unreadable ignores a value that is not a JSON string, with a warning.
+func TestPrivateETag_Unreadable(t *testing.T) {
+	store := &fakeETagPrivateState{data: map[string][]byte{}}
+	store.data[etagPrivateStateKey] = []byte("{")
+	got, diags := privateETag(context.Background(), store)
+	if got != "" {
+		t.Fatalf("privateETag = %q, want empty", got)
+	}
+	if diags.WarningsCount() != 1 {
+		t.Fatalf("warnings = %v, want 1", diags)
+	}
+}
+
+// TestSetPrivateETag_InvalidUTF8 does not store an ETag private state cannot hold, with a warning.
+func TestSetPrivateETag_InvalidUTF8(t *testing.T) {
+	store := &fakeETagPrivateState{data: map[string][]byte{}}
+	diags := setPrivateETag(context.Background(), store, "\xff")
+	if diags.WarningsCount() != 1 {
+		t.Fatalf("warnings = %v, want 1", diags)
+	}
+	if len(store.data) != 0 {
+		t.Fatalf("store = %v, want empty", store.data)
+	}
+}
+
+// TestResponseETag reads the ETag header and tolerates a nil response.
+func TestResponseETag(t *testing.T) {
+	resp := &http.Response{Header: http.Header{}}
+	resp.Header.Set("ETag", " \"v2\" ")
+	if responseETag(resp) != "\"v2\"" {
+		t.Fatalf("responseETag = %q", responseETag(resp))
+	}
+	if responseETag(nil) != "" {
+		t.Fatalf("responseETag(nil) should be empty")
+	}
+}

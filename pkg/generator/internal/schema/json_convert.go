@@ -1,35 +1,24 @@
 package schema
 
-// JSONConvertTemplate is the static template for the generated
-// internal/provider/json_convert.go file: generic conversions between the
-// Terraform Plugin Framework model structs and JSON-ready maps. Its content
-// does not depend on the provider IR, so it is a plain text constant.
-const JSONConvertTemplate = `package provider
+// JSONConvertSource is the generated internal/provider/json_convert.go:
+// generic conversions between the Terraform Plugin Framework model structs and
+// JSON-ready maps. What depends on the provider is in the wireNames that the
+// generator declares in another file, so this is plain Go source.
+const JSONConvertSource = `package provider
 
 import (
-{{ if .IncludeXML }}	"bytes"
-	"encoding/xml"
-{{ end }}	"context"
+	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"reflect"
-{{ if .IncludeXML }}	"sort"
-{{ end }}
+	"strings"
+
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
-
-// wireNames maps each generated model struct's nested attribute paths to the
-// API's original property names when they differ from the snake_case Terraform
-// attribute names (G18). Paths are dot-joined tfsdk attribute names; collection
-// elements are denoted with a "*" segment (e.g. "modules.*.symbol"). The map is
-// consulted by modelToJSONMap and applyJSONToModel so request bodies and
-// response mapping use the API's wire names for nested objects.
-var wireNames = map[string]map[string]string{
-{{ .WireNamesBody }}
-}
 
 // modelToJSONMap converts a generated Terraform model struct into a JSON-ready
 // map keyed by tfsdk attribute name. Null and unknown attribute values are
@@ -55,11 +44,14 @@ func modelToJSONMap(model any) (map[string]any, error) {
 		if name == "" {
 			continue
 		}
-		// The json tag carries the API's original property name when it differs
-		// from the snake_case Terraform attribute name (G18).
-		wire := t.Field(i).Tag.Get("json")
+		// The jsonname tag carries the API's original property name when it differs
+		// from the snake_case Terraform attribute name.
+		wire := t.Field(i).Tag.Get("jsonname")
 		if wire == "" {
 			wire = name
+		}
+		if t.Field(i).Tag.Get("jsondir") == "response" {
+			continue
 		}
 		value, ok := v.Field(i).Interface().(attr.Value)
 		if !ok {
@@ -70,17 +62,12 @@ func modelToJSONMap(model any) (map[string]any, error) {
 			return nil, fmt.Errorf("attribute %q: %w", name, err)
 		}
 		if keep {
-			{{ if .IncludeWirePath -}}
 			putJSONValue(out, t.Field(i).Tag.Get("jsonpath"), wire, converted)
-			{{ else -}}
-			out[wire] = converted
-			{{ end -}}
 		}
 	}
 	return out, nil
 }
 
-{{ if .IncludeWirePath -}}
 // putJSONValue writes an ordinary top-level API field or a managed-resource
 // path parameter promoted from one nested object. Map values are merged so a
 // retained wrapper attribute and its promoted identity fields can share the
@@ -105,7 +92,6 @@ func putJSONValue(out map[string]any, parent, name string, value any) {
 	}
 	nested[name] = value
 }
-{{ end -}}
 
 // applyJSONToModel updates the fields of a generated Terraform model struct
 // from a decoded JSON object keyed by tfsdk attribute name. Keys absent from
@@ -122,28 +108,34 @@ func applyJSONToModel(model any, data map[string]any) error {
 	}
 	t := v.Type()
 	wireMap := wireNames[t.Name()]
+	// A property may only be read under the name of an attribute if it is not
+	// the property of another one.
+	wires := make(map[string]bool, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		if wire := t.Field(i).Tag.Get("jsonname"); wire != "" {
+			wires[wire] = true
+		} else {
+			wires[t.Field(i).Tag.Get("tfsdk")] = true
+		}
+	}
 	for i := 0; i < t.NumField(); i++ {
 		name := t.Field(i).Tag.Get("tfsdk")
 		if name == "" {
 			continue
 		}
-		// The json tag carries the API's original property name when it differs
-		// from the snake_case Terraform attribute name (G18).
-		wire := t.Field(i).Tag.Get("json")
+		if t.Field(i).Tag.Get("jsondir") == "request" {
+			continue
+		}
+		// The jsonname tag carries the API's original property name when it differs
+		// from the snake_case Terraform attribute name.
+		wire := t.Field(i).Tag.Get("jsonname")
 		if wire == "" {
 			wire = name
 		}
-		{{ if .IncludeWirePath -}}
-		raw, ok, err := jsonFieldValue(data, t.Field(i).Tag.Get("jsonpath"), name, wire)
+		raw, ok, err := jsonFieldValue(data, t.Field(i).Tag.Get("jsonpath"), name, wire, wires)
 		if err != nil {
 			return fmt.Errorf("attribute %q: %w", name, err)
 		}
-		{{ else -}}
-		raw, ok := data[name]
-		if !ok {
-			raw, ok = data[wire]
-		}
-		{{ end -}}
 		if !ok {
 			continue
 		}
@@ -161,7 +153,7 @@ func applyJSONToModel(model any, data map[string]any) error {
 	// Null-default any attribute the response did not carry so the resulting
 	// state is fully KNOWN: the framework rejects unknown values after apply,
 	// and a computed attribute the API never returns must become null rather
-	// than staying unknown (G18).
+	// than staying unknown.
 	for i := 0; i < t.NumField(); i++ {
 		field := v.Field(i)
 		current, ok := field.Interface().(attr.Value)
@@ -179,39 +171,37 @@ func applyJSONToModel(model any, data map[string]any) error {
 	return nil
 }
 
-{{ if .IncludeWirePath -}}
 // jsonFieldValue reads an ordinary top-level API field or unwraps a field that
 // the managed-resource schema promoted from one nested object. A top-level
 // fallback keeps generated coverage fixtures and APIs that return either shape
 // compatible while nested wire data remains authoritative when present.
-func jsonFieldValue(data map[string]any, parent, name, wire string) (any, bool, error) {
+func jsonFieldValue(data map[string]any, parent, name, wire string, wires map[string]bool) (any, bool, error) {
 	if parent != "" {
 		if parentValue, exists := data[parent]; exists {
 			nested, ok := parentValue.(map[string]any)
 			if !ok {
 				return nil, false, fmt.Errorf("expected wire parent %q to be an object", parent)
 			}
-			if raw, ok := nested[name]; ok {
+			if raw, ok := nested[wire]; ok {
 				return raw, true, nil
 			}
-			if raw, ok := nested[wire]; ok {
+			if raw, ok := nested[name]; ok {
 				return raw, true, nil
 			}
 		}
 	}
-	if raw, ok := data[name]; ok {
-		return raw, true, nil
-	}
 	raw, ok := data[wire]
+	if !ok && !wires[name] {
+		raw, ok = data[name]
+	}
 	return raw, ok, nil
 }
-{{ end -}}
 
 // attrValueToJSON converts a framework attribute value to a JSON-ready Go
 // value. The boolean result reports whether the value should be included in
 // the output; null and unknown values are excluded. wireMap carries the model's
 // nested wire names and path is the dot-joined tfsdk path of the value, so
-// nested object attributes are emitted under their API property names (G18).
+// nested object attributes are emitted under their API property names.
 func attrValueToJSON(value attr.Value, wireMap map[string]string, path string) (any, bool, error) {
 	if value == nil || value.IsNull() || value.IsUnknown() {
 		return nil, false, nil
@@ -243,22 +233,64 @@ func attrValueToJSON(value attr.Value, wireMap map[string]string, path string) (
 		// attribute's concrete element type is decided per value, and a list
 		// literal whose elements are null or of differing types cannot be a
 		// homogeneous List, so it becomes a Tuple. Serialize it as a JSON array
-		// of its elements so the request body carries the array the API expects
-		// (G18). Without this case the request-body builder returns "unsupported
+		// of its elements so the request body carries the array the API expects.
+		// Without this case the request-body builder returns "unsupported
 		// attribute value type basetypes.TupleValue" and every Create/Update on
 		// such a resource fails.
 		return elementsToJSON(v.Elements(), wireMap, path+".*")
 	case types.Map:
 		return mapToJSON(v.Elements(), wireMap, path+".*")
 	case types.Object:
+		if order := wireMap[path+"#union"]; order != "" {
+			return unionToJSON(v, strings.Split(order, ","), wireMap, path)
+		}
 		return stringMapToJSON(v.Attributes(), wireMap, path)
 	case types.Dynamic:
 		// A dynamic attribute wraps an arbitrary attr.Value; convert the
 		// wrapped value so the request body carries the practitioner's dynamic
-		// payload (G18).
-		return attrValueToJSON(v.UnderlyingValue(), wireMap, path)
+		// payload.
+		converted, err := dynamicToJSON(v.UnderlyingValue())
+		return converted, err == nil, err
 	}
 	return nil, false, fmt.Errorf("unsupported attribute value type %T", value)
+}
+
+// dynamicToJSON converts the content of a dynamic attribute. It is free-form
+// data, so there are no wire names, and a null is there because the
+// practitioner wrote it.
+func dynamicToJSON(value attr.Value) (any, error) {
+	if value == nil || value.IsNull() || value.IsUnknown() {
+		return nil, nil
+	}
+	var members map[string]attr.Value
+	switch v := value.(type) {
+	case types.Object:
+		members = v.Attributes()
+	case types.Map:
+		members = v.Elements()
+	case interface{ Elements() []attr.Value }:
+		out := make([]any, 0, len(v.Elements()))
+		for _, element := range v.Elements() {
+			converted, err := dynamicToJSON(element)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, converted)
+		}
+		return out, nil
+	default:
+		converted, _, err := attrValueToJSON(value, nil, "")
+		return converted, err
+	}
+	out := make(map[string]any, len(members))
+	for name, member := range members {
+		converted, err := dynamicToJSON(member)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = converted
+	}
+	return out, nil
 }
 
 func elementsToJSON(elements []attr.Value, wireMap map[string]string, path string) (any, bool, error) {
@@ -278,7 +310,9 @@ func elementsToJSON(elements []attr.Value, wireMap map[string]string, path strin
 
 // stringMapToJSON converts an object's attributes to a JSON object keyed by
 // wire name. The wire map is consulted per attribute so nested objects use the
-// API's property names (G18).
+// API's property names. Null and unknown attributes are left out, like at
+// the top level: to many APIs, null is an invalid value or a request to clear
+// the property.
 func stringMapToJSON(values map[string]attr.Value, wireMap map[string]string, path string) (any, bool, error) {
 	out := make(map[string]any, len(values))
 	for name, value := range values {
@@ -292,10 +326,9 @@ func stringMapToJSON(values map[string]attr.Value, wireMap map[string]string, pa
 		if err != nil {
 			return nil, false, err
 		}
-		if !keep {
-			converted = nil
+		if keep {
+			out[wire] = converted
 		}
-		out[wire] = converted
 	}
 	return out, true, nil
 }
@@ -323,7 +356,12 @@ func mapToJSON(values map[string]attr.Value, wireMap map[string]string, path str
 // attribute value with the same type as current. A nil raw value produces the
 // null value for the attribute type. wireMap carries the model's nested wire
 // names and path is the dot-joined tfsdk path of the value, so nested object
-// attributes are read from the API's property names (G18).
+// attributes are read from the API's property names.
+//
+// JSON does not say everything about a value: several alternatives of a union
+// can have the same JSON, a dynamic value may be a list, a set or a tuple, and
+// an API does not return secrets. Where the JSON leaves it open, the result
+// stays like current, the value in the plan or in the state.
 func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, path string) (attr.Value, error) {
 	if raw == nil {
 		return nullAttrValue(current)
@@ -340,9 +378,9 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 		if !ok {
 			return nil, fmt.Errorf("expected JSON number, got %T", raw)
 		}
-		i, err := n.Int64()
-		if err != nil {
-			return nil, fmt.Errorf("expected JSON integer, got %q", n.String())
+		i, ok := jsonInteger(n)
+		if !ok {
+			return nil, fmt.Errorf("expected a 64-bit JSON integer, got %q", n.String())
 		}
 		return types.Int64Value(i), nil
 	case types.Float64:
@@ -362,7 +400,7 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 		}
 		return types.BoolValue(b), nil
 	case types.List:
-		elements, err := jsonToElements(v.ElementType(context.Background()), raw, wireMap, path+".*")
+		elements, err := jsonToElements(v.ElementType(context.Background()), v.Elements(), true, raw, wireMap, path+".*")
 		if err != nil {
 			return nil, err
 		}
@@ -372,7 +410,7 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 		}
 		return list, nil
 	case types.Set:
-		elements, err := jsonToElements(v.ElementType(context.Background()), raw, wireMap, path+".*")
+		elements, err := jsonToElements(v.ElementType(context.Background()), v.Elements(), false, raw, wireMap, path+".*")
 		if err != nil {
 			return nil, err
 		}
@@ -382,7 +420,7 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 		}
 		return set, nil
 	case types.Map:
-		values, err := jsonToStringMap(v.ElementType(context.Background()), raw, wireMap, path+".*")
+		values, err := jsonToStringMap(v.ElementType(context.Background()), v.Elements(), raw, wireMap, path+".*")
 		if err != nil {
 			return nil, err
 		}
@@ -393,23 +431,33 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 		return m, nil
 	case types.Object:
 		attrTypes := v.AttributeTypes(context.Background())
+		if order := wireMap[path+"#union"]; order != "" {
+			return jsonToUnion(attrTypes, v.Attributes(), strings.Split(order, ","), raw, wireMap, path)
+		}
 		obj, ok := raw.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("expected JSON object, got %T", raw)
 		}
+		var err error
+		wires := make(map[string]bool, len(attrTypes))
+		for name := range attrTypes {
+			wires[wireName(wireMap, path, name)] = true
+		}
+		known := v.Attributes()
 		values := make(map[string]attr.Value, len(attrTypes))
 		for name, attrType := range attrTypes {
-			wire := name
-			if wireMap != nil {
-				if w, ok := wireMap[path+"."+name]; ok {
-					wire = w
-				}
-			}
-			raw, ok := obj[wire]
-			if !ok && wire != name {
+			raw, ok := obj[wireName(wireMap, path, name)]
+			if !ok && !wires[name] {
 				raw, ok = obj[name]
 			}
-			converted, err := jsonToAttrValueOfType(attrType, raw, wireMap, path+"."+name)
+			if previous := known[name]; wireMap[path+"."+name+"#request"] != "" && previous != nil && !previous.IsUnknown() {
+				// Responses never have this property, so it keeps its value.
+				if values[name], err = resolveUnknown(previous); err != nil {
+					return nil, fmt.Errorf("attribute %q: %w", name, err)
+				}
+				continue
+			}
+			converted, err := jsonToAttrValueOfType(attrType, known[name], raw, wireMap, path+"."+name)
 			if err != nil {
 				return nil, fmt.Errorf("attribute %q: %w", name, err)
 			}
@@ -429,21 +477,75 @@ func jsonToAttrValue(current attr.Value, raw any, wireMap map[string]string, pat
 		// API value is non-null — e.g. GitLab allowed_to_merge (an array) or
 		// Grafana alert_rule data — could never be read into state. Infer the
 		// concrete tftypes.Type from the decoded Go value, build the envelope, and
-		// let tftypes parse the value against that concrete type (G18).
-		return dynamicValueFromRaw(raw)
+		// let tftypes parse the value against that concrete type.
+		return dynamicValueFromRaw(v.UnderlyingValue(), raw)
 	}
 	return nil, fmt.Errorf("unsupported attribute value type %T", current)
+}
+
+// jsonInteger returns the value of n if it is an integer in the range of an
+// int64. JSON does not distinguish 3 from 3.0 and 0.3e1.
+func jsonInteger(n json.Number) (int64, bool) {
+	if i, err := n.Int64(); err == nil {
+		return i, true
+	}
+	// The limit is enough for every int64 and keeps the exponent of an
+	// untrusted number from using up the memory.
+	f, err := n.Float64()
+	if err != nil || len(n) > 64 || f >= 1<<63 || f < -1<<63 || (f != 0 && f > -1 && f < 1) {
+		return 0, false
+	}
+	r, ok := new(big.Rat).SetString(n.String())
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return 0, false
+	}
+	return r.Num().Int64(), true
+}
+
+// wireName returns the API's name of the attribute name of the object at path.
+func wireName(wireMap map[string]string, path, name string) string {
+	if wire, ok := wireMap[path+"."+name]; ok {
+		return wire
+	}
+	return name
+}
+
+// resolveUnknown returns value, where every unknown value inside is null. The
+// response that should have had these values did not, and Terraform accepts
+// no unknown values after apply.
+func resolveUnknown(value attr.Value) (attr.Value, error) {
+	ctx := context.Background()
+	tfValue, err := value.ToTerraformValue(ctx)
+	if err != nil || tfValue.IsFullyKnown() {
+		return value, err
+	}
+	tfValue, err = tftypes.Transform(tfValue, func(_ *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
+		if v.IsKnown() {
+			return v, nil
+		}
+		return tftypes.NewValue(v.Type(), nil), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return value.Type(ctx).ValueFromTerraform(ctx, tfValue)
 }
 
 // inferTFTypes derives the concrete tftypes.Type of a decoded JSON value so a
 // Dynamic attribute can be round-tripped through tftypes' DynamicPseudoType
 // envelope (see dynamicValueFromRaw). Decoded numbers are json.Number when the
 // decoder used UseNumber (the generated CRUD always does); float64 is accepted
-// as a fallback. Arrays of a single element type become a List; arrays whose
-// elements have differing types become a Tuple (the heterogeneous case that a
-// Dynamic array legitimately represents). Empty arrays become a List of
-// DynamicPseudoType so the element type is unconstrained.
-func inferTFTypes(raw any) (tftypes.Type, error) {
+// as a fallback. like is the value in the plan or in the state, or nil: where
+// the JSON value can have its type, it gets this type. Otherwise arrays become
+// tuples and objects become objects, which are the types of list and object
+// expressions in a Terraform configuration.
+func inferTFTypes(like attr.Value, raw any) (tftypes.Type, error) {
+	if dynamic, ok := like.(types.Dynamic); ok {
+		like = dynamic.UnderlyingValue()
+	}
+	if like != nil && raw == nil {
+		return like.Type(context.Background()).TerraformType(context.Background()), nil
+	}
 	switch v := raw.(type) {
 	case nil:
 		// A null has no type of its own. tftypes' DynamicPseudoType parser
@@ -462,40 +564,56 @@ func inferTFTypes(raw any) (tftypes.Type, error) {
 	case string:
 		return tftypes.String, nil
 	case []any:
-		if len(v) == 0 {
-			// An empty array has no elements to infer from; use a concrete
-			// element type so tftypes parses it (List{DynamicPseudoType} would
-			// call TypeFromElements on no elements and fail).
-			return tftypes.List{ElementType: tftypes.String}, nil
+		var known []attr.Value
+		elementType := func(tftypes.Type) tftypes.Type { return nil }
+		switch l := like.(type) {
+		case types.List:
+			known = l.Elements()
+			elementType = func(t tftypes.Type) tftypes.Type { return tftypes.List{ElementType: t} }
+		case types.Set:
+			known = l.Elements()
+			elementType = func(t tftypes.Type) tftypes.Type { return tftypes.Set{ElementType: t} }
+		case types.Tuple:
+			known = l.Elements()
 		}
 		elemTypes := make([]tftypes.Type, 0, len(v))
-		for _, e := range v {
-			et, err := inferTFTypes(e)
+		for i, e := range v {
+			var element attr.Value
+			if i < len(known) {
+				element = known[i]
+			}
+			et, err := inferTFTypes(element, e)
 			if err != nil {
 				return nil, err
 			}
 			elemTypes = append(elemTypes, et)
 		}
-		first := elemTypes[0]
-		homogeneous := true
-		for _, et := range elemTypes[1:] {
-			if !et.Is(first) {
-				homogeneous = false
-				break
+		if t := commonElementType(like, elemTypes); t != nil {
+			if collection := elementType(t); collection != nil {
+				return collection, nil
 			}
-		}
-		if homogeneous {
-			return tftypes.List{ElementType: first}, nil
 		}
 		return tftypes.Tuple{ElementTypes: elemTypes}, nil
 	case map[string]any:
+		var known map[string]attr.Value
+		m, isMap := like.(types.Map)
+		if isMap {
+			known = m.Elements()
+		} else if object, ok := like.(types.Object); ok {
+			known = object.Attributes()
+		}
 		attrTypes := make(map[string]tftypes.Type, len(v))
+		elemTypes := make([]tftypes.Type, 0, len(v))
 		for k, val := range v {
-			at, err := inferTFTypes(val)
+			at, err := inferTFTypes(known[k], val)
 			if err != nil {
 				return nil, err
 			}
 			attrTypes[k] = at
+			elemTypes = append(elemTypes, at)
+		}
+		if t := commonElementType(like, elemTypes); isMap && t != nil {
+			return tftypes.Map{ElementType: t}, nil
 		}
 		return tftypes.Object{AttributeTypes: attrTypes}, nil
 	default:
@@ -503,17 +621,38 @@ func inferTFTypes(raw any) (tftypes.Type, error) {
 	}
 }
 
+// commonElementType returns the type of all elements of a list, set or map, or
+// nil if they have different types. Equal compares the types deeply. Without
+// elements it is the element type of like, the value in the plan or the state.
+func commonElementType(like attr.Value, elements []tftypes.Type) tftypes.Type {
+	if len(elements) == 0 {
+		if collection, ok := like.(interface {
+			ElementType(context.Context) attr.Type
+		}); ok {
+			return collection.ElementType(context.Background()).TerraformType(context.Background())
+		}
+		return nil
+	}
+	for _, t := range elements[1:] {
+		if !t.Equal(elements[0]) {
+			return nil
+		}
+	}
+	return elements[0]
+}
+
 // dynamicValueFromRaw builds a types.Dynamic from an arbitrary decoded JSON
 // value. tftypes' DynamicPseudoType parser requires the
 // {"type":<type-json>,"value":<value-json>} envelope, so the concrete type is
 // inferred from the Go value (inferTFTypes), both halves are marshaled, and
 // tftypes parses the value against that concrete type. A nil raw value yields
-// the null Dynamic (G18).
-func dynamicValueFromRaw(raw any) (attr.Value, error) {
+// the null Dynamic. like is the value in the plan or in the state, or nil.
+func dynamicValueFromRaw(like attr.Value, raw any) (attr.Value, error) {
 	if raw == nil {
 		return types.DynamicNull(), nil
 	}
-	typ, err := inferTFTypes(raw)
+	raw = withKnownNulls(like, raw)
+	typ, err := inferTFTypes(like, raw)
 	if err != nil {
 		return nil, fmt.Errorf("could not infer dynamic type: %w", err)
 	}
@@ -538,24 +677,70 @@ func dynamicValueFromRaw(raw any) (attr.Value, error) {
 	return types.DynamicType.ValueFromTerraform(context.Background(), tv)
 }
 
-// jsonToAttrValueOfType converts a decoded JSON value into a framework
-// attribute value of the given type.
-func jsonToAttrValueOfType(attrType attr.Type, raw any, wireMap map[string]string, path string) (attr.Value, error) {
-	null, err := nullAttrValueOfType(attrType)
-	if err != nil {
-		return nil, err
+// withKnownNulls returns raw with the null attributes of the object like that
+// it lacks. An API may leave out what was sent as null.
+func withKnownNulls(like attr.Value, raw any) any {
+	if dynamic, ok := like.(types.Dynamic); ok {
+		like = dynamic.UnderlyingValue()
 	}
-	return jsonToAttrValue(null, raw, wireMap, path)
+	switch v := raw.(type) {
+	case map[string]any:
+		object, ok := like.(types.Object)
+		if !ok {
+			return raw
+		}
+		out := make(map[string]any, len(v))
+		for name, value := range object.Attributes() {
+			if value.IsNull() {
+				out[name] = nil
+			}
+		}
+		for name, value := range v {
+			out[name] = withKnownNulls(object.Attributes()[name], value)
+		}
+		return out
+	case []any:
+		collection, ok := like.(interface{ Elements() []attr.Value })
+		if !ok || len(collection.Elements()) != len(v) {
+			return raw
+		}
+		out := make([]any, len(v))
+		for i, value := range v {
+			out[i] = withKnownNulls(collection.Elements()[i], value)
+		}
+		return out
+	}
+	return raw
 }
 
-func jsonToElements(elementType attr.Type, raw any, wireMap map[string]string, path string) ([]attr.Value, error) {
+// jsonToAttrValueOfType converts a decoded JSON value into a framework
+// attribute value of the given type. current is the value in the plan or in the
+// state, or nil.
+func jsonToAttrValueOfType(attrType attr.Type, current attr.Value, raw any, wireMap map[string]string, path string) (attr.Value, error) {
+	if current == nil || current.IsNull() || current.IsUnknown() {
+		null, err := nullAttrValueOfType(attrType)
+		if err != nil {
+			return nil, err
+		}
+		current = null
+	}
+	return jsonToAttrValue(current, raw, wireMap, path)
+}
+
+// jsonToElements converts the elements of a list (ordered) or of a set. current
+// holds the elements in the plan or in the state.
+func jsonToElements(elementType attr.Type, current []attr.Value, ordered bool, raw any, wireMap map[string]string, path string) ([]attr.Value, error) {
 	items, ok := raw.([]any)
 	if !ok {
 		return nil, fmt.Errorf("expected JSON array, got %T", raw)
 	}
 	elements := make([]attr.Value, 0, len(items))
-	for _, item := range items {
-		converted, err := jsonToAttrValueOfType(elementType, item, wireMap, path)
+	if !dependsOnCurrent(wireMap, path) {
+		current = nil
+	}
+	used := make([]bool, len(current))
+	for i, item := range items {
+		converted, err := jsonToAttrValueOfType(elementType, matchElement(current, used, i, ordered, item, wireMap, path), item, wireMap, path)
 		if err != nil {
 			return nil, err
 		}
@@ -564,20 +749,254 @@ func jsonToElements(elementType attr.Type, raw any, wireMap map[string]string, p
 	return elements, nil
 }
 
-func jsonToStringMap(elementType attr.Type, raw any, wireMap map[string]string, path string) (map[string]attr.Value, error) {
+// dependsOnCurrent reports whether something inside the value at path keeps
+// what it was: the alternative of a union, or a value that only requests have.
+func dependsOnCurrent(wireMap map[string]string, path string) bool {
+	for key := range wireMap {
+		if strings.HasPrefix(key, path) && (strings.HasSuffix(key, "#union") || strings.HasSuffix(key, "#request")) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchElement returns the unused one of current that item, the JSON element
+// at the given index, was written from. It returns nil if there is none:
+// nothing is known about an element that has changed or that is new.
+func matchElement(current []attr.Value, used []bool, index int, ordered bool, item any, wireMap map[string]string, path string) attr.Value {
+	for i, element := range current {
+		if used[i] || (ordered && i != index) {
+			continue
+		}
+		sent, _, err := attrValueToJSON(element, wireMap, path)
+		if err == nil && jsonMatches(sent, item) {
+			used[i] = true
+			return element
+		}
+	}
+	return nil
+}
+
+// jsonMatches reports whether received can be what an API returns for sent. It
+// may leave out properties, such as secrets, and add others. Nothing is known
+// about a value that was not sent.
+func jsonMatches(sent, received any) bool {
+	switch s := sent.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		r, ok := received.(map[string]any)
+		if !ok {
+			return false
+		}
+		for name, value := range r {
+			if !jsonMatches(s[name], value) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		r, ok := received.([]any)
+		if !ok || len(r) != len(s) {
+			return false
+		}
+		for i := range s {
+			if !jsonMatches(s[i], r[i]) {
+				return false
+			}
+		}
+		return true
+	case string, bool:
+		return sent == received
+	}
+	n, ok := received.(json.Number)
+	if !ok {
+		return false
+	}
+	r, rErr := n.Float64()
+	s, sErr := json.Number(fmt.Sprint(sent)).Float64()
+	return rErr == nil && sErr == nil && r == s
+}
+
+func jsonToStringMap(elementType attr.Type, current map[string]attr.Value, raw any, wireMap map[string]string, path string) (map[string]attr.Value, error) {
 	obj, ok := raw.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("expected JSON object, got %T", raw)
 	}
 	values := make(map[string]attr.Value, len(obj))
 	for name, item := range obj {
-		converted, err := jsonToAttrValueOfType(elementType, item, wireMap, path)
+		converted, err := jsonToAttrValueOfType(elementType, current[name], item, wireMap, path)
 		if err != nil {
 			return nil, err
 		}
 		values[name] = converted
 	}
 	return values, nil
+}
+
+// unionToJSON converts a oneOf/anyOf variant object to the JSON value of its
+// one set alternative: the API sees the alternative itself, not an object
+// wrapping it. No alternative set omits the value; more than one is an error
+// (the schema's UnionVariantValidator rejects that configuration at plan time).
+func unionToJSON(v types.Object, order []string, wireMap map[string]string, path string) (any, bool, error) {
+	attrs := v.Attributes()
+	chosen := ""
+	for _, name := range order {
+		value, ok := attrs[name]
+		if !ok || value == nil || value.IsNull() || value.IsUnknown() {
+			continue
+		}
+		if chosen != "" {
+			return nil, false, fmt.Errorf("only one of %s may be set, got %q and %q", strings.Join(order, ", "), chosen, name)
+		}
+		chosen = name
+	}
+	if chosen == "" {
+		return nil, false, nil
+	}
+	return attrValueToJSON(attrs[chosen], wireMap, path+"."+chosen)
+}
+
+// jsonToUnion converts a JSON value into a oneOf/anyOf variant object. If the
+// alternative that is set in current, the plan or the state, can hold the
+// value, it stays set. Otherwise the alternative that fits best is set, and the
+// first one in spec order if several fit equally well (see unionFit).
+func jsonToUnion(attrTypes map[string]attr.Type, current map[string]attr.Value, order []string, raw any, wireMap map[string]string, path string) (attr.Value, error) {
+	chosen, best := "", 0
+	for _, name := range order {
+		fit := unionFit(attrTypes[name], raw, wireMap, path+"."+name)
+		if value := current[name]; fit > 0 && value != nil && !value.IsNull() && !value.IsUnknown() {
+			chosen = name
+			break
+		}
+		if fit > best {
+			chosen, best = name, fit
+		}
+	}
+	if chosen == "" {
+		return nil, fmt.Errorf("JSON value of type %T matches none of the alternatives %s", raw, strings.Join(order, ", "))
+	}
+	values := make(map[string]attr.Value, len(attrTypes))
+	for name, attrType := range attrTypes {
+		var (
+			value attr.Value
+			err   error
+		)
+		if name == chosen {
+			value, err = jsonToAttrValueOfType(attrType, current[name], raw, wireMap, path+"."+name)
+		} else {
+			value, err = nullAttrValueOfType(attrType)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("alternative %q: %w", name, err)
+		}
+		values[name] = value
+	}
+	object, diags := types.ObjectValue(attrTypes, values)
+	if diags.HasError() {
+		return nil, fmt.Errorf("%s", diags.Errors()[0].Detail())
+	}
+	return object, nil
+}
+
+// The results of unionFit for values other than objects. An object that has
+// all properties of the JSON object fits better than any of them, and the
+// better the fewer others it has.
+const (
+	noFit      = 0
+	anyFit     = 1 // a dynamic value, which can hold anything
+	partialFit = 2 // an object that lacks properties, or a number for an integer
+	exactFit   = 3
+	objectFit  = 1 << 20
+)
+
+// unionFit returns how well a union alternative of type t can hold the decoded
+// JSON value raw: noFit if it cannot, and more the better it fits.
+func unionFit(t attr.Type, raw any, wireMap map[string]string, path string) int {
+	fits := func(ok bool) int {
+		if ok {
+			return exactFit
+		}
+		return noFit
+	}
+	switch tt := t.(type) {
+	case basetypes.StringType:
+		_, ok := raw.(string)
+		return fits(ok)
+	case basetypes.BoolType:
+		_, ok := raw.(bool)
+		return fits(ok)
+	case basetypes.Int64Type:
+		n, ok := raw.(json.Number)
+		if ok {
+			_, ok = jsonInteger(n)
+		}
+		return fits(ok)
+	case basetypes.Float64Type, basetypes.NumberType:
+		if _, ok := raw.(json.Number); ok {
+			return partialFit
+		}
+	case basetypes.ListType:
+		return elementsFit(tt.ElementType(), raw, wireMap, path)
+	case basetypes.SetType:
+		return elementsFit(tt.ElementType(), raw, wireMap, path)
+	case basetypes.MapType:
+		obj, ok := raw.(map[string]any)
+		fit := fits(ok)
+		for _, value := range obj {
+			if value != nil {
+				fit = min(fit, unionFit(tt.ElementType(), value, wireMap, path+".*"))
+			}
+		}
+		return fit
+	case basetypes.ObjectType:
+		if order := wireMap[path+"#union"]; order != "" {
+			// The JSON value of a union inside a union is the value of one of
+			// its alternatives.
+			fit := noFit
+			for _, name := range strings.Split(order, ",") {
+				fit = max(fit, unionFit(tt.AttrTypes[name], raw, wireMap, path+"."+name))
+			}
+			return fit
+		}
+		obj, ok := raw.(map[string]any)
+		if !ok {
+			return noFit
+		}
+		known := 0
+		for name, attrType := range tt.AttrTypes {
+			value, ok := obj[wireName(wireMap, path, name)]
+			if !ok {
+				continue
+			}
+			known++
+			if value != nil && unionFit(attrType, value, wireMap, path+"."+name) == noFit {
+				return noFit
+			}
+		}
+		if known < len(obj) {
+			return partialFit
+		}
+		return max(objectFit-(len(tt.AttrTypes)-known), exactFit)
+	case basetypes.DynamicType:
+		return anyFit
+	}
+	return noFit
+}
+
+// elementsFit is unionFit for a list or set with elements of type t.
+func elementsFit(t attr.Type, raw any, wireMap map[string]string, path string) int {
+	items, ok := raw.([]any)
+	if !ok {
+		return noFit
+	}
+	fit := exactFit
+	for _, item := range items {
+		if item != nil {
+			fit = min(fit, unionFit(t, item, wireMap, path+".*"))
+		}
+	}
+	return fit
 }
 
 // nullAttrValue returns the null value with the same type as current.
@@ -629,17 +1048,26 @@ func nullAttrValueOfType(attrType attr.Type) (attr.Value, error) {
 	}
 	return nil, fmt.Errorf("unsupported attribute type %T", attrType)
 }
+`
 
-{{ if .IncludeXML }}
+// XMLConvertSource is the generated internal/provider/xml_convert.go: the XML
+// encoding of request bodies, for providers that send any.
+const XMLConvertSource = `package provider
+
+import (
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"sort"
+)
+
 // mapToXML encodes a JSON-ready map as an XML document wrapped in a root
 // element. Map keys are emitted as child elements in sorted order so the output
 // is deterministic for the same input. Nested maps nest as child elements,
 // arrays repeat the parent element name (the conventional XML array shape), and
 // scalars become element character data. Custom XML element/attribute names and
-// the OpenAPI xml keyword are out of scope (A2); the encoding is a best-effort
-// body for APIs that accept application/xml. It is emitted only when a resource
-// wired CRUD body serializes application/xml (N-37); JSON-only providers carry
-// no dead XML serialization helpers.
+// the OpenAPI xml keyword are out of scope; the encoding is a best-effort
+// body for APIs that accept application/xml.
 func mapToXML(m map[string]any, root string) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := xml.NewEncoder(&buf)
@@ -690,39 +1118,6 @@ func writeXMLValue(enc *xml.Encoder, name string, v any) error {
 		return nil
 	default:
 		return enc.EncodeToken(xml.CharData(fmt.Sprintf("%v", x)))
-	}
-}
-{{ end }}
-// preserveStateIntoPlan copies attributes known in state into plan when the
-// plan value is unknown, so an Update request body carries persisted computed
-// values (e.g. an optimistic-concurrency version field) that the plan does not
-// re-derive (G20). It is a no-op for attributes the plan already knows.
-func preserveStateIntoPlan(plan, state any) {
-	pv := reflect.ValueOf(plan)
-	sv := reflect.ValueOf(state)
-	if pv.Kind() == reflect.Pointer {
-		pv = pv.Elem()
-	}
-	if sv.Kind() == reflect.Pointer {
-		sv = sv.Elem()
-	}
-	if pv.Kind() != reflect.Struct || sv.Kind() != reflect.Struct {
-		return
-	}
-	for i := 0; i < pv.NumField(); i++ {
-		pf := pv.Field(i)
-		sf := sv.Field(i)
-		if !pf.CanSet() {
-			continue
-		}
-		pv_, pok := pf.Interface().(attr.Value)
-		sv_, sok := sf.Interface().(attr.Value)
-		if !pok || !sok {
-			continue
-		}
-		if pv_.IsUnknown() && !sv_.IsUnknown() {
-			pf.Set(sf)
-		}
 	}
 }
 `

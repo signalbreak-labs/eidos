@@ -1,0 +1,64 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/action"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestSubscribeToStreamAction_Invoke_Happy exercises SubscribeToStreamAction.invokeRemote against an httptest mock: happy path returns the success status with no errors; the response body is not decoded.
+func TestSubscribeToStreamAction_Invoke_Happy(t *testing.T) {
+	r := &SubscribeToStreamAction{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/streams", body: "{\"callbackUrl\":\"value of callback_url\"}"}, 200, "{}"))}
+	m := SubscribeToStreamActionModel{CallbackUrl: types.StringValue("value of callback_url")}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestSubscribeToStreamAction_Invoke_NilClient exercises SubscribeToStreamAction.invokeRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestSubscribeToStreamAction_Invoke_NilClient(t *testing.T) {
+	r := &SubscribeToStreamAction{}
+	m := SubscribeToStreamActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestSubscribeToStreamAction_Invoke_BuildError exercises SubscribeToStreamAction.invokeRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestSubscribeToStreamAction_Invoke_BuildError(t *testing.T) {
+	r := &SubscribeToStreamAction{client: newMalformedBaseURLClient(t)}
+	m := SubscribeToStreamActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestSubscribeToStreamAction_Invoke_SendError exercises SubscribeToStreamAction.invokeRemote against an httptest mock: transport error surfaces Could not send request.
+func TestSubscribeToStreamAction_Invoke_SendError(t *testing.T) {
+	r := &SubscribeToStreamAction{client: newTransportErrorClient(t)}
+	m := SubscribeToStreamActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestSubscribeToStreamAction_Invoke_APIError exercises SubscribeToStreamAction.invokeRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestSubscribeToStreamAction_Invoke_APIError(t *testing.T) {
+	r := &SubscribeToStreamAction{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := SubscribeToStreamActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error invoking callback-example-api_subscribe_to_stream")
+}
+
+// TestSubscribeToStreamAction_Invoke_APIErrorReadBody exercises SubscribeToStreamAction.invokeRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestSubscribeToStreamAction_Invoke_APIErrorReadBody(t *testing.T) {
+	r := &SubscribeToStreamAction{client: newMockClientReadErrorBody(t, 500)}
+	m := SubscribeToStreamActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

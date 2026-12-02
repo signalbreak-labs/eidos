@@ -356,7 +356,7 @@ func TestFunctionName(t *testing.T) {
 // return type information still emits a default DynamicReturn so the framework
 // definition validation does not fail with an undefined Return field, and that
 // the default is honest: an unrecognized return shape is surfaced as Dynamic
-// (accepts any value) rather than silently mislabeled as String (N-27).
+// (accepts any value) rather than silently mislabeled as String.
 func TestFunctionFile_ReturnDefaultsToDynamic(t *testing.T) {
 	fn := ir.FunctionIR{
 		Name:     "noop",
@@ -381,7 +381,7 @@ func TestFunctionFile_ReturnDefaultsToDynamic(t *testing.T) {
 	}
 }
 
-// TestFunctionFile_UnionAndUnknownDegradeToDynamic locks in the N-27 fail-loud
+// TestFunctionFile_UnionAndUnknownDegradeToDynamic locks in the fail-loud
 // fix: a function parameter or return that is a union, an unknown collection
 // kind, or an unknown primitive type must render as Dynamic (honest about the
 // untyped shape) rather than silently degrading to String, which would make the
@@ -427,11 +427,11 @@ func TestFunctionFile_UnionAndUnknownDegradeToDynamic(t *testing.T) {
 	}
 }
 
-// TestFunctionFile_PrimitiveOnlyOmitsTypesImport verifies the §6 latent
-// unused-import fix: a function whose parameters and return are all primitive
-// never references the terraform-plugin-framework types package (plain
-// primitives render as function.StringParameter/Int64Return/etc. directly),
-// so the generated file must not import types or it would not compile.
+// TestFunctionFile_PrimitiveOnlyOmitsTypesImport verifies that a function whose
+// parameters and return are all primitive never references the
+// terraform-plugin-framework types package (plain primitives render as
+// function.StringParameter/Int64Return/etc. directly), so the generated file
+// must not import types or it would not compile.
 func TestFunctionFile_PrimitiveOnlyOmitsTypesImport(t *testing.T) {
 	fn := ir.FunctionIR{
 		Name:     "noop",
@@ -602,8 +602,9 @@ func TestFunctionFile_Descriptions(t *testing.T) {
 	}
 }
 
-// TestFunctionFile_DeprecatedParameter verifies that a deprecated function
-// argument emits DeprecationMessage on the generated function.Parameter (M-10).
+// TestFunctionFile_DeprecatedParameter verifies that the description of a
+// deprecated function argument says so. function.Parameter types have no
+// DeprecationMessage, unlike attributes.
 func TestFunctionFile_DeprecatedParameter(t *testing.T) {
 	fn := ir.FunctionIR{
 		Name:        "lookup",
@@ -635,17 +636,16 @@ func TestFunctionFile_DeprecatedParameter(t *testing.T) {
 
 	for _, want := range []string{
 		"Name: \"legacy_key\"",
-		"DeprecationMessage:",
-		"\"Use key instead.\"",
+		"\"Legacy lookup key. Use key instead.\"",
+		"\"Current lookup key.\"",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated function file missing %q\ncontent:\n%s", want, got)
 		}
 	}
 
-	// The non-deprecated parameter must not carry a DeprecationMessage.
-	if strings.Contains(got, "Name: \"key\"\n\t\t\tDeprecationMessage:") {
-		t.Errorf("non-deprecated parameter unexpectedly emitted DeprecationMessage\ncontent:\n%s", got)
+	if strings.Contains(got, "DeprecationMessage") {
+		t.Errorf("a function parameter has a field that does not exist\ncontent:\n%s", got)
 	}
 }
 
@@ -720,7 +720,7 @@ import (
 )
 
 func TestFunctionDefinitionValidation(t *testing.T) {
-	p := New()
+	p := New("test")()
 	pwf, ok := p.(interface {
 		Functions(context.Context) []func() function.Function
 	})
@@ -1039,7 +1039,7 @@ func TestFunctionAttrType_UnionObjectDynamicUnknown(t *testing.T) {
 		t.Errorf("dynamic element must render types.DynamicType\ncontent:\n%s", got3)
 	}
 
-	// Unknown element type: renders DynamicType (honest fallback, N-27).
+	// Unknown element type: renders DynamicType (honest fallback).
 	fn4 := ir.FunctionIR{
 		Name:     "opaque",
 		TypeName: "opaque",

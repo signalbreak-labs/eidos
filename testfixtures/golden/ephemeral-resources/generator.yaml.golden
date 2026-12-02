@@ -1,0 +1,41 @@
+provider:
+    name: token-api
+    display_name: terraform-provider-token-api
+    version: 0.1.0
+    description: 'Reference spec exercising ephemeral-resource inference and wiring: the credentials collection POST is an ephemeral Open, and the sibling /renew and /close lifecycle operations become its Renew/Close mappings. The /tokens/create POST carries a JSON request body, exercising the body-bearing Open wiring (the merged config model is encoded as the request body, mirroring body-bearing action Invokes).'
+    protocol_version: 6
+servers:
+    - url: https://token.example.com
+ephemeral_resource_overrides:
+    - operation: issueCredentials
+      name: issue_credentials
+      description: Issue temporary credentials
+      open_mapping: POST /credentials
+      close_mapping: DELETE /credentials/close
+      renew_mapping: POST /credentials/renew
+      result_fields:
+        - name: access_key
+          type: string
+          sensitive: true
+        - name: expires_at
+          type: string
+        - name: secret_key
+          type: string
+          sensitive: true
+        - name: session_token
+          type: string
+          sensitive: true
+    - operation: createToken
+      name: create_token
+      description: Create a temporary API token
+      open_mapping: POST /tokens/create
+      result_fields:
+        - name: expires_in
+          type: integer
+        - name: token
+          type: string
+          sensitive: true
+auth:
+    - name: bearerAuth
+      scheme: bearer
+generate_terraform_tests: false

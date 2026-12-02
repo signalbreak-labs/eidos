@@ -13,10 +13,13 @@ package generator
 // no timestamps or random data.
 
 import (
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/token"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
@@ -48,7 +51,7 @@ func retryDisabledOpt() ast.Expr {
 // the helpers are never left unused (staticcheck U1000).
 func SharedTestHelpersFile(clientImport string) File {
 	relPath := path.Join("internal", "provider", "testing_helpers_test.go")
-	return GoCodeAST(relPath, generateSharedTestHelpersFile(clientImport))
+	return safeFile(relPath, func() File { return GoCodeAST(relPath, generateSharedTestHelpersFile(clientImport)) })
 }
 
 // generateSharedTestHelpersFile builds the *ast.File for the shared helpers.
@@ -344,9 +347,8 @@ func byteSliceCall(arg ast.Expr) *ast.CallExpr {
 // for a single wired resource, or nil if the resource is not coverage-eligible
 // (unwired, or a binary file-upload create whose body the mock cannot round-trip).
 func ResourceCoverageTestFile(r ir.ResourceIR, clientImport string) File {
-	name := naming.SnakeCase(r.Name)
-	relPath := path.Join("internal", "provider", fmt.Sprintf("resource_%s_remote_test.go", name))
-	file, err := generateResourceCoverageTestFile(r, clientImport)
+	relPath := constructGoPath(kindResourceFile, r.Name, remoteTestSuffix)
+	file, err := renderEntitySafely(func() (*ast.File, error) { return generateResourceCoverageTestFile(r, clientImport) })
 	if err != nil {
 		return ErrorFile(relPath, err)
 	}
@@ -389,41 +391,50 @@ func generateResourceCoverageTestFile(r ir.ResourceIR, _ string) (*ast.File, err
 	modelName := resourceModelName(r)
 	info := resourceIDFieldInfo(r)
 
-	cases := buildResourceCoverageCases(r, plan, info)
+	cases := withoutImpossibleBodies(buildResourceCoverageCases(r, plan, info), plan)
 	cases = adaptETagCoverageCases(cases, plan)
 	cases = append(cases, etagCoverageCases(r, plan, info)...)
+	for i := range cases {
+		addCoverageModels(&cases[i], r, plan, modelName)
+	}
 	for _, c := range cases {
 		if c.needsHTTP {
 			f.AddImport("net/http", "")
-			break
 		}
 	}
-	for _, c := range cases {
-		f.AddCommentf("%s exercises %s.%s against an httptest mock: %s.", c.funcName(structName), structName, c.method, c.intent)
-		f.AddDecl(coverageTestDecl(structName, modelName, "resource", c))
-	}
+	addCoverageTests(f, structName, cases, func(c coverageCase) *ast.FuncDecl {
+		return coverageTestDecl(structName, modelName, "resource", c)
+	})
 
 	return f.AST(), nil
 }
 
 // coverageCase describes one generated TestXxx coverage function.
 type coverageCase struct {
-	suffix        string // e.g. "Create_Happy"
-	method        string // receiver method, e.g. "createRemote"
-	resp          string // resource response type, e.g. "CreateResponse"
-	returns       bool   // true when the method returns a bool (readRemote)
-	captureReturn bool   // true when the bool return is captured into "removed" for assertion
-	intent        string // human description for the doc comment
-	client        ast.Expr
-	asserts       []ast.Stmt
+	suffix  string // e.g. "Create_Happy"
+	method  string // receiver method, e.g. "createRemote"
+	resp    string // resource response type, e.g. "CreateResponse"
+	capture string // variable that the helper's own result is assigned to, "" to discard it
+	intent  string // human description for the doc comment
+	client  ast.Expr
+	asserts []ast.Stmt
 	// args are extra helper arguments passed between the model and resp (the
 	// ifMatch ETag of updateRemote/deleteRemote). lhs, when set, names the
 	// variables the call's results are assigned to ("_" discards one); it
-	// overrides returns/captureReturn. needsHTTP marks a case whose client is
+	// overrides capture. needsHTTP marks a case whose client is
 	// built from an inline http handler, requiring the net/http import.
 	args      []ast.Expr
 	lhs       []string
 	needsHTTP bool
+	// fields are the fields that are set in the model, and modelArgs the other
+	// models passed after it. emptyModel keeps both without values.
+	fields     []ast.Expr
+	modelArgs  []ast.Expr
+	emptyModel bool
+	// setup changes the model m before it is used.
+	setup []ast.Stmt
+	// listed is the number of objects that a list resource has to return.
+	listed int
 }
 
 func (c coverageCase) funcName(structName string) string {
@@ -437,7 +448,7 @@ func buildResourceCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info i
 	var cases []coverageCase
 
 	// Create.
-	createHappy := idBodyJSON(info)
+	createHappy := createdBodyJSON(r, plan, info, true)
 	cases = append(cases,
 		coverageCase{suffix: "Create_Happy", method: "createRemote", resp: "CreateResponse",
 			intent:  "happy path returns the success status and an identifier in the body",
@@ -472,26 +483,34 @@ func buildResourceCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info i
 		coverageCase{suffix: "Create_InvalidJSON", method: "createRemote", resp: "CreateResponse",
 			intent:  "success status with a malformed body surfaces Could not decode response body",
 			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.create)), astgen.Lit(`{{`)),
-			asserts: []ast.Stmt{hasErrorContainingStmt("Could not decode response body")},
+			capture: createdResult,
+			asserts: []ast.Stmt{acceptedStmt(createdResult), hasErrorContainingStmt("Could not decode response body")},
 		},
 	)
-	if body, ok := mapErrBody(info); ok {
+	cases = append(cases, missingPathValueCases("createRemote", "CreateResponse", plan.create)...)
+	// The API decides the identifier when it can be computed and the create
+	// request does not need it.
+	assigned := info.found && isComputedField(r, info.field) && !setsField(plan.create, info.field)
+	if body, ok := mapErrBody(info); ok && assigned {
 		cases = append(cases, coverageCase{suffix: "Create_MapError", method: "createRemote", resp: "CreateResponse",
-			intent:  "success status with a wrong-typed identifier surfaces Could not map response to state",
+			intent:  "a wrong-typed identifier surfaces Could not map response to state, and the object still counts as created",
 			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.create)), astgen.Lit(body)),
-			asserts: []ast.Stmt{hasErrorContainingStmt("Could not map response to state")},
+			capture: createdResult,
+			asserts: []ast.Stmt{acceptedStmt(createdResult), hasErrorContainingStmt("Could not map response to state")},
 		})
 	}
-	if info.found {
+	assigned = assigned && idIsAddress(r, info)
+	if assigned {
 		cases = append(cases, coverageCase{suffix: "Create_MissingID", method: "createRemote", resp: "CreateResponse",
-			intent:  "success status with no identifier surfaces the missing-identifier diagnostic",
+			intent:  "a response without an identifier surfaces the missing-identifier diagnostic, and the object still counts as created",
 			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.create)), astgen.Lit(`{}`)),
-			asserts: []ast.Stmt{hasErrorContainingStmt("did not contain an identifier")},
+			capture: createdResult,
+			asserts: []ast.Stmt{acceptedStmt(createdResult), hasErrorContainingStmt("which identifies the new object")},
 		})
 	}
-	if info.found && info.primitive == ir.TypeString {
+	if assigned && info.primitive == ir.TypeString {
 		// createRemote's Location fallback extracts the trailing path segment
-		// from the header (M-8), so the test must expect that segment, not the
+		// from the header, so the test must expect that segment, not the
 		// full URL. Mirror the extraction here so the two cannot drift.
 		loc := "http://example.test/folders/example-id"
 		want := loc
@@ -501,7 +520,7 @@ func buildResourceCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info i
 		}
 		cases = append(cases, coverageCase{suffix: "Create_LocationFallback", method: "createRemote", resp: "CreateResponse",
 			intent: "success status with no body id but a Location header sets the string identifier from the header's trailing path segment",
-			client: astgen.Call(astgen.Ident("newMockClientWithLocation"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.create)), astgen.Lit(loc), astgen.Lit(`{}`)),
+			client: astgen.Call(astgen.Ident("newMockClientWithLocation"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.create)), astgen.Lit(loc), astgen.Lit(createdBodyJSON(r, plan, info, false))),
 			asserts: []ast.Stmt{
 				requireNoErrorsStmt(),
 				astgen.If(
@@ -521,30 +540,30 @@ func buildResourceCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info i
 
 	// Read.
 	readCases := []coverageCase{
-		{suffix: "Read_Happy", method: "readRemote", resp: "ReadResponse", returns: true, captureReturn: true,
+		{suffix: "Read_Happy", method: "readRemote", resp: "ReadResponse", capture: "removed",
 			intent: "happy path returns the success status and reports removed=false with no errors",
-			client: astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(`{}`)),
+			client: astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(readBodyJSON(plan.read, idBodyJSON(info)))),
 			asserts: []ast.Stmt{
 				astgen.If(astgen.Ident("removed"), astgen.ExprStmt(astgen.Call(astgen.Selector(astgen.Ident("t"), "Fatalf"), astgen.Lit("expected removed=false on happy path")))),
 				requireNoErrorsStmt(),
 			},
 		},
-		{suffix: "Read_NilClient", method: "readRemote", resp: "ReadResponse", returns: true,
+		{suffix: "Read_NilClient", method: "readRemote", resp: "ReadResponse",
 			intent:  "nil client surfaces the Client Not Configured diagnostic",
 			client:  nil,
 			asserts: []ast.Stmt{hasErrorContainingStmt("Client Not Configured")},
 		},
-		{suffix: "Read_BuildError", method: "readRemote", resp: "ReadResponse", returns: true,
+		{suffix: "Read_BuildError", method: "readRemote", resp: "ReadResponse",
 			intent:  "malformed base URL surfaces Could not build request",
 			client:  astgen.Call(astgen.Ident("newMalformedBaseURLClient"), astgen.Ident("t")),
 			asserts: []ast.Stmt{hasErrorContainingStmt("Could not build request")},
 		},
-		{suffix: "Read_SendError", method: "readRemote", resp: "ReadResponse", returns: true,
+		{suffix: "Read_SendError", method: "readRemote", resp: "ReadResponse",
 			intent:  "transport error surfaces Could not send request",
 			client:  astgen.Call(astgen.Ident("newTransportErrorClient"), astgen.Ident("t")),
 			asserts: []ast.Stmt{hasErrorContainingStmt("Could not send request")},
 		},
-		{suffix: "Read_NotFound", method: "readRemote", resp: "ReadResponse", returns: true, captureReturn: true,
+		{suffix: "Read_NotFound", method: "readRemote", resp: "ReadResponse", capture: "removed",
 			intent: "404 reports removed=true with no error so the framework drops the resource from state",
 			client: astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(404), astgen.Lit(``)),
 			asserts: []ast.Stmt{
@@ -552,33 +571,44 @@ func buildResourceCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info i
 				requireNoErrorsStmt(),
 			},
 		},
-		{suffix: "Read_APIError", method: "readRemote", resp: "ReadResponse", returns: true,
+		{suffix: "Read_APIError", method: "readRemote", resp: "ReadResponse",
 			intent:  "non-success status surfaces the API error summary",
 			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read)), astgen.Lit(`{"message":"boom"}`)),
 			asserts: []ast.Stmt{hasErrorContainingStmt(fmt.Sprintf("Error reading %s", resourceTypeName(r)))},
 		},
-		{suffix: "Read_APIErrorReadBody", method: "readRemote", resp: "ReadResponse", returns: true,
+		{suffix: "Read_APIErrorReadBody", method: "readRemote", resp: "ReadResponse",
 			intent:  "non-success status whose error body cannot be read surfaces Could not read error response",
 			client:  astgen.Call(astgen.Ident("newMockClientReadErrorBody"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read))),
 			asserts: []ast.Stmt{hasErrorContainingStmt("Could not read error response")},
 		},
-		{suffix: "Read_InvalidJSON", method: "readRemote", resp: "ReadResponse", returns: true,
+		{suffix: "Read_InvalidJSON", method: "readRemote", resp: "ReadResponse",
 			intent:  "success status with a malformed body surfaces Could not decode response body",
 			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(`{{`)),
 			asserts: []ast.Stmt{hasErrorContainingStmt("Could not decode response body")},
 		},
 	}
-	if body, ok := mapErrBody(info); ok {
-		readCases = append(readCases, coverageCase{suffix: "Read_MapError", method: "readRemote", resp: "ReadResponse", returns: true,
+	if plan.read.responseIsCollection {
+		readCases = append(readCases, coverageCase{suffix: "Read_NotListed", method: "readRemote", resp: "ReadResponse", capture: "removed",
+			intent: "a list without the object reports removed=true",
+			client: astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(readBodyJSON(plan.read, ""))),
+			asserts: []ast.Stmt{
+				astgen.If(astgen.Unary(token.NOT, astgen.Ident("removed")), astgen.ExprStmt(astgen.Call(astgen.Selector(astgen.Ident("t"), "Fatalf"), astgen.Lit("expected removed=true when the list does not have the object")))),
+				requireNoErrorsStmt(),
+			},
+		})
+	} else if body, ok := mapErrBody(info); ok {
+		readCases = append(readCases, coverageCase{suffix: "Read_MapError", method: "readRemote", resp: "ReadResponse",
 			intent:  "success status with a wrong-typed identifier surfaces Could not map response to state",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(body)),
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(readBodyJSON(plan.read, body))),
 			asserts: []ast.Stmt{hasErrorContainingStmt("Could not map response to state")},
 		})
 	}
 	cases = append(cases, readCases...)
+	cases = append(cases, missingPathValueCases("readRemote", "ReadResponse", plan.read)...)
 
 	// Update (only when wired).
 	if plan.update {
+		cases = append(cases, missingPathValueCases("updateRemote", "UpdateResponse", plan.updateOp)...)
 		updateCases := []coverageCase{
 			{suffix: "Update_Happy", method: "updateRemote", resp: "UpdateResponse",
 				intent:  "happy path returns the success status with no errors",
@@ -613,10 +643,11 @@ func buildResourceCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info i
 			{suffix: "Update_InvalidJSON", method: "updateRemote", resp: "UpdateResponse",
 				intent:  "success status with a malformed body surfaces Could not decode response body",
 				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.updateOp)), astgen.Lit(`{{`)),
-				asserts: []ast.Stmt{hasErrorContainingStmt("Could not decode response body")},
+				capture: updatedResult,
+				asserts: []ast.Stmt{acceptedStmt(updatedResult), hasErrorContainingStmt("Could not decode response body")},
 			},
 		}
-		if body, ok := mapErrBody(info); ok {
+		if body, ok := mapErrBody(info); ok && isComputedField(r, info.field) && !setsField(crudOperationPlan{queryParams: plan.updateOp.queryParams, headerParams: plan.updateOp.headerParams, cookieParams: plan.updateOp.cookieParams}, info.field) {
 			updateCases = append(updateCases, coverageCase{suffix: "Update_MapError", method: "updateRemote", resp: "UpdateResponse",
 				intent:  "success status with a wrong-typed identifier surfaces Could not map response to state",
 				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.updateOp)), astgen.Lit(body)),
@@ -625,6 +656,8 @@ func buildResourceCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info i
 		}
 		cases = append(cases, updateCases...)
 	}
+
+	cases = append(cases, missingPathValueCases("deleteRemote", "DeleteResponse", plan.delete)...)
 
 	// Delete. Delete does not decode a response body, so there are no
 	// InvalidJSON/MapError cases; a 404 is a silent success (already deleted).
@@ -669,6 +702,40 @@ func buildResourceCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info i
 	return cases
 }
 
+// missingPathValueCases returns the case that the helper refuses to send a
+// request whose path would be incomplete.
+func missingPathValueCases(method, resp string, op crudOperationPlan) []coverageCase {
+	if !hasPathValue(op) {
+		return nil
+	}
+	verb := strings.TrimSuffix(method, "Remote")
+	return []coverageCase{{
+		suffix: strings.ToUpper(verb[:1]) + verb[1:] + "_MissingPathValue", method: method, resp: resp, emptyModel: true,
+		intent:  "a missing value for the request path is reported instead of sending the request",
+		client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(404), astgen.Lit("")),
+		asserts: []ast.Stmt{hasErrorContainingStmt("so the request path")},
+	}}
+}
+
+// idIsAddress reports whether later requests need the identifier.
+func idIsAddress(r ir.ResourceIR, info idFieldInfo) bool {
+	for _, attr := range r.Schema.Attributes {
+		if attr.Name == info.attr && attr.Required {
+			return false
+		}
+	}
+	return resourceAddressFields(r)[info.field]
+}
+
+// acceptedStmt asserts that createRemote or updateRemote reported that the API
+// accepted the request.
+func acceptedStmt(result string) ast.Stmt {
+	return astgen.If(astgen.Unary(token.NOT, astgen.Ident(result)), astgen.ExprStmt(astgen.Call(
+		astgen.Selector(astgen.Ident("t"), "Fatalf"),
+		astgen.Lit("the API accepted the request, so "+result+" must be true"),
+	)))
+}
+
 // coverageTestDecl emits a single TestXxx function for one coverage case. It
 // constructs the receiver (with the case's client or nil), a zero-value model,
 // a bare framework response, invokes the *Remote helper, and runs the case's
@@ -683,15 +750,17 @@ func coverageTestDecl(structName, modelName, respPkg string, c coverageCase) *as
 	body := make([]ast.Stmt, 0, 4+len(c.asserts))
 	body = append(body,
 		astgen.AssignSingle(astgen.Ident("r"), astgen.UnaryPtr(recvLit)),
-		astgen.AssignSingle(astgen.Ident("m"), astgen.CompositeLit(astgen.Ident(modelName))),
-		astgen.AssignSingle(astgen.Ident("resp"), astgen.UnaryPtr(astgen.CompositeLit(astgen.QualExpr(respPkg, c.resp)))),
+		astgen.AssignSingle(astgen.Ident("m"), astgen.CompositeLit(astgen.Ident(modelName), c.fields...)),
 	)
+	body = append(body, c.setup...)
+	body = append(body, astgen.AssignSingle(astgen.Ident("resp"), astgen.UnaryPtr(astgen.CompositeLit(astgen.QualExpr(respPkg, c.resp)))))
 
-	callArgs := make([]ast.Expr, 0, len(c.args)+3)
+	callArgs := make([]ast.Expr, 0, len(c.args)+len(c.modelArgs)+3)
 	callArgs = append(callArgs,
 		astgen.Call(astgen.QualExpr("context", "Background")),
 		astgen.UnaryPtr(astgen.Ident("m")),
 	)
+	callArgs = append(callArgs, c.modelArgs...)
 	callArgs = append(callArgs, c.args...)
 	callArgs = append(callArgs, astgen.Ident("resp"))
 	call := astgen.Call(astgen.Selector(astgen.Ident("r"), c.method), callArgs...)
@@ -702,8 +771,8 @@ func coverageTestDecl(structName, modelName, respPkg string, c coverageCase) *as
 			lhs[i] = astgen.Ident(name)
 		}
 		body = append(body, astgen.Assign(lhs, []ast.Expr{call}))
-	case c.returns && c.captureReturn:
-		body = append(body, astgen.AssignSingle(astgen.Ident("removed"), call))
+	case c.capture != "":
+		body = append(body, astgen.AssignSingle(astgen.Ident(c.capture), call))
 	default:
 		body = append(body, astgen.ExprStmt(call))
 	}
@@ -728,13 +797,14 @@ func hasErrorContainingStmt(substr string) ast.Stmt {
 }
 
 // happyStatus returns the success status code the happy-path mock should serve:
-// the operation's first declared success code, falling back to 200 when the
-// spec surfaced none (matching the generated 2xx-range success condition).
+// the operation's first declared success code that allows a response body, or
+// else the first one, falling back to 200 when the spec surfaced none (matching
+// the generated 2xx-range success condition).
 func happyStatus(op crudOperationPlan) int {
-	if len(op.successCodes) > 0 {
-		return op.successCodes[0]
+	if i := slices.IndexFunc(op.successCodes, allowsBody); i >= 0 {
+		return op.successCodes[i]
 	}
-	return 200
+	return firstSuccessCode(op.successCodes, 200)
 }
 
 // coverageErrorStatus returns a 5xx status code the unhappy-path mock should
@@ -758,47 +828,269 @@ func coverageErrorStatus(op crudOperationPlan) int {
 	return 599
 }
 
-// idBodyJSON returns the JSON response body that sets the resource's identifier
-// on the happy-path create, keyed by the identifier's tfsdk attribute name. When
-// the resource has no recognizable identifier, an empty object is returned
-// (create has no identifier fallback for such resources).
+// idBodyJSON returns the JSON object that has the resource's identifier, or
+// an empty one when the resource has no recognizable identifier.
 func idBodyJSON(info idFieldInfo) string {
-	if !info.found {
-		return `{}`
-	}
 	switch info.primitive {
-	case ir.TypeInt:
-		return fmt.Sprintf("{%q:1}", info.attr)
-	case ir.TypeFloat:
-		return fmt.Sprintf("{%q:1.0}", info.attr)
+	case ir.TypeInt, ir.TypeFloat:
+		return identifierObject(info, "1")
 	case ir.TypeBool:
-		return fmt.Sprintf("{%q:true}", info.attr)
+		return identifierObject(info, "true")
 	default: // TypeString, TypeDynamic
-		return fmt.Sprintf("{%q:%q}", info.attr, "example-id")
+		return identifierObject(info, `"example-id"`)
 	}
 }
 
+// identifierObject returns the JSON object that has the given JSON value as
+// the resource's identifier.
+func identifierObject(info idFieldInfo, value string) string {
+	if !info.found {
+		return `{}`
+	}
+	object := fmt.Sprintf("{%q:%s}", info.wire, value)
+	if info.wirePath != "" {
+		object = fmt.Sprintf("{%q:%s}", info.wirePath, object)
+	}
+	return object
+}
+
+// createdBodyJSON returns the response to a create request: what the API has
+// to return for Terraform to address the new object. Without withID, it does
+// not have the identifier.
+func createdBodyJSON(r ir.ResourceIR, plan resourceWiringPlan, info idFieldInfo, withID bool) string {
+	object := map[string]any{}
+	set := func(parent, name string, value any) {
+		if parent == "" {
+			object[name] = value
+			return
+		}
+		nested, ok := object[parent].(map[string]any)
+		if !ok {
+			nested = map[string]any{}
+			object[parent] = nested
+		}
+		nested[name] = value
+	}
+	needed := resourceAddressFields(r)
+	for _, attr := range r.Schema.Attributes {
+		field := naming.GoFieldName(attr.Name)
+		switch {
+		case field == info.field && withID:
+		case field == info.field || !needed[field] || attr.Required || setsField(plan.create, field):
+			continue
+		}
+		wire := attr.WireName
+		if wire == "" {
+			wire = attr.Name
+		}
+		set(attr.WirePath, wire, exampleJSONValue(attr.Schema.Type))
+	}
+	out, err := json.Marshal(object)
+	if err != nil {
+		return "{}"
+	}
+	return string(out)
+}
+
+// exampleJSONValue returns the JSON value that matches exampleValueExpr.
+func exampleJSONValue(primitive ir.PrimitiveType) any {
+	switch primitive {
+	case ir.TypeInt, ir.TypeFloat:
+		return 1
+	case ir.TypeBool:
+		return true
+	default:
+		return "example-id"
+	}
+}
+
+// readBodyJSON returns the response to a read request: object, in the list
+// and envelope that the operation returns it in. An empty object stands for an
+// empty list.
+func readBodyJSON(op crudOperationPlan, object string) string {
+	if op.responseIsCollection {
+		object = "[" + object + "]"
+	}
+	if op.nestedCollectionPath != "" {
+		segments := strings.Split(op.nestedCollectionPath, ".")
+		for i := len(segments) - 1; i >= 0; i-- {
+			name := segments[i]
+			if name == "*" {
+				name = "items"
+			}
+			object = fmt.Sprintf("{%q:%s}", name, object)
+		}
+	}
+	if op.responseEnvelope != "" {
+		object = fmt.Sprintf("{%q:%s}", op.responseEnvelope, object)
+	}
+	return object
+}
+
+// exampleValueExpr returns the framework value that matches idBodyJSON.
+func exampleValueExpr(primitive ir.PrimitiveType) ast.Expr {
+	switch primitive {
+	case ir.TypeInt:
+		return astgen.Call(astgen.QualExpr("types", "Int64Value"), astgen.IntLit(1))
+	case ir.TypeFloat:
+		return astgen.Call(astgen.QualExpr("types", "Float64Value"), astgen.IntLit(1))
+	case ir.TypeBool:
+		return astgen.Call(astgen.QualExpr("types", "BoolValue"), astgen.BoolLit(true))
+	default:
+		return astgen.Call(astgen.QualExpr("types", "StringValue"), astgen.Lit("example-id"))
+	}
+}
+
+// addCoverageModels gives the models that a case passes to its helper what the
+// operation needs to be sent, and leaves what the API decides unknown, as in a
+// plan.
+func addCoverageModels(c *coverageCase, r ir.ResourceIR, plan resourceWiringPlan, modelName string) {
+	if c.emptyModel {
+		plan.create.subs, plan.updateOp.subs = nil, nil
+	}
+	info := resourceIDFieldInfo(r)
+	values := map[string]ast.Expr{}
+	model := func(fields map[string]ast.Expr) ast.Expr {
+		return astgen.UnaryPtr(astgen.CompositeLit(astgen.Ident(modelName), fieldValueExprs(fields)...))
+	}
+	switch c.method {
+	case "createRemote":
+		addPathValues(values, plan.create)
+		addParamValues(values, plan.create)
+		addUnknownAddress(values, r)
+	case "readRemote":
+		if !c.emptyModel {
+			addPathValues(values, plan.read)
+			addParamValues(values, plan.read)
+			if plan.read.responseIsCollection {
+				values[info.field] = exampleValueExpr(info.primitive)
+			}
+		}
+	case "updateRemote":
+		addParamValues(values, plan.updateOp)
+		addUnknownAddress(values, r)
+		state := map[string]ast.Expr{}
+		addPathValues(state, plan.updateOp)
+		c.modelArgs = []ast.Expr{model(state)}
+	case "deleteRemote":
+		if !c.emptyModel {
+			addPathValues(values, plan.delete)
+			addParamValues(values, plan.delete)
+		}
+	}
+	if c.method == "createRemote" || c.method == "updateRemote" {
+		if plan.etagBodyField != "" && values[plan.etagBodyField] == nil {
+			values[plan.etagBodyField] = unknownValueExpr(ir.TypeString)
+		}
+		if plan.writeOnly {
+			c.modelArgs = append(c.modelArgs, model(nil))
+		}
+	}
+	checkResourceExchange(c, r, plan, values)
+	c.fields = fieldValueExprs(values)
+}
+
+// fieldValueExprs returns the values as elements of a struct literal.
+func fieldValueExprs(values map[string]ast.Expr) []ast.Expr {
+	elems := make([]ast.Expr, 0, len(values))
+	for _, name := range slices.Sorted(maps.Keys(values)) {
+		elems = append(elems, astgen.KeyValue(name, values[name]))
+	}
+	return elems
+}
+
+// addPathValues sets the fields that fill the path of op's request.
+func addPathValues(values map[string]ast.Expr, op crudOperationPlan) {
+	for _, sub := range op.subs {
+		if sub.field != "" {
+			values[sub.field] = exampleValueExpr(sub.primitive)
+		}
+	}
+}
+
+// addParamValues sets the fields that supply op's required parameters.
+func addParamValues(values map[string]ast.Expr, op crudOperationPlan) {
+	for _, p := range slices.Concat(op.queryParams, op.headerParams, op.cookieParams) {
+		switch {
+		case p.required && p.collection:
+			values[p.field] = astgen.Call(astgen.QualExpr("types", "ListValueMust"), primitiveAttrType(p.primitive), astgen.Nil())
+		case p.required:
+			values[p.field] = exampleValueExpr(p.primitive)
+		}
+	}
+}
+
+// addUnknownAddress sets the fields that identify or address the object, and
+// that the API assigns, to unknown.
+func addUnknownAddress(values map[string]ast.Expr, r ir.ResourceIR) {
+	identity := resourceIdentityFields(r)
+	for _, attr := range r.Schema.Attributes {
+		field := naming.GoFieldName(attr.Name)
+		if value := unknownValueExpr(attr.Schema.Type); identity[field] && !attr.Required && value != nil && values[field] == nil {
+			values[field] = value
+		}
+	}
+}
+
+// unknownValueExpr returns the unknown framework value of the type, or nil
+// when it has none that can be built without more information.
+func unknownValueExpr(primitive ir.PrimitiveType) ast.Expr {
+	switch primitive {
+	case ir.TypeString:
+		return astgen.Call(astgen.QualExpr("types", "StringUnknown"))
+	case ir.TypeInt:
+		return astgen.Call(astgen.QualExpr("types", "Int64Unknown"))
+	case ir.TypeFloat:
+		return astgen.Call(astgen.QualExpr("types", "Float64Unknown"))
+	case ir.TypeBool:
+		return astgen.Call(astgen.QualExpr("types", "BoolUnknown"))
+	}
+	return nil
+}
+
+// hasPathValue reports whether a request's path contains a value of the
+// model.
+func hasPathValue(op crudOperationPlan) bool {
+	return slices.ContainsFunc(op.subs, func(sub pathSubstitution) bool { return sub.field != "" })
+}
+
+// setsField reports whether the operation's request needs a value for the
+// model field, so that it is set before the request.
+func setsField(op crudOperationPlan, field string) bool {
+	if slices.ContainsFunc(op.subs, func(sub pathSubstitution) bool { return sub.field == field }) {
+		return true
+	}
+	return slices.ContainsFunc(slices.Concat(op.queryParams, op.headerParams, op.cookieParams),
+		func(p paramSubstitution) bool { return p.required && p.field == field })
+}
+
+// isComputedField reports whether the API can decide the value of a model
+// field. Any other value is the configured one, whatever a response says.
+func isComputedField(r ir.ResourceIR, field string) bool {
+	return slices.ContainsFunc(r.Schema.Attributes, func(a ir.AttributeIR) bool {
+		return a.Computed && naming.GoFieldName(a.Name) == field
+	})
+}
+
 // mapErrBody returns a JSON response body whose identifier value has the wrong
-// JSON type for the field, so applyJSONToModel surfaces "Could not map response
-// to state". It returns ok=false when no such body can be built (no identifier,
-// or a dynamic identifier which accepts any JSON value and so never errors).
+// JSON type for the field, so that the response cannot be mapped to state. It
+// returns ok=false when no such body can be built (no scalar identifier).
 func mapErrBody(info idFieldInfo) (string, bool) {
-	if !info.found || info.primitive == ir.TypeDynamic {
+	if !comparableIdentifier(info) {
 		return "", false
 	}
 	if info.primitive == ir.TypeString {
-		return fmt.Sprintf("{%q:12345}", info.attr), true
+		return identifierObject(info, "12345"), true
 	}
-	return fmt.Sprintf("{%q:%q}", info.attr, "not-valid"), true // int/float/bool
+	return identifierObject(info, `"not-valid"`), true // int/float/bool
 }
 
 // DataSourceCoverageTestFile returns internal/provider/data_source_<name>_remote_test.go
 // for a single wired data source, or nil if the data source is not coverage-eligible
 // (unwired). Both single-object and list data sources are supported.
 func DataSourceCoverageTestFile(ds ir.DataSourceIR, clientImport string) File {
-	name := naming.SnakeCase(ds.Name)
-	relPath := path.Join("internal", "provider", fmt.Sprintf("data_source_%s_remote_test.go", name))
-	file, err := generateDataSourceCoverageTestFile(ds, clientImport)
+	relPath := constructGoPath(kindDataSourceFile, ds.Name, remoteTestSuffix)
+	file, err := renderEntitySafely(func() (*ast.File, error) { return generateDataSourceCoverageTestFile(ds, clientImport) })
 	if err != nil {
 		return ErrorFile(relPath, err)
 	}
@@ -838,10 +1130,14 @@ func generateDataSourceCoverageTestFile(ds ir.DataSourceIR, _ string) (*ast.File
 	modelName := dataSourceAPIModelName(ds)
 
 	cases := buildDataSourceCoverageCases(ds, plan)
-	for _, c := range cases {
-		f.AddCommentf("%s exercises %s.%s against an httptest mock: %s.", c.funcName(structName), structName, c.method, c.intent)
-		f.AddDecl(coverageTestDecl(structName, modelName, "datasource", c))
+	if plan.list {
+		checkListDataSource(cases, ds, plan)
+	} else {
+		checkExchange(cases, plan.read, nil, ds.Schema.Attributes)
 	}
+	addCoverageTests(f, structName, cases, func(c coverageCase) *ast.FuncDecl {
+		return coverageTestDecl(structName, modelName, "datasource", c)
+	})
 
 	return f.AST(), nil
 }
@@ -864,10 +1160,16 @@ func buildDataSourceCoverageCases(ds ir.DataSourceIR, plan dataSourceWiringPlan)
 		if plan.read.responseEnvelope != "" {
 			happyBody = fmt.Sprintf(`{%q:[]}`, plan.read.responseEnvelope)
 		}
+		// These styles look for the next page in the body, before it is decoded
+		// for the data source.
+		invalidError := "Could not decode list page"
+		if p := ds.Pagination; p != nil && (p.Style == ir.PaginationStyleOffset || p.Style == ir.PaginationStyleCursor) {
+			invalidError = "Could not read list response"
+		}
 		return []coverageCase{
 			{suffix: "Read_Happy", method: "readListRemote", resp: "ReadResponse",
 				intent:  "happy path returns the success status with a JSON array body and no errors",
-				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(happyBody)),
+				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read.crudOperationPlan)), astgen.Lit(happyBody)),
 				asserts: []ast.Stmt{requireNoErrorsStmt()},
 			},
 			{suffix: "Read_NilClient", method: "readListRemote", resp: "ReadResponse",
@@ -877,7 +1179,7 @@ func buildDataSourceCoverageCases(ds ir.DataSourceIR, plan dataSourceWiringPlan)
 			},
 			{suffix: "Read_APIError", method: "readListRemote", resp: "ReadResponse",
 				intent:  "non-success status surfaces Could not read list response carrying the API error status and body",
-				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read)), astgen.Lit(`{"message":"boom"}`)),
+				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read.crudOperationPlan)), astgen.Lit(`{"message":"boom"}`)),
 				asserts: []ast.Stmt{hasErrorContainingStmt("Could not read list response"), hasErrorContainingStmt(`{"message":"boom"}`)},
 			},
 			{suffix: "Read_BuildError", method: "readListRemote", resp: "ReadResponse",
@@ -891,17 +1193,18 @@ func buildDataSourceCoverageCases(ds ir.DataSourceIR, plan dataSourceWiringPlan)
 				asserts: []ast.Stmt{hasErrorContainingStmt("Could not read list response")},
 			},
 			{suffix: "Read_InvalidJSON", method: "readListRemote", resp: "ReadResponse",
-				intent:  "success status with a non-array body surfaces Could not decode list page",
-				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(`{{`)),
-				asserts: []ast.Stmt{hasErrorContainingStmt("Could not decode list page")},
+				intent:  "success status with a malformed body surfaces " + invalidError,
+				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read.crudOperationPlan)), astgen.Lit(`{{`)),
+				asserts: []ast.Stmt{hasErrorContainingStmt(invalidError)},
 			},
 		}
 	}
 
+	happyBody, invalidBody := coverageBodies(ds.Schema)
 	return []coverageCase{
 		{suffix: "Read_Happy", method: "readRemote", resp: "ReadResponse",
 			intent:  "happy path returns the success status with no errors",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(`{}`)),
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read.crudOperationPlan)), astgen.Lit(happyBody)),
 			asserts: []ast.Stmt{requireNoErrorsStmt()},
 		},
 		{suffix: "Read_NilClient", method: "readRemote", resp: "ReadResponse",
@@ -926,20 +1229,43 @@ func buildDataSourceCoverageCases(ds ir.DataSourceIR, plan dataSourceWiringPlan)
 		},
 		{suffix: "Read_APIError", method: "readRemote", resp: "ReadResponse",
 			intent:  "non-success status surfaces the API error summary",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read)), astgen.Lit(`{"message":"boom"}`)),
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read.crudOperationPlan)), astgen.Lit(`{"message":"boom"}`)),
 			asserts: []ast.Stmt{hasErrorContainingStmt(summary)},
 		},
 		{suffix: "Read_APIErrorReadBody", method: "readRemote", resp: "ReadResponse",
 			intent:  "non-success status whose error body cannot be read surfaces Could not read error response",
-			client:  astgen.Call(astgen.Ident("newMockClientReadErrorBody"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read))),
+			client:  astgen.Call(astgen.Ident("newMockClientReadErrorBody"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read.crudOperationPlan))),
 			asserts: []ast.Stmt{hasErrorContainingStmt("Could not read error response")},
 		},
 		{suffix: "Read_InvalidJSON", method: "readRemote", resp: "ReadResponse",
 			intent:  "success status with a malformed body surfaces Could not decode response body",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(`{{`)),
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read.crudOperationPlan)), astgen.Lit(invalidBody)),
 			asserts: []ast.Stmt{hasErrorContainingStmt("Could not decode response body")},
 		},
 	}
+}
+
+// coverageBodies returns a response body that can be read into outputs and one
+// that cannot be decoded.
+func coverageBodies(outputs ir.ObjectSchemaIR) (happy, invalid string) {
+	for _, attr := range outputs.Attributes {
+		if !attr.WholeBody || !attr.Computed {
+			continue
+		}
+		switch attr.Schema.Type {
+		case ir.TypeString:
+			// Any text is valid, but there has to be one.
+			return `"value"`, ""
+		case ir.TypeInt, ir.TypeFloat, ir.TypeDynamic:
+			return "1", "{{"
+		case ir.TypeBool:
+			return "true", "{{"
+		}
+		if c := attr.Schema.Collection; c != nil && c.Kind != ir.Map {
+			return "[]", "{{"
+		}
+	}
+	return "{}", "{{"
 }
 
 // ActionCoverageTestFile returns internal/provider/action_<name>_remote_test.go
@@ -948,9 +1274,8 @@ func buildDataSourceCoverageCases(ds ir.DataSourceIR, plan dataSourceWiringPlan)
 // state-setting branches; the taxonomy covers the request issue and the
 // non-success error surfacing.
 func ActionCoverageTestFile(a ir.ActionIR, clientImport string) File {
-	name := naming.SnakeCase(a.Name)
-	relPath := path.Join("internal", "provider", fmt.Sprintf("action_%s_remote_test.go", name))
-	file, err := generateActionCoverageTestFile(a, clientImport)
+	relPath := constructGoPath(kindActionFile, a.Name, remoteTestSuffix)
+	file, err := renderEntitySafely(func() (*ast.File, error) { return generateActionCoverageTestFile(a, clientImport) })
 	if err != nil {
 		return ErrorFile(relPath, err)
 	}
@@ -989,11 +1314,11 @@ func generateActionCoverageTestFile(a ir.ActionIR, _ string) (*ast.File, error) 
 	structName := actionStructName(a)
 	modelName := actionModelName(a)
 
-	cases := buildActionCoverageCases(a, *wiring.invoke)
-	for _, c := range cases {
-		f.AddCommentf("%s exercises %s.%s against an httptest mock: %s.", c.funcName(structName), structName, c.method, c.intent)
-		f.AddDecl(coverageTestDecl(structName, modelName, "action", c))
-	}
+	cases := buildActionCoverageCases(a, wiring.invoke.crudOperationPlan)
+	checkExchange(cases, *wiring.invoke, a.ConfigSchema.Attributes, nil)
+	addCoverageTests(f, structName, cases, func(c coverageCase) *ast.FuncDecl {
+		return coverageTestDecl(structName, modelName, "action", c)
+	})
 
 	return f.AST(), nil
 }
@@ -1047,9 +1372,8 @@ func buildActionCoverageCases(a ir.ActionIR, plan crudOperationPlan) []coverageC
 // read ephemeral private state (req.Private), a framework surface the helper
 // cannot reconstruct, so they stay framework-side and are not exercised here.
 func EphemeralCoverageTestFile(er ir.EphemeralResourceIR, clientImport string) File {
-	name := naming.SnakeCase(er.Name)
-	relPath := path.Join("internal", "provider", fmt.Sprintf("ephemeral_%s_remote_test.go", name))
-	file, err := generateEphemeralCoverageTestFile(er, clientImport)
+	relPath := constructGoPath(kindEphemeralFile, er.Name, remoteTestSuffix)
+	file, err := renderEntitySafely(func() (*ast.File, error) { return generateEphemeralCoverageTestFile(er, clientImport) })
 	if err != nil {
 		return ErrorFile(relPath, err)
 	}
@@ -1088,11 +1412,11 @@ func generateEphemeralCoverageTestFile(er ir.EphemeralResourceIR, _ string) (*as
 	structName := ephemeralResourceStructName(er)
 	modelName := ephemeralResourceModelName(er)
 
-	cases := buildEphemeralCoverageCases(er, wiring.open)
-	for _, c := range cases {
-		f.AddCommentf("%s exercises %s.%s against an httptest mock: %s.", c.funcName(structName), structName, c.method, c.intent)
-		f.AddDecl(coverageTestDecl(structName, modelName, "ephemeral", c))
-	}
+	cases := buildEphemeralCoverageCases(er, wiring.open.crudOperationPlan)
+	checkExchange(cases, wiring.open, er.ConfigSchema.Attributes, ephemeralMergedAttributes(er))
+	addCoverageTests(f, structName, cases, func(c coverageCase) *ast.FuncDecl {
+		return coverageTestDecl(structName, modelName, "ephemeral", c)
+	})
 
 	return f.AST(), nil
 }
@@ -1104,10 +1428,11 @@ func generateEphemeralCoverageTestFile(er ir.EphemeralResourceIR, _ string) (*as
 // taxonomy maps 1:1 to the reachable AddError branches in openRemote.
 func buildEphemeralCoverageCases(er ir.EphemeralResourceIR, plan crudOperationPlan) []coverageCase {
 	summary := fmt.Sprintf("Error opening ephemeral resource %s", ephemeralResourceTypeName(er))
+	happyBody, invalidBody := coverageBodies(er.ResultSchema)
 	return []coverageCase{
 		{suffix: "Open_Happy", method: "openRemote", resp: "OpenResponse",
 			intent:  "happy path returns the success status and decodes the response body with no errors",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan)), astgen.Lit(`{}`)),
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan)), astgen.Lit(happyBody)),
 			asserts: []ast.Stmt{requireNoErrorsStmt()},
 		},
 		{suffix: "Open_NilClient", method: "openRemote", resp: "OpenResponse",
@@ -1137,7 +1462,7 @@ func buildEphemeralCoverageCases(er ir.EphemeralResourceIR, plan crudOperationPl
 		},
 		{suffix: "Open_InvalidJSON", method: "openRemote", resp: "OpenResponse",
 			intent:  "success status with a malformed body surfaces Could not decode response body",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan)), astgen.Lit(`{{`)),
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan)), astgen.Lit(invalidBody)),
 			asserts: []ast.Stmt{hasErrorContainingStmt("Could not decode response body")},
 		},
 	}
@@ -1151,9 +1476,8 @@ func buildEphemeralCoverageCases(er ir.EphemeralResourceIR, plan crudOperationPl
 // whose types are built from an internal fwschema type generated code cannot
 // instantiate) and is covered by acceptance tests.
 func ListCoverageTestFile(lr ir.ListResourceIR, clientImport string) File {
-	name := naming.SnakeCase(lr.Name)
-	relPath := path.Join("internal", "provider", fmt.Sprintf("list_%s_remote_test.go", name))
-	file, err := generateListCoverageTestFile(lr, clientImport)
+	relPath := constructGoPath(kindListFile, lr.Name, remoteTestSuffix)
+	file, err := renderEntitySafely(func() (*ast.File, error) { return generateListCoverageTestFile(lr, clientImport) })
 	if err != nil {
 		return ErrorFile(relPath, err)
 	}
@@ -1187,26 +1511,24 @@ func generateListCoverageTestFile(lr ir.ListResourceIR, _ string) (*ast.File, er
 	f := astgen.NewFile("provider")
 	f.AddImport("context", "")
 	f.AddImport("testing", "")
+	f.AddImport("github.com/hashicorp/terraform-plugin-framework/diag", "")
 
 	structName := listResourceStructName(lr)
 	modelName := structName + "Model"
 
 	cases := buildListCoverageCases(plan)
-	for _, c := range cases {
-		f.AddCommentf("%s exercises %s.%s against an httptest mock: %s.", c.funcName(structName), structName, c.method, c.intent)
-		f.AddDecl(listCoverageTestDecl(structName, modelName, plan.hasConfigModel, c))
-	}
+	cases[0].listed, _ = checkListExchange(cases, plan.read, lr.Pagination, map[string]any{})
+	addCoverageTests(f, structName, cases, func(c coverageCase) *ast.FuncDecl {
+		return listCoverageTestDecl(structName, modelName, plan.hasConfigModel, c)
+	})
 
 	return f.AST(), nil
 }
 
 // buildListCoverageCases assembles the happy + unhappy taxonomy for a wired
-// list resource's listRemote helper. The taxonomy mirrors the list data source
-// readListRemote: ListAllPages surfaces both request-build and transport
-// failures and non-2xx responses (as *APIError) as "Could not read list
-// response" (the fetch closure's NewRequest/Do errors propagate through
-// ListAllPages), and a malformed page surfaces "Could not decode list page".
-// The taxonomy maps 1:1 to the reachable AddError branches in listRemote.
+// list resource's listRemote helper. Building and sending the request, and a
+// status other than 2xx, fail with a "read list response" error, a malformed
+// page with a "decode list page" error.
 func buildListCoverageCases(plan listResourceWiringPlan) []coverageCase {
 	// A list resource decodes each page into a bare []json.RawMessage when the
 	// response is a top-level array, or into a map[string]json.RawMessage and
@@ -1220,44 +1542,36 @@ func buildListCoverageCases(plan listResourceWiringPlan) []coverageCase {
 	return []coverageCase{
 		{suffix: "List_Happy", method: "listRemote", resp: "",
 			intent:  "happy path returns the success status with a JSON array body and no errors",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(happyBody)),
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read.crudOperationPlan)), astgen.Lit(happyBody)),
 			asserts: []ast.Stmt{requireNoErrorsDiagsStmt()},
 		},
-		{suffix: "List_NilClient", method: "listRemote", resp: "",
-			intent:  "nil client surfaces the Client Not Configured diagnostic",
-			client:  nil,
-			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("Client Not Configured")},
-		},
 		{suffix: "List_APIError", method: "listRemote", resp: "",
-			intent:  "non-success status surfaces Could not read list response carrying the API error status and body",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read)), astgen.Lit(`{"message":"boom"}`)),
-			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("Could not read list response"), hasErrorContainingDiagsStmt(`{"message":"boom"}`)},
+			intent:  "non-success status is a read list response error carrying the API error status and body",
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(coverageErrorStatus(plan.read.crudOperationPlan)), astgen.Lit(`{"message":"boom"}`)),
+			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("read list response"), hasErrorContainingDiagsStmt(`{"message":"boom"}`)},
 		},
 		{suffix: "List_BuildError", method: "listRemote", resp: "",
-			intent:  "malformed base URL surfaces Could not read list response",
+			intent:  "malformed base URL is a read list response error",
 			client:  astgen.Call(astgen.Ident("newMalformedBaseURLClient"), astgen.Ident("t")),
-			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("Could not read list response")},
+			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("read list response")},
 		},
 		{suffix: "List_SendError", method: "listRemote", resp: "",
-			intent:  "transport error surfaces Could not read list response",
+			intent:  "transport error is a read list response error",
 			client:  astgen.Call(astgen.Ident("newTransportErrorClient"), astgen.Ident("t")),
-			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("Could not read list response")},
+			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("read list response")},
 		},
 		{suffix: "List_InvalidJSON", method: "listRemote", resp: "",
-			intent:  "success status with a non-array body surfaces Could not decode list page",
-			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(`{{`)),
-			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("Could not decode list page")},
+			intent:  "success status with a non-array body is a decode list page error",
+			client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read.crudOperationPlan)), astgen.Lit(`{{`)),
+			asserts: []ast.Stmt{hasErrorContainingDiagsStmt("decode list page")},
 		},
 	}
 }
 
 // listCoverageTestDecl emits a single TestXxx function for one list resource
-// coverage case. Unlike coverageTestDecl, the listRemote helper returns
-// ([]json.RawMessage, diag.Diagnostics) instead of mutating a framework
-// response, so the test discards the items and asserts on the returned diags.
-// When the list resource declares filter attributes the helper takes a config
-// model pointer; an attribute-free list resource has no model type, so the
-// helper is called with the context alone.
+// coverage case. listRemote returns items and errors, so the test collects the
+// errors as diagnostics for the shared assertions. Without arguments, a list
+// resource has no model, and listRemote only takes the context.
 func listCoverageTestDecl(structName, modelName string, hasConfigModel bool, c coverageCase) *ast.FuncDecl {
 	recvLit := astgen.CompositeLit(astgen.Ident(structName))
 	if c.client != nil {
@@ -1270,16 +1584,33 @@ func listCoverageTestDecl(structName, modelName string, hasConfigModel bool, c c
 	)
 	callArgs := []ast.Expr{astgen.Call(astgen.QualExpr("context", "Background"))}
 	if hasConfigModel {
-		body = append(body, astgen.AssignSingle(astgen.Ident("m"), astgen.CompositeLit(astgen.Ident(modelName))))
+		body = append(body, astgen.AssignSingle(astgen.Ident("m"), astgen.CompositeLit(astgen.Ident(modelName), c.fields...)))
 		callArgs = append(callArgs, astgen.UnaryPtr(astgen.Ident("m")))
 	}
-	body = append(body,
-		astgen.Assign(
-			[]ast.Expr{astgen.Ident("_"), astgen.Ident("diags")},
-			[]ast.Expr{astgen.Call(astgen.Selector(astgen.Ident("r"), c.method), callArgs...)},
-		),
-	)
+	body = append(body, astgen.VarDecl("diags", "diag.Diagnostics", nil))
+	eachItem := []ast.Stmt{astgen.If(
+		astgen.NotEqual(astgen.Ident("err"), astgen.Nil()),
+		astgen.ExprStmt(astgen.Call(
+			astgen.Selector(astgen.Ident("diags"), "AddError"),
+			astgen.Lit("List error"), astgen.Call(astgen.Selector(astgen.Ident("err"), "Error")),
+		)),
+	)}
+	if c.listed > 0 {
+		body = append(body, astgen.AssignSingle(astgen.Ident("items"), astgen.IntLit(0)))
+		eachItem = append(eachItem, astgen.Inc(astgen.Ident("items")))
+	}
+	body = append(body, astgen.RangeStmt(astgen.Ident("_"), astgen.Ident("err"), token.DEFINE,
+		astgen.Call(astgen.Selector(astgen.Ident("r"), c.method), callArgs...),
+		astgen.Block(eachItem...),
+	))
 	body = append(body, c.asserts...)
+	if c.listed > 0 {
+		body = append(body, astgen.If(
+			astgen.NotEqual(astgen.Ident("items"), astgen.IntLit(c.listed)),
+			astgen.ExprStmt(astgen.Call(astgen.Selector(astgen.Ident("t"), "Errorf"),
+				astgen.Lit("listed %d objects, want %d"), astgen.Ident("items"), astgen.IntLit(c.listed))),
+		))
+	}
 
 	return astgen.FuncDeclFull(c.funcName(structName),
 		astgen.Params(astgen.Field("t", astgen.StarExpr(astgen.QualExpr("testing", "T")), "")),

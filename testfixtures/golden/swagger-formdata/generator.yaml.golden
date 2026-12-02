@@ -1,0 +1,25 @@
+provider:
+    name: form-data-api
+    display_name: terraform-provider-form-data-api
+    version: 0.1.0
+    description: Swagger 2.0 reference spec exercising formData end-to-end. The note resource sends primitive formData fields as application/x-www-form-urlencoded when it is created, and as multipart/form-data when it is updated; the upload resource sends primitive + binary formData as multipart/form-data. Both grouped resources wire their create/read/delete bodies.
+    protocol_version: 6
+servers:
+    - url: https://formdata.example.com/v1
+resource_overrides:
+    - operation: createNote
+      resource_name: note
+      id_attribute: note_id
+      import_format: '{note_id}'
+      computed_attributes:
+        - note_id
+      description: Manages the note resource.
+    - operation: createUpload
+      resource_name: upload
+      id_attribute: upload_id
+      import_format: '{upload_id}'
+      computed_attributes:
+        - upload_id
+        - url
+      description: Manages the upload resource.
+generate_terraform_tests: false

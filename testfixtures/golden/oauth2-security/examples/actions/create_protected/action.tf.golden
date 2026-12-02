@@ -1,0 +1,4 @@
+action "oauth2-security-api_create_protected" "example" {
+  config {
+  }
+}

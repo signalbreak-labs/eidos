@@ -22,10 +22,19 @@ type LoggingConfig struct {
 	CaptureResponseHeaders bool
 	CaptureResponseBody    bool
 	MaxBodyBytes           int
-	RedactHeaders          []string
+	// RedactHeaders lists headers to redact in addition to DefaultRedactHeaders
+	// and to those whose name says that they hold a credential.
+	RedactHeaders []string
 }
 
-// DefaultRedactHeaders lists header names that are redacted by default.
+// redacted replaces a secret in logs and error messages.
+const redacted = "[REDACTED]"
+
+// omitBodiesKey is the context key that keeps a request's and its response's
+// body out of the log.
+type omitBodiesKey struct{}
+
+// DefaultRedactHeaders lists header names that are always redacted.
 // In addition to common authorization/credential headers, WWW-Authenticate is
 // redacted because it can contain negotiation tokens and sensitive parameters.
 var DefaultRedactHeaders = []string{
@@ -36,6 +45,14 @@ var DefaultRedactHeaders = []string{
 	"WWW-Authenticate",
 	"X-API-Key",
 }
+
+// credentialWords mark the header names that are redacted without being listed.
+var credentialWords = []string{"auth", "token", "secret", "passw", "credential", "api-key", "apikey", "access-key", "private-key", "signature"}
+
+// urlHeaders are the headers that contain URLs. Their query values are
+// redacted: servers often repeat the request's query, and any API key in it, in
+// the URLs they return.
+var urlHeaders = []string{"Content-Location", "Link", "Location", "Referer", "Refresh"}
 
 // logEntry is a single structured line written to the trace log file.
 type logEntry struct {
@@ -76,9 +93,7 @@ func NewLoggingRoundTripper(base http.RoundTripper, cfg LoggingConfig) *LoggingR
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 4096
 	}
-	if len(cfg.RedactHeaders) == 0 {
-		cfg.RedactHeaders = DefaultRedactHeaders
-	}
+	cfg.RedactHeaders = append(append([]string(nil), DefaultRedactHeaders...), cfg.RedactHeaders...)
 	return &LoggingRoundTripper{
 		base: base,
 		cfg:  cfg,
@@ -107,16 +122,17 @@ func (rt *LoggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	// When logging is disabled (LogFile == ""), the log file is never opened and
 	// writeLog is a no-op, so capturing and sanitizing request/response bodies
 	// and headers on every request is wasted work. Short-circuit to the base
-	// transport and skip the capture entirely (L-47).
+	// transport and skip the capture entirely.
 	if rt.cfg.LogFile == "" {
 		return rt.base.RoundTrip(req)
 	}
 
 	start := time.Now()
+	omitBodies := req.Context().Value(omitBodiesKey{}) != nil
 
 	var reqBody []byte
 	var reqBodyTruncated bool
-	if req.Body != nil && rt.cfg.CaptureRequestBody {
+	if req.Body != nil && rt.cfg.CaptureRequestBody && !omitBodies {
 		var err error
 		reqBody, req.Body, reqBodyTruncated, err = captureBody(req.Body, rt.cfg.MaxBodyBytes)
 		if err != nil {
@@ -137,7 +153,7 @@ func (rt *LoggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	var respHeaders map[string]string
 	if resp != nil {
 		statusCode = resp.StatusCode
-		if resp.Body != nil && rt.cfg.CaptureResponseBody {
+		if resp.Body != nil && rt.cfg.CaptureResponseBody && !omitBodies {
 			var bodyErr error
 			respBody, resp.Body, respBodyTruncated, bodyErr = captureBody(resp.Body, rt.cfg.MaxBodyBytes)
 			if bodyErr != nil {
@@ -271,46 +287,79 @@ func (j *joinReadCloser) Close() error {
 	return j.rest.Close()
 }
 
-// sanitizeHeaders returns a copy of the headers with redacted names replaced.
+// sanitizeHeaders returns a copy of the headers with the secrets in them
+// replaced. redact lists the headers to redact whole.
 func sanitizeHeaders(h http.Header, redact []string) map[string]string {
 	out := make(map[string]string, len(h))
 	for name, values := range h {
 		key := http.CanonicalHeaderKey(name)
-		if headerIsRedacted(key, redact) {
-			out[key] = "[REDACTED]"
-		} else {
-			out[key] = strings.Join(values, ", ")
+		value := strings.Join(values, ", ")
+		switch {
+		case headerIsRedacted(key, redact):
+			value = redacted
+		case containsFold(urlHeaders, key):
+			value = redactQueries(value)
 		}
+		out[key] = value
 	}
 	return out
 }
 
 func headerIsRedacted(name string, redact []string) bool {
+	if containsFold(redact, name) {
+		return true
+	}
 	name = strings.ToLower(name)
-	for _, r := range redact {
-		if name == strings.ToLower(r) {
+	for _, word := range credentialWords {
+		if strings.Contains(name, word) {
 			return true
 		}
 	}
 	return false
 }
 
-// redactURL returns the string form of u with every query parameter value
-// replaced by "[REDACTED]". APIs commonly accept credentials as query
-// parameters (for example ?api_key=... or ?sig=...); redacting all query
-// values prevents secrets from being written to the trace log file (M-20).
-// Parameter names and the URL path are preserved so the log remains useful for
-// debugging. A nil URL returns the empty string.
+func containsFold(names []string, name string) bool {
+	for _, n := range names {
+		if strings.EqualFold(n, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactQueries redacts the query values of every URL in text.
+func redactQueries(text string) string {
+	var out strings.Builder
+	for {
+		before, after, found := strings.Cut(text, "?")
+		out.WriteString(before)
+		if !found {
+			return out.String()
+		}
+		end := strings.IndexAny(after, "<>\"'#, ")
+		if end < 0 {
+			end = len(after)
+		}
+		out.WriteString("?" + redactQueryValues(after[:end]))
+		text = after[end:]
+	}
+}
+
+// redactURL returns the string form of u without its credentials: the user name
+// and password, and every query parameter value. APIs commonly accept
+// credentials as query parameters (for example ?api_key=... or ?sig=...), and
+// there is no telling which. The parameter names and the URL path are kept so
+// that the result remains useful. A nil URL returns the empty string.
 func redactURL(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
-	if u.RawQuery == "" {
-		return u.String()
+	clean := *u
+	if clean.User != nil {
+		clean.User = url.User("REDACTED")
 	}
-	redacted := *u
-	redacted.RawQuery = redactQueryValues(redacted.RawQuery)
-	return redacted.String()
+	clean.RawQuery = redactQueryValues(clean.RawQuery)
+	return clean.String()
 }
 
 // redactQueryValues replaces each "key=value" pair in rawQuery with
@@ -329,7 +378,7 @@ func redactQueryValues(rawQuery string) string {
 			continue
 		}
 		if idx := strings.IndexByte(p, '='); idx >= 0 {
-			parts[i] = p[:idx+1] + "[REDACTED]"
+			parts[i] = p[:idx+1] + redacted
 		}
 	}
 	return strings.Join(parts, "&")

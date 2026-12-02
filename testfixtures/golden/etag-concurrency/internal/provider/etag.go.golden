@@ -1,0 +1,65 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"unicode/utf8"
+)
+import "github.com/hashicorp/terraform-plugin-framework/diag"
+
+// etagPrivateStateKey is the private state key holding a resource's last known ETag. The ETag lives in private state, not the schema, so it never appears in plans or causes diffs.
+const etagPrivateStateKey = "etag"
+
+// etagPrivateStateReader is satisfied by the framework's resource private state (req.Private).
+type etagPrivateStateReader interface {
+	GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
+}
+
+// etagPrivateStateWriter is satisfied by the framework's resource private state (resp.Private).
+type etagPrivateStateWriter interface {
+	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
+}
+
+// privateETag returns the ETag stored in private state, or "" when none is stored (a new resource, or state written before ETags were tracked). An unreadable value is ignored with a warning rather than sent.
+func privateETag(ctx context.Context, p etagPrivateStateReader) (string, diag.Diagnostics) {
+	raw, diags := p.GetKey(ctx, etagPrivateStateKey)
+	if diags.HasError() || len(raw) == 0 {
+		return "", diags
+	}
+	var etag string
+	if err := json.Unmarshal(raw, &etag); err != nil {
+		diags.AddWarning("Ignoring unreadable stored ETag", fmt.Sprintf("The ETag stored in this resource's private state could not be decoded (%s), so the request is sent without it.", err))
+		return "", diags
+	}
+	return etag, diags
+}
+
+// setPrivateETag stores etag in private state. An empty etag (the response carried none) removes the stored value, so a stale ETag is never sent back.
+func setPrivateETag(ctx context.Context, p etagPrivateStateWriter, etag string) diag.Diagnostics {
+	if etag == "" {
+		return p.SetKey(ctx, etagPrivateStateKey, nil)
+	}
+	if !utf8.ValidString(etag) {
+		diags := p.SetKey(ctx, etagPrivateStateKey, nil)
+		diags.AddWarning("ETag not stored", "The API returned an ETag that is not valid UTF-8, which Terraform private state cannot hold, so the next conditional request is sent without it.")
+		return diags
+	}
+	raw, err := json.Marshal(etag)
+	if err != nil {
+		var diags diag.Diagnostics
+		diags.AddError("Could not store ETag", fmt.Sprintf("Encoding the ETag for private state failed: %s", err))
+		return diags
+	}
+	return p.SetKey(ctx, etagPrivateStateKey, raw)
+}
+
+// responseETag returns the response's ETag header verbatim (weak W/"..." validators included; the API decides how to compare them), or "" when absent.
+func responseETag(resp *http.Response) string {
+	if resp == nil {
+		return ""
+	}
+	return strings.TrimSpace(resp.Header.Get("ETag"))
+}

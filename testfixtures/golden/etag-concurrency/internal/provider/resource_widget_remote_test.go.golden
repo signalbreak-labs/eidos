@@ -1,0 +1,489 @@
+package provider
+
+import (
+	"context"
+	"net/http"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestWidgetResource_Create_Happy exercises WidgetResource.createRemote against an httptest mock: happy path returns the success status and an identifier in the body.
+func TestWidgetResource_Create_Happy(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/widgets", body: "{\"color\":\"value of color\",\"name\":\"value of name\"}"}, 201, "{\"color\":\"value of color\",\"id\":\"example-id\",\"name\":\"value of name\"}"))}
+	m := WidgetResourceModel{Color: types.StringValue("value of color"), Id: types.StringUnknown(), Name: types.StringValue("value of name")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestWidgetResource_Create_NilClient exercises WidgetResource.createRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestWidgetResource_Create_NilClient(t *testing.T) {
+	r := &WidgetResource{}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestWidgetResource_Create_BuildError exercises WidgetResource.createRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestWidgetResource_Create_BuildError(t *testing.T) {
+	r := &WidgetResource{client: newMalformedBaseURLClient(t)}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestWidgetResource_Create_SendError exercises WidgetResource.createRemote against an httptest mock: transport error surfaces Could not send request.
+func TestWidgetResource_Create_SendError(t *testing.T) {
+	r := &WidgetResource{client: newTransportErrorClient(t)}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestWidgetResource_Create_APIError exercises WidgetResource.createRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestWidgetResource_Create_APIError(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error creating inventory-api_widget")
+}
+
+// TestWidgetResource_Create_APIErrorReadBody exercises WidgetResource.createRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestWidgetResource_Create_APIErrorReadBody(t *testing.T) {
+	r := &WidgetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestWidgetResource_Create_InvalidJSON exercises WidgetResource.createRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestWidgetResource_Create_InvalidJSON(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 200, "{{")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created, _ := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestWidgetResource_Create_MapError exercises WidgetResource.createRemote against an httptest mock: a wrong-typed identifier surfaces Could not map response to state, and the object still counts as created.
+func TestWidgetResource_Create_MapError(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 200, "{\"id\":12345}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created, _ := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestWidgetResource_Create_MissingID exercises WidgetResource.createRemote against an httptest mock: a response without an identifier surfaces the missing-identifier diagnostic, and the object still counts as created.
+func TestWidgetResource_Create_MissingID(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 200, "{}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	created, _ := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "which identifies the new object")
+}
+
+// TestWidgetResource_Create_LocationFallback exercises WidgetResource.createRemote against an httptest mock: success status with no body id but a Location header sets the string identifier from the header's trailing path segment.
+func TestWidgetResource_Create_LocationFallback(t *testing.T) {
+	r := &WidgetResource{client: newMockClientWithLocation(t, 200, "http://example.test/folders/example-id", "{}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if m.Id.ValueString() != "example-id" {
+		t.Fatalf("identifier = %q, want %q", m.Id.ValueString(), "example-id")
+	}
+}
+
+// TestWidgetResource_Read_Happy exercises WidgetResource.readRemote against an httptest mock: happy path returns the success status and reports removed=false with no errors.
+func TestWidgetResource_Read_Happy(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/widgets/example-id"}, 200, "{\"color\":\"value of color\",\"id\":\"example-id\",\"name\":\"value of name\"}"))}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed, _ := r.readRemote(context.Background(), &m, resp)
+	if removed {
+		t.Fatalf("expected removed=false on happy path")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "color", m.Color, types.StringValue("value of color"))
+	requireValue(t, "name", m.Name, types.StringValue("value of name"))
+}
+
+// TestWidgetResource_Read_NilClient exercises WidgetResource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestWidgetResource_Read_NilClient(t *testing.T) {
+	r := &WidgetResource{}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestWidgetResource_Read_BuildError exercises WidgetResource.readRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestWidgetResource_Read_BuildError(t *testing.T) {
+	r := &WidgetResource{client: newMalformedBaseURLClient(t)}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestWidgetResource_Read_SendError exercises WidgetResource.readRemote against an httptest mock: transport error surfaces Could not send request.
+func TestWidgetResource_Read_SendError(t *testing.T) {
+	r := &WidgetResource{client: newTransportErrorClient(t)}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestWidgetResource_Read_NotFound exercises WidgetResource.readRemote against an httptest mock: 404 reports removed=true with no error so the framework drops the resource from state.
+func TestWidgetResource_Read_NotFound(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 404, "")}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed, _ := r.readRemote(context.Background(), &m, resp)
+	if !removed {
+		t.Fatalf("expected removed=true on 404")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestWidgetResource_Read_APIError exercises WidgetResource.readRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestWidgetResource_Read_APIError(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error reading inventory-api_widget")
+}
+
+// TestWidgetResource_Read_APIErrorReadBody exercises WidgetResource.readRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestWidgetResource_Read_APIErrorReadBody(t *testing.T) {
+	r := &WidgetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestWidgetResource_Read_InvalidJSON exercises WidgetResource.readRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestWidgetResource_Read_InvalidJSON(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 200, "{{")}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestWidgetResource_Read_MapError exercises WidgetResource.readRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestWidgetResource_Read_MapError(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 200, "{\"id\":12345}")}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestWidgetResource_Read_MissingPathValue exercises WidgetResource.readRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestWidgetResource_Read_MissingPathValue(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 404, "")}
+	m := WidgetResourceModel{}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestWidgetResource_Update_MissingPathValue exercises WidgetResource.updateRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestWidgetResource_Update_MissingPathValue(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 404, "")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestWidgetResource_Update_Happy exercises WidgetResource.updateRemote against an httptest mock: happy path returns the success status with no errors.
+func TestWidgetResource_Update_Happy(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "PUT", path: "/widgets/example-id", headers: map[string]string{"X-Trace-Id": "example-id"}, body: "{\"color\":\"value of color\",\"name\":\"value of name\"}"}, 200, "{\"color\":\"value of color\",\"id\":\"example-id\",\"name\":\"value of name\"}"))}
+	m := WidgetResourceModel{Color: types.StringValue("value of color"), Id: types.StringUnknown(), Name: types.StringValue("value of name"), XTraceId: types.StringValue("example-id")}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestWidgetResource_Update_NilClient exercises WidgetResource.updateRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestWidgetResource_Update_NilClient(t *testing.T) {
+	r := &WidgetResource{}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestWidgetResource_Update_BuildError exercises WidgetResource.updateRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestWidgetResource_Update_BuildError(t *testing.T) {
+	r := &WidgetResource{client: newMalformedBaseURLClient(t)}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestWidgetResource_Update_SendError exercises WidgetResource.updateRemote against an httptest mock: transport error surfaces Could not send request.
+func TestWidgetResource_Update_SendError(t *testing.T) {
+	r := &WidgetResource{client: newTransportErrorClient(t)}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestWidgetResource_Update_APIError exercises WidgetResource.updateRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestWidgetResource_Update_APIError(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error updating inventory-api_widget")
+}
+
+// TestWidgetResource_Update_APIErrorReadBody exercises WidgetResource.updateRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestWidgetResource_Update_APIErrorReadBody(t *testing.T) {
+	r := &WidgetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestWidgetResource_Update_InvalidJSON exercises WidgetResource.updateRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestWidgetResource_Update_InvalidJSON(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 200, "{{")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	updated, _ := r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	if !updated {
+		t.Fatalf("the API accepted the request, so updated must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestWidgetResource_Update_MapError exercises WidgetResource.updateRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestWidgetResource_Update_MapError(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 200, "{\"id\":12345}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestWidgetResource_Delete_MissingPathValue exercises WidgetResource.deleteRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestWidgetResource_Delete_MissingPathValue(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 404, "")}
+	m := WidgetResourceModel{}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestWidgetResource_Delete_Happy exercises WidgetResource.deleteRemote against an httptest mock: happy path returns the success status with no errors.
+func TestWidgetResource_Delete_Happy(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "DELETE", path: "/widgets/example-id"}, 200, "{\"id\":\"example-id\"}"))}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestWidgetResource_Delete_NilClient exercises WidgetResource.deleteRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestWidgetResource_Delete_NilClient(t *testing.T) {
+	r := &WidgetResource{}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestWidgetResource_Delete_BuildError exercises WidgetResource.deleteRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestWidgetResource_Delete_BuildError(t *testing.T) {
+	r := &WidgetResource{client: newMalformedBaseURLClient(t)}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestWidgetResource_Delete_SendError exercises WidgetResource.deleteRemote against an httptest mock: transport error surfaces Could not send request.
+func TestWidgetResource_Delete_SendError(t *testing.T) {
+	r := &WidgetResource{client: newTransportErrorClient(t)}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestWidgetResource_Delete_NotFoundSuccess exercises WidgetResource.deleteRemote against an httptest mock: 404 is treated as already deleted and surfaces no error.
+func TestWidgetResource_Delete_NotFoundSuccess(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 404, "")}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestWidgetResource_Delete_APIError exercises WidgetResource.deleteRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestWidgetResource_Delete_APIError(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error deleting inventory-api_widget")
+}
+
+// TestWidgetResource_Delete_APIErrorReadBody exercises WidgetResource.deleteRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestWidgetResource_Delete_APIErrorReadBody(t *testing.T) {
+	r := &WidgetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestWidgetResource_Create_SendsIfNoneMatch exercises WidgetResource.createRemote against an httptest mock: the create request carries "If-None-Match: *" so it cannot overwrite an existing object.
+func TestWidgetResource_Create_SendsIfNoneMatch(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if got := req.Header.Get("If-None-Match"); got != "*" {
+			t.Errorf("If-None-Match = %q, want %q", got, "*")
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{\"id\":\"example-id\"}"))
+	})}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestWidgetResource_Create_PreconditionFailed exercises WidgetResource.createRemote against an httptest mock: 412 surfaces the already-exists diagnostic pointing at terraform import.
+func TestWidgetResource_Create_PreconditionFailed(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 412, "{\"message\":\"precondition\"}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error creating inventory-api_widget")
+	hasErrorContaining(t, resp.Diagnostics, "already exists at this location")
+}
+
+// TestWidgetResource_Create_CapturesETag exercises WidgetResource.createRemote against an httptest mock: the ETag response header is returned for private state.
+func TestWidgetResource_Create_CapturesETag(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("ETag", "\"c1\"")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{\"id\":\"example-id\"}"))
+	})}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.CreateResponse{}
+	_, etag := r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "\"c1\"" {
+		t.Fatalf("etag = %q, want %q", etag, "\"c1\"")
+	}
+}
+
+// TestWidgetResource_Read_CapturesETag exercises WidgetResource.readRemote against an httptest mock: the ETag response header is returned for private state.
+func TestWidgetResource_Read_CapturesETag(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("ETag", "W/\"r1\"")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{}"))
+	})}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	_, etag := r.readRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "W/\"r1\"" {
+		t.Fatalf("etag = %q, want %q", etag, "W/\"r1\"")
+	}
+}
+
+// TestWidgetResource_Read_NoETag exercises WidgetResource.readRemote against an httptest mock: a response without an ETag returns an empty ETag so the stored one is cleared.
+func TestWidgetResource_Read_NoETag(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 200, "{}")}
+	m := WidgetResourceModel{Id: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	_, etag := r.readRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "" {
+		t.Fatalf("etag = %q, want %q", etag, "")
+	}
+}
+
+// TestWidgetResource_Update_SendsIfMatch exercises WidgetResource.updateRemote against an httptest mock: the stored ETag is sent as If-Match and the new ETag is returned.
+func TestWidgetResource_Update_SendsIfMatch(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if got := req.Header.Get("If-Match"); got != "\"u0\"" {
+			t.Errorf("If-Match = %q, want %q", got, "\"u0\"")
+		}
+		w.Header().Set("ETag", "\"u1\"")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{}"))
+	})}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	_, etag := r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "\"u0\"", resp)
+	requireNoErrors(t, resp.Diagnostics)
+	if etag != "\"u1\"" {
+		t.Fatalf("etag = %q, want %q", etag, "\"u1\"")
+	}
+}
+
+// TestWidgetResource_Update_IfMatchWildcard exercises WidgetResource.updateRemote against an httptest mock: with no stored ETag the required If-Match is sent as "*".
+func TestWidgetResource_Update_IfMatchWildcard(t *testing.T) {
+	r := &WidgetResource{client: newMockClient(t, func(w http.ResponseWriter, req *http.Request) {
+		if got := req.Header.Get("If-Match"); got != "*" {
+			t.Errorf("If-Match = %q, want %q", got, "*")
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{}"))
+	})}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestWidgetResource_Update_PreconditionFailed exercises WidgetResource.updateRemote against an httptest mock: 412 surfaces the changed-outside-Terraform diagnostic.
+func TestWidgetResource_Update_PreconditionFailed(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 412, "{\"message\":\"precondition\"}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "\"stale\"", resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error updating inventory-api_widget")
+	hasErrorContaining(t, resp.Diagnostics, "changed since Terraform last read it")
+}
+
+// TestWidgetResource_Update_PreconditionRequired exercises WidgetResource.updateRemote against an httptest mock: 428 surfaces the refresh-to-record-the-ETag diagnostic.
+func TestWidgetResource_Update_PreconditionRequired(t *testing.T) {
+	r := &WidgetResource{client: newMockClientStatus(t, 428, "{\"message\":\"precondition\"}")}
+	m := WidgetResourceModel{Id: types.StringUnknown()}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &WidgetResourceModel{Id: types.StringValue("example-id")}, "", resp)
+	hasErrorContaining(t, resp.Diagnostics, "requires a conditional request")
+}

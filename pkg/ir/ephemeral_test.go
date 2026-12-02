@@ -11,7 +11,6 @@ func TestEphemeralResourceIRRoundTrip(t *testing.T) {
 		TypeName:        "mycloud_temporary_credential",
 		HasRenew:        true,
 		HasClose:        true,
-		Tags:            []string{"auth"},
 		SourceOperation: "createTemporaryCredential",
 		OpenMapping: OperationMappingIR{
 			Method:       "POST",

@@ -1,0 +1,37 @@
+---
+page_title: "upsert-api_alarm Resource - upsert-api"
+subcategory: ""
+description: |-
+  Manages the alarm resource.
+---
+
+# upsert-api_alarm Resource
+
+Manages the alarm resource.
+
+## Example Usage
+
+```terraform
+resource "upsert-api_alarm" "example" {
+  id   = "example"
+  name = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `id` (String, required)
+* `name` (String, required)
+
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import upsert-api_alarm.example {id}
+```

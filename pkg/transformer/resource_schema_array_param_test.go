@@ -107,11 +107,15 @@ func TestParamSchemaIR_ArrayQueryWarnings(t *testing.T) {
 		}
 	})
 
-	t.Run("non-form style warns", func(t *testing.T) {
+	t.Run("style without an array form warns", func(t *testing.T) {
 		var diags diagnostics.Diagnostics
 		paramSchemaIR("query", "array", "string", "spaceDelimited", &diags, "ids")
+		if len(diags) != 0 {
+			t.Fatalf("a supported style must not warn: %v", diags)
+		}
+		paramSchemaIR("query", "array", "string", "deepObject", &diags, "ids")
 		if len(diags) != 1 {
-			t.Fatalf("expected 1 diagnostic for non-form style, got %d: %v", len(diags), diags)
+			t.Fatalf("expected 1 diagnostic for an unsupported style, got %d: %v", len(diags), diags)
 		}
 		if diags[0].Severity != diagnostics.Warning {
 			t.Errorf("severity = %v, want Warning", diags[0].Severity)

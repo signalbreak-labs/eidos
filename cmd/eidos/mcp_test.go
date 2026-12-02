@@ -18,7 +18,7 @@ func TestMCPCommand_Registered(t *testing.T) {
 
 // TestNewMCPCmd_Metadata checks command identity (Use, RunE) and a loose
 // substring match on Short. The exact Short wording is documentation and may
-// be tweaked; asserting it verbatim makes the test brittle (L-9). Use is an
+// be tweaked; asserting it verbatim makes the test brittle. Use is an
 // API contract and stays exact.
 func TestNewMCPCmd_Metadata(t *testing.T) {
 	cmd := newMCPCmd()

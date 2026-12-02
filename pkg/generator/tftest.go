@@ -3,30 +3,30 @@ package generator
 import (
 	"fmt"
 	"path"
+	"slices"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/naming"
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/schema"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
-// TerraformTestFile returns the generated tests/<name>.tftest.hcl orchestration
-// file for a single managed resource. The file contains a single run block that
-// applies the supporting test module and asserts that the generated resource id
-// matches the placeholder value produced by the generated provider's stub
-// Create implementation.
-func TerraformTestFile(pir ir.ProviderIR, r ir.ResourceIR, _ BuildConfig) File {
+// TerraformTestFile returns the generated tests/<name>.tftest.hcl file for a
+// single managed resource. Its run block plans the supporting module and checks
+// a planned value. It does not apply it: that would send a request with
+// placeholder values to the real API.
+func TerraformTestFile(_ ir.ProviderIR, r ir.ResourceIR, _ BuildConfig) File {
 	relPath := fmt.Sprintf("tests/%s.tftest.hcl", naming.SnakeCase(r.Name))
-	return staticFile(relPath, generateTerraformTestHCL(pir, r))
+	return safeFile(relPath, func() File { return staticFile(relPath, generateTerraformTestHCL(r)) })
 }
 
 // TerraformTestModuleFile returns the generated tests/modules/<name>/main.tf
 // module for a single managed resource. The module declares required_providers,
 // configures the generated provider with dummy values, exposes variables for
 // the resource's required primitive attributes, and emits the resource under
-// test along with an output for its identifier.
+// test along with an output for the value that the test checks.
 func TerraformTestModuleFile(pir ir.ProviderIR, r ir.ResourceIR, cfg BuildConfig) File {
 	relPath := path.Join("tests", "modules", naming.SnakeCase(r.Name), "main.tf")
-	return staticFile(relPath, generateTerraformTestModuleHCL(pir, r, cfg))
+	return safeFile(relPath, func() File { return staticFile(relPath, generateTerraformTestModuleHCL(pir, r, cfg)) })
 }
 
 // TerraformTestFiles returns the complete set of generated Terraform native
@@ -41,22 +41,27 @@ func TerraformTestFiles(pir ir.ProviderIR, cfg BuildConfig) []File {
 }
 
 // generateTerraformTestHCL builds the .tftest.hcl body for a resource.
-func generateTerraformTestHCL(_ ir.ProviderIR, r ir.ResourceIR) string {
+func generateTerraformTestHCL(r ir.ResourceIR) string {
 	var h hclBuilder
+	variables := terraformTestVariables(r.Schema)
 
-	runName := fmt.Sprintf("create_%s", naming.SnakeCase(r.Name))
-	h.writeLinef(`run %q {`, runName)
+	h.writeLinef("# This test only plans the resource, so it checks the configuration against the")
+	h.writeLinef("# schema of the provider without calling the API. To create the resource, use")
+	h.writeLinef("# \"command = apply\", and configure the provider in the module for an API that")
+	h.writeLinef("# you can test with.")
+	h.writeLinef("run %s {", hclString("plan_"+naming.SnakeCase(r.Name)))
 	h.indent++
-	h.writeLinef("command = apply")
+	h.writeLinef("command = plan")
 
-	requiredPrimitiveAttrs := terraformTestRequiredPrimitiveAttributes(r.Schema)
-	if len(requiredPrimitiveAttrs) > 0 {
+	if len(variables) > 0 {
 		h.writeLinef("")
 		h.writeLinef("variables {")
 		h.indent++
-		for _, attr := range requiredPrimitiveAttrs {
-			h.writeLinef("%s = %s", attr.Name, terraformTestVariableValue(attr))
+		rows := &hclRows{h: &h}
+		for _, attr := range variables {
+			rows.add(terraformVariableName(attr.Name), terraformTestVariableValue(attr.Schema))
 		}
+		rows.flush()
 		h.indent--
 		h.writeLinef("}")
 	}
@@ -64,17 +69,16 @@ func generateTerraformTestHCL(_ ir.ProviderIR, r ir.ResourceIR) string {
 	h.writeLinef("")
 	h.writeLinef("module {")
 	h.indent++
-	h.writeLinef("source = \"./tests/modules/%s\"", naming.SnakeCase(r.Name))
+	h.writeLinef("source = %s", hclString("./tests/modules/"+naming.SnakeCase(r.Name)))
 	h.indent--
 	h.writeLinef("}")
 
-	idInfo := resourceIDFieldInfo(r)
-	if idInfo.found {
+	if checked := terraformTestChecked(variables); checked != nil {
 		h.writeLinef("")
 		h.writeLinef("assert {")
 		h.indent++
-		h.writeLinef("condition     = output.%s == %s", idInfo.attr, terraformTestExpectedIDValue(idInfo.primitive))
-		h.writeLinef("error_message = \"unexpected %s\"", idInfo.attr)
+		h.writeLinef("condition     = output.%s == var.%s", checked.Name, terraformVariableName(checked.Name))
+		h.writeLinef("error_message = %s", hclString("unexpected "+checked.Name))
 		h.indent--
 		h.writeLinef("}")
 	}
@@ -87,9 +91,7 @@ func generateTerraformTestHCL(_ ir.ProviderIR, r ir.ResourceIR) string {
 // generateTerraformTestModuleHCL builds the supporting module main.tf body.
 func generateTerraformTestModuleHCL(pir ir.ProviderIR, r ir.ResourceIR, cfg BuildConfig) string {
 	var h hclBuilder
-
 	localName := providerTypeName(pir)
-	providerSource := fmt.Sprintf("%s/%s", cfg.namespace(), cfg.providerName())
 
 	h.writeLinef("terraform {")
 	h.indent++
@@ -97,7 +99,7 @@ func generateTerraformTestModuleHCL(pir ir.ProviderIR, r ir.ResourceIR, cfg Buil
 	h.indent++
 	h.writeLinef("%s = {", localName)
 	h.indent++
-	h.writeLinef("source = \"%s\"", providerSource)
+	h.writeLinef("source = %s", hclString(cfg.namespace()+"/"+cfg.providerName()))
 	h.indent--
 	h.writeLinef("}")
 	h.indent--
@@ -106,255 +108,152 @@ func generateTerraformTestModuleHCL(pir ir.ProviderIR, r ir.ResourceIR, cfg Buil
 	h.writeLinef("}")
 
 	h.writeLinef("")
-	h.writeLinef("provider \"%s\" {", localName)
+	h.writeLinef("provider %s {", hclString(localName))
 	h.indent++
 	writeTerraformTestProviderConfig(&h, pir)
 	h.indent--
 	h.writeLinef("}")
 
-	requiredPrimitiveAttrs := terraformTestRequiredPrimitiveAttributes(r.Schema)
-	for _, attr := range requiredPrimitiveAttrs {
+	variables := terraformTestVariables(r.Schema)
+	for _, attr := range variables {
 		h.writeLinef("")
-		h.writeLinef("variable \"%s\" {", attr.Name)
+		h.writeLinef("variable %s {", hclString(terraformVariableName(attr.Name)))
 		h.indent++
-		h.writeLinef("type = %s", terraformTestVariableType(attr))
+		h.writeLinef("type = %s", terraformTestVariableType(attr.Schema))
 		h.indent--
 		h.writeLinef("}")
 	}
 
 	h.writeLinef("")
-	h.writeLinef(`resource "%s" "example" {`, resourceTypeName(r))
+	h.writeLinef("resource %s \"example\" {", hclString(resourceTypeName(r)))
 	h.indent++
-	writeTerraformTestResourceBody(&h, r.Schema, true)
+	writeTerraformTestResourceBody(&h, r.Schema, variables)
 	h.indent--
 	h.writeLinef("}")
 
-	idInfo := resourceIDFieldInfo(r)
-	if idInfo.found {
+	if checked := terraformTestChecked(variables); checked != nil {
 		h.writeLinef("")
-		h.writeLinef("output \"%s\" {", idInfo.attr)
+		h.writeLinef("output %s {", hclString(checked.Name))
 		h.indent++
-		h.writeLinef("value = %s.example.%s", resourceTypeName(r), idInfo.attr)
+		h.writeLinef("value = %s.example.%s", resourceTypeName(r), checked.Name)
 		h.indent--
 		h.writeLinef("}")
 	}
-
 	return h.b.String()
 }
 
 // writeTerraformTestProviderConfig writes dummy values for all required
-// provider configuration attributes. The generated provider is a stub, so simple
-// placeholder values are sufficient for the test to plan and apply.
+// provider configuration attributes. Planning a new resource does not use them.
 func writeTerraformTestProviderConfig(h *hclBuilder, pir ir.ProviderIR) {
+	config := ir.ObjectSchemaIR{Blocks: pir.ConfigSchema.Blocks}
 	for _, attr := range pir.ConfigSchema.Attributes {
-		if !attr.Required {
+		switch {
+		case !attr.Required:
 			continue
+		case attr.Name == EndpointAttribute:
+			// Configure rejects the usual placeholder: it is not a URL.
+			var endpoint any = exampleEndpoint
+			attr.Schema.Const = &endpoint
 		}
-		writeTerraformTestProviderAttribute(h, attr)
+		config.Attributes = append(config.Attributes, attr)
 	}
-	for _, block := range pir.ConfigSchema.Blocks {
-		writeTerraformTestProviderBlock(h, block)
-	}
+	writeHCLBody(h, config)
 }
 
-func writeTerraformTestProviderAttribute(h *hclBuilder, attr ir.AttributeIR) {
-	s := attr.Schema
-
-	if s.Collection != nil {
-		writeTerraformTestCollectionAttribute(h, attr, false)
-		return
+// writeTerraformTestResourceBody writes the required attributes of the resource
+// and the ones that they cannot be without. The variables supply the values of
+// their attributes.
+func writeTerraformTestResourceBody(h *hclBuilder, obj ir.ObjectSchemaIR, variables []ir.AttributeIR) {
+	needed := map[string]bool{}
+	var need func(attr ir.AttributeIR)
+	need = func(attr ir.AttributeIR) {
+		if needed[attr.Name] || !includeInExample(attr) {
+			return
+		}
+		needed[attr.Name] = true
+		for _, other := range obj.Attributes {
+			if slices.Contains(attr.AlsoRequires, other.Name) {
+				need(other)
+			}
+		}
 	}
-
-	if schema.IsObjectLike(s) {
-		h.writeLinef("%s = {", attr.Name)
-		h.indent++
-		writeTerraformTestProviderBody(h, ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks})
-		h.indent--
-		h.writeLinef("}")
-		return
-	}
-
-	h.writeLinef("%s = %s", attr.Name, schemaExampleLiteral(s))
-}
-
-func writeTerraformTestProviderBody(h *hclBuilder, obj ir.ObjectSchemaIR) {
 	for _, attr := range obj.Attributes {
-		writeTerraformTestProviderAttribute(h, attr)
+		if attr.Required {
+			need(attr)
+		}
 	}
-	for _, block := range obj.Blocks {
-		writeTerraformTestProviderBlock(h, block)
+
+	rows := &hclRows{h: h}
+	for _, attr := range variables {
+		rows.add(attr.Name, "var."+terraformVariableName(attr.Name))
+		delete(needed, attr.Name)
 	}
-}
-
-func writeTerraformTestProviderBlock(h *hclBuilder, block ir.BlockIR) {
-	h.writeLinef("%s {", block.Name)
-	h.indent++
-	writeTerraformTestProviderBody(h, block.Schema)
-	h.indent--
-	h.writeLinef("}")
-}
-
-// writeTerraformTestResourceBody renders the resource block. Only required
-// attributes are emitted because Computed-only values are supplied by the
-// provider during apply. Required primitive attributes are assigned from
-// variables so each test run can vary them; required object-like and collection
-// attributes use inline placeholder values. If a future change needs per-test
-// configuration of Optional attributes, this policy will need to be revisited.
-//
-// useVars controls whether required primitives are rendered as var.<name>
-// references. Only the top-level call passes true: variables are declared only
-// for direct top-level required primitives (terraformTestRequiredPrimitive
-// Attributes), so nested primitives — inside objects, blocks, or collections —
-// must use inline placeholder values to avoid "Reference to undeclared
-// variable" errors (M-55).
-func writeTerraformTestResourceBody(h *hclBuilder, obj ir.ObjectSchemaIR, useVars bool) {
+	rows.flush()
+	rest := ir.ObjectSchemaIR{Blocks: obj.Blocks}
 	for _, attr := range obj.Attributes {
-		if !attr.Required {
-			continue
-		}
-		if attr.Schema.Collection != nil || schema.IsObjectLike(attr.Schema) {
-			writeTerraformTestResourceAttribute(h, attr)
-			continue
-		}
-		if useVars {
-			h.writeLinef("%s = var.%s", attr.Name, attr.Name)
-		} else {
-			h.writeLinef("%s = %s", attr.Name, schemaExampleLiteral(attr.Schema))
+		if needed[attr.Name] {
+			rest.Attributes = append(rest.Attributes, attr)
 		}
 	}
-	for _, block := range obj.Blocks {
-		if block.Schema.Attributes == nil && block.Schema.Blocks == nil {
-			continue
-		}
-		writeTerraformTestResourceBlock(h, block)
-	}
+	writeHCLBody(h, rest)
 }
 
-func writeTerraformTestResourceAttribute(h *hclBuilder, attr ir.AttributeIR) {
-	s := attr.Schema
-
-	if s.Collection != nil {
-		writeTerraformTestCollectionAttribute(h, attr, true)
-		return
-	}
-
-	if schema.IsObjectLike(s) {
-		h.writeLinef("%s {", attr.Name)
-		h.indent++
-		// Nested object attributes are never wired to variables (M-55).
-		writeTerraformTestResourceBody(h, ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks}, false)
-		h.indent--
-		h.writeLinef("}")
-		return
-	}
-
-	h.writeLinef("%s = %s", attr.Name, schemaExampleLiteral(s))
-}
-
-func writeTerraformTestResourceBlock(h *hclBuilder, block ir.BlockIR) {
-	h.writeLinef("%s {", block.Name)
-	h.indent++
-	// Block contents are nested and never wired to variables (M-55).
-	writeTerraformTestResourceBody(h, block.Schema, false)
-	h.indent--
-	h.writeLinef("}")
-}
-
-func writeTerraformTestCollectionAttribute(h *hclBuilder, attr ir.AttributeIR, _ bool) {
-	s := attr.Schema
-	elem := s.Collection.ElementType
-
-	switch s.Collection.Kind {
-	case ir.List, ir.Set:
-		if schema.IsPrimitiveSchema(elem) {
-			h.writeLinef("%s = [%s]", attr.Name, schemaExampleLiteral(elem))
-			return
-		}
-		if schema.IsObjectLike(elem) {
-			h.writeLinef("%s = [{", attr.Name)
-			h.indent++
-			// Collection elements are nested and never wired to variables (M-55).
-			writeTerraformTestResourceBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks}, false)
-			h.indent--
-			h.writeLinef("}]")
-			return
-		}
-	case ir.Map:
-		if schema.IsPrimitiveSchema(elem) {
-			h.writeLinef("%s = {", attr.Name)
-			h.indent++
-			h.writeLinef("\"key\" = %s", schemaExampleLiteral(elem))
-			h.indent--
-			h.writeLinef("}")
-			return
-		}
-		if schema.IsObjectLike(elem) {
-			h.writeLinef("%s = {", attr.Name)
-			h.indent++
-			h.writeLinef("\"key\" = {")
-			h.indent++
-			// Collection elements are nested and never wired to variables (M-55).
-			writeTerraformTestResourceBody(h, ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks}, false)
-			h.indent--
-			h.writeLinef("}")
-			h.indent--
-			h.writeLinef("}")
-			return
-		}
-	}
-
-	// Fallback for collection element types that are neither primitive nor
-	// object-like. Emitting an empty list silently hides the unsupported schema;
-	// emitting a placeholder object literal makes the gap visible in the generated
-	// test module and surfaces a clear Terraform error if the element type is not
-	// actually an object.
-	h.writeLinef("%s = [{}]", attr.Name)
-}
-
-// terraformTestRequiredPrimitiveAttributes returns the primitive (or primitive
-// collection) attributes that are required by the schema and can be supplied
-// through a Terraform variable.
-func terraformTestRequiredPrimitiveAttributes(obj ir.ObjectSchemaIR) []ir.AttributeIR {
+// terraformTestVariables returns the required attributes that a Terraform
+// variable supplies: primitive values and collections of them.
+func terraformTestVariables(obj ir.ObjectSchemaIR) []ir.AttributeIR {
 	var attrs []ir.AttributeIR
 	for _, attr := range obj.Attributes {
-		if !attr.Required {
-			continue
+		value := attr.Schema
+		if value.Collection != nil {
+			value = value.Collection.ElementType
 		}
-		if attr.Schema.Collection != nil {
-			if schema.IsPrimitiveSchema(attr.Schema.Collection.ElementType) {
-				attrs = append(attrs, attr)
-			}
-			continue
-		}
-		if schema.IsPrimitiveSchema(attr.Schema) {
+		if attr.Required && schema.IsPrimitiveSchema(value) && !schema.IsDynamicAttribute(attr.Schema) {
 			attrs = append(attrs, attr)
 		}
 	}
 	return attrs
 }
 
-// terraformTestVariableType returns the HCL type expression for a variable
-// declaration that matches the attribute's schema.
-func terraformTestVariableType(attr ir.AttributeIR) string {
-	s := attr.Schema
-	if s.Collection != nil {
-		elem := s.Collection.ElementType
-		switch s.Collection.Kind {
-		case ir.List:
-			return fmt.Sprintf("list(%s)", terraformTestPrimitiveTypeName(elem.Type))
-		case ir.Set:
-			return fmt.Sprintf("set(%s)", terraformTestPrimitiveTypeName(elem.Type))
-		case ir.Map:
-			return fmt.Sprintf("map(%s)", terraformTestPrimitiveTypeName(elem.Type))
+// terraformVariableName returns the name of the variable for an attribute.
+// Terraform reserves the names of the arguments of module blocks.
+func terraformVariableName(attr string) string {
+	switch attr {
+	case "source", "version", "providers", "count", "for_each", "lifecycle", "depends_on", "locals":
+		return "example_" + attr
+	}
+	return attr
+}
+
+// terraformTestChecked returns the variable that the test compares with the
+// planned value, or nil. Terraform does not allow sensitive values in outputs
+// that are not sensitive themselves, and write-only ones are not in the plan.
+func terraformTestChecked(variables []ir.AttributeIR) *ir.AttributeIR {
+	for i, attr := range variables {
+		if attr.Schema.Collection == nil && !attr.Sensitive && !attr.Schema.Sensitive && !attr.WriteOnly && !attr.Schema.WriteOnly {
+			return &variables[i]
 		}
+	}
+	return nil
+}
+
+// terraformTestVariableType returns the HCL type expression for a variable
+// declaration that matches the schema of its attribute.
+func terraformTestVariableType(s ir.SchemaIR) string {
+	if s.Collection != nil {
+		element := terraformTestPrimitiveTypeName(s.Collection.ElementType.Type)
+		switch s.Collection.Kind {
+		case ir.Set:
+			return "set(" + element + ")"
+		case ir.Map:
+			return "map(" + element + ")"
+		}
+		return "list(" + element + ")"
 	}
 	return terraformTestPrimitiveTypeName(s.Type)
 }
 
 func terraformTestPrimitiveTypeName(t ir.PrimitiveType) string {
 	switch t {
-	case ir.TypeString:
-		return "string"
 	case ir.TypeInt, ir.TypeFloat:
 		return "number"
 	case ir.TypeBool:
@@ -366,33 +265,14 @@ func terraformTestPrimitiveTypeName(t ir.PrimitiveType) string {
 	}
 }
 
-// terraformTestVariableValue returns a concrete HCL literal suitable for the
-// variables block in a .tftest.hcl run block. The literal honors the schema's
-// constraints so the variable values satisfy the validators emitted from the
-// same schema.
-func terraformTestVariableValue(attr ir.AttributeIR) string {
-	s := attr.Schema
-	if s.Collection != nil {
-		elem := s.Collection.ElementType
-		switch s.Collection.Kind {
-		case ir.List, ir.Set:
-			if schema.IsPrimitiveSchema(elem) {
-				return fmt.Sprintf("[%s]", schemaExampleLiteral(elem))
-			}
-		case ir.Map:
-			if schema.IsPrimitiveSchema(elem) {
-				return fmt.Sprintf("{ key = %s }", schemaExampleLiteral(elem))
-			}
-		}
-		return "[]"
+// terraformTestVariableValue returns the HCL literal of a variable in the
+// .tftest.hcl file. It satisfies the validators of the attribute.
+func terraformTestVariableValue(s ir.SchemaIR) string {
+	switch {
+	case s.Collection == nil:
+		return schemaExampleLiteral(s)
+	case s.Collection.Kind == ir.Map:
+		return exampleMap(s, schemaExampleLiteral(s.Collection.ElementType))
 	}
-	return schemaExampleLiteral(s)
-}
-
-// terraformTestExpectedIDValue returns the HCL literal expected for the
-// resource's identifier after the generated stub Create runs. It delegates to
-// createIDPlaceholder in resource.go so the test assertion and the provider's
-// Create implementation always agree.
-func terraformTestExpectedIDValue(t ir.PrimitiveType) string {
-	return createIDPlaceholder(t)
+	return exampleList(s, schemaExampleLiteral)
 }

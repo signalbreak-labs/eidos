@@ -17,8 +17,8 @@ type Severity int
 const (
 	// Unset is the zero value of Severity. A Diagnostic constructed without an
 	// explicit severity has Unset severity and is treated as not-an-error by
-	// HasErrors, so a zero-value Diagnostic{} is not a silent blocking footgun
-	// (L-21). Real diagnostics always set one of Error/Warning/Info.
+	// HasErrors, so a zero-value Diagnostic{} is not a silent blocking footgun.
+	// Real diagnostics always set one of Error/Warning/Info.
 	Unset Severity = iota
 	// Error severity means the diagnostic describes a blocking problem.
 	Error
@@ -67,25 +67,22 @@ func (sl SourceLocation) HasPosition() bool {
 	return sl.Line > 0 || sl.Column > 0
 }
 
-// LocPtr returns a pointer to a copy of loc. It is a small helper that makes the
-// "take the address of this value" intent explicit at call sites, and avoids
-// the common mistake of taking the address of a loop variable or parameter
-// that may be reused.
-func LocPtr(loc SourceLocation) *SourceLocation {
-	return &loc
-}
-
 // String returns a "file:line" or "file:line:column" representation of the
-// source location. The path is not included in the string form.
+// source location.
 //
 // If the file is empty, it returns an empty string.
-// If the line is less than 1, it returns only the file.
+// If the line is less than 1, it returns the file, followed by the document
+// path in parentheses when there is one. With a line, the path adds nothing and
+// is left out.
 // If the column is greater than zero, it is appended after the line.
 func (sl SourceLocation) String() string {
 	if sl.IsEmpty() {
 		return ""
 	}
 	if sl.Line < 1 {
+		if sl.Path != "" {
+			return fmt.Sprintf("%s (%s)", sl.File, sl.Path)
+		}
 		return sl.File
 	}
 	if sl.Column > 0 {
@@ -123,16 +120,11 @@ func (d Diagnostic) String() string {
 		parts = append(parts, d.Summary)
 	}
 
-	result := strings.Join(parts, ": ")
 	if d.Detail != "" {
-		if result != "" {
-			result += ": " + d.Detail
-		} else {
-			result = d.Detail
-		}
+		parts = append(parts, d.Detail)
 	}
 
-	return result
+	return strings.Join(parts, ": ")
 }
 
 // Diagnostics is a collection of Diagnostic values.

@@ -1,0 +1,26 @@
+provider:
+    name: search-api
+    display_name: terraform-provider-search-api
+    version: 0.1.0
+    description: 'Reference spec exercising provider-defined function inference: GET operations on function-keyword paths (search/lookup) infer function signatures from parameters and the response schema. Function bodies stay honestly scaffolded by design (no remote endpoint modeled for the generated call).'
+    protocol_version: 6
+servers:
+    - url: https://search.example.com
+function_overrides:
+    - operation: lookupTags
+      name: lookup_tags
+      type: lookup_tags
+      arguments:
+        - name: q
+          type: string
+      return_type: list(string)
+    - operation: searchUsers
+      name: search_users
+      type: search_users
+      arguments:
+        - name: query
+          type: string
+        - name: limit
+          type: integer
+      return_type: object
+generate_terraform_tests: false

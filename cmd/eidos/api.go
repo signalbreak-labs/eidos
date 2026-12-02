@@ -31,6 +31,9 @@ const (
 	serverWriteTimeout = 30 * time.Second
 	// serverIdleTimeout limits idle keep-alive connections.
 	serverIdleTimeout = 120 * time.Second
+	// validateTimeout limits the processing of one request. The server cannot
+	// answer after serverWriteTimeout, so processing has to stop earlier.
+	validateTimeout = serverWriteTimeout - 5*time.Second
 	// serverMaxHeaderBytes limits the maximum request header size.
 	serverMaxHeaderBytes = 1 << 20 // 1 MiB
 )
@@ -65,13 +68,18 @@ Implemented endpoint:
     "config" string containing generator.yaml settings, then runs the
     live parse and normalize pipeline. Returns a structured report with
     validation status, diagnostics, a detected spec summary, an optional
-    IR preview, and an optional suggested generator.yaml configuration.`,
+    IR preview, and an optional suggested generator.yaml configuration.
+
+The server has no authentication or encryption, and processing a spec is
+expensive. Keep it on the default loopback address, or put it behind a proxy
+that controls access.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runAPI(cmd, flags)
 		},
 	}
 
-	cmd.Flags().StringVar(&flags.host, "host", "127.0.0.1", "Host/interface to listen on")
+	cmd.Flags().StringVar(&flags.host, "host", "127.0.0.1", "Host/interface to listen on. Anyone who can reach a non-loopback address can use the server")
 	cmd.Flags().IntVar(&flags.port, "port", 8080, "Port to listen on")
 
 	return cmd
@@ -87,10 +95,10 @@ func runAPI(cmd *cobra.Command, flags *apiFlags) error {
 
 	// net.JoinHostPort brackets a bare IPv6 literal host ("::1" -> "[::1]:8080"),
 	// which the old fmt.Sprintf("%s:%d") produced as "::1:8080" — a string
-	// net.SplitHostPort rejects with "too many colons" (N-64).
+	// net.SplitHostPort rejects with "too many colons".
 	addr := net.JoinHostPort(flags.host, strconv.Itoa(flags.port))
 	// Use the command context so a canceled/timeout cmd.Context() can abort the
-	// bind itself, not just the serve loop (L-5).
+	// bind itself, not just the serve loop.
 	listener, err := (&net.ListenConfig{}).Listen(cmd.Context(), "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("api server failed to bind %s: %w", addr, err)
@@ -106,12 +114,21 @@ func runAPI(cmd *cobra.Command, flags *apiFlags) error {
 		MaxHeaderBytes:    serverMaxHeaderBytes,
 	}
 
+	if !isLoopback(listener.Addr()) {
+		logger.Warn("the API server accepts connections from other machines and has no authentication", slog.String("address", server.Addr))
+	}
 	//nolint:errcheck // best-effort startup message
 	fmt.Fprintf(cmd.OutOrStdout(), "Starting Eidos API server on %s\n", server.Addr)
 
 	ctx, stop := newSignalContext(cmd.Context())
 	defer stop()
 	return serveGracefully(ctx, server, listener)
+}
+
+// isLoopback reports whether addr only accepts connections from this machine.
+func isLoopback(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+	return ok && tcp.IP.IsLoopback()
 }
 
 func serveGracefully(ctx context.Context, server *http.Server, listener net.Listener) error {
@@ -146,18 +163,25 @@ func serveGracefully(ctx context.Context, server *http.Server, listener net.List
 }
 
 // handleValidate returns a HandlerFunc that validates the incoming request.
-func handleValidate() http.HandlerFunc {
-	return api.NewValidateHandler()
+func handleValidate(logger *slog.Logger) http.HandlerFunc {
+	return api.NewValidateHandler(api.HandlerOptions{Logger: logger, Timeout: validateTimeout})
 }
 
 // newAPIHandler returns the production request handler for the API server. It
-// routes only the documented POST /api/v1/validate endpoint and returns 404 for
-// any other path/method (L-6), then layers panic recovery and structured access
+// routes only the documented endpoint and returns 404 for any other path. Both
+// this and the endpoint's own 405 have the JSON error shape, which is why the
+// route is not limited to POST: ServeMux answers other methods in plain text.
+// It then layers panic recovery and structured access
 // logging over it so the server never crashes a connection and every request
 // is observable.
 func newAPIHandler(logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/v1/validate", handleValidate())
+	mux.HandleFunc("/api/v1/validate", handleValidate(logger))
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		if err := api.WriteJSONError(w, http.StatusNotFound, "not found"); err != nil {
+			logger.Error("api: failed to write error response", slog.String("error", err.Error()))
+		}
+	})
 	return accessLogMiddleware(recoveryMiddleware(mux.ServeHTTP, logger), logger)
 }
 
@@ -181,11 +205,13 @@ func recoveryMiddleware(next http.HandlerFunc, logger *slog.Logger) http.Handler
 	}
 }
 
-// responseRecorder captures the HTTP status code written by a downstream
-// handler for access-logging purposes.
+// responseRecorder captures what a downstream handler wrote, for access
+// logging.
 type responseRecorder struct {
 	http.ResponseWriter
 	statusCode int
+	bytes      int
+	writeErr   error
 }
 
 func newResponseRecorder(w http.ResponseWriter) *responseRecorder {
@@ -197,18 +223,36 @@ func (rr *responseRecorder) WriteHeader(code int) {
 	rr.ResponseWriter.WriteHeader(code)
 }
 
-// accessLogMiddleware logs every request with method, path, status code, and
-// duration.
+func (rr *responseRecorder) Write(data []byte) (int, error) {
+	n, err := rr.ResponseWriter.Write(data)
+	rr.bytes += n
+	if err != nil {
+		rr.writeErr = err
+	}
+	return n, err
+}
+
+// accessLogMiddleware logs every request: who sent it, what was asked, how
+// large the request and response were, and how long it took. The status is the
+// one the handler chose, so a failed write is logged with it: the client did
+// not get that response.
 func accessLogMiddleware(next http.HandlerFunc, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rr := newResponseRecorder(w)
 		next.ServeHTTP(rr, r)
-		logger.Info("request handled",
+		attrs := []slog.Attr{
+			slog.String("remote_addr", r.RemoteAddr),
 			slog.String("method", r.Method),
 			slog.String("path", r.URL.Path),
 			slog.Int("status", rr.statusCode),
+			slog.Int64("request_bytes", r.ContentLength),
+			slog.Int("response_bytes", rr.bytes),
 			slog.Duration("duration", time.Since(start)),
-		)
+		}
+		if rr.writeErr != nil {
+			attrs = append(attrs, slog.String("write_error", rr.writeErr.Error()))
+		}
+		logger.LogAttrs(r.Context(), slog.LevelInfo, "request handled", attrs...)
 	}
 }

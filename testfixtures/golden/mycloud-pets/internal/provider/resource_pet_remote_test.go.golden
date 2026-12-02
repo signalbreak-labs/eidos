@@ -1,0 +1,270 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestPetResource_Create_Happy exercises PetResource.createRemote against an httptest mock: happy path returns the success status and an identifier in the body.
+func TestPetResource_Create_Happy(t *testing.T) {
+	r := &PetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/pets", body: "{\"name\":\"value of name\",\"tag\":\"value of tag\"}"}, 201, "{\"id\":1,\"name\":\"value of name\",\"tag\":\"value of tag\"}"))}
+	m := PetResourceModel{Id: types.Int64Unknown(), Name: types.StringValue("value of name"), Tag: types.StringValue("value of tag")}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestPetResource_Create_NilClient exercises PetResource.createRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestPetResource_Create_NilClient(t *testing.T) {
+	r := &PetResource{}
+	m := PetResourceModel{Id: types.Int64Unknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestPetResource_Create_BuildError exercises PetResource.createRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestPetResource_Create_BuildError(t *testing.T) {
+	r := &PetResource{client: newMalformedBaseURLClient(t)}
+	m := PetResourceModel{Id: types.Int64Unknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestPetResource_Create_SendError exercises PetResource.createRemote against an httptest mock: transport error surfaces Could not send request.
+func TestPetResource_Create_SendError(t *testing.T) {
+	r := &PetResource{client: newTransportErrorClient(t)}
+	m := PetResourceModel{Id: types.Int64Unknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestPetResource_Create_APIError exercises PetResource.createRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestPetResource_Create_APIError(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := PetResourceModel{Id: types.Int64Unknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error creating mycloud-pets_pet")
+}
+
+// TestPetResource_Create_APIErrorReadBody exercises PetResource.createRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestPetResource_Create_APIErrorReadBody(t *testing.T) {
+	r := &PetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := PetResourceModel{Id: types.Int64Unknown()}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestPetResource_Create_InvalidJSON exercises PetResource.createRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestPetResource_Create_InvalidJSON(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 200, "{{")}
+	m := PetResourceModel{Id: types.Int64Unknown()}
+	resp := &resource.CreateResponse{}
+	created := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestPetResource_Create_MapError exercises PetResource.createRemote against an httptest mock: a wrong-typed identifier surfaces Could not map response to state, and the object still counts as created.
+func TestPetResource_Create_MapError(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 200, "{\"id\":\"not-valid\"}")}
+	m := PetResourceModel{Id: types.Int64Unknown()}
+	resp := &resource.CreateResponse{}
+	created := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestPetResource_Create_MissingID exercises PetResource.createRemote against an httptest mock: a response without an identifier surfaces the missing-identifier diagnostic, and the object still counts as created.
+func TestPetResource_Create_MissingID(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 200, "{}")}
+	m := PetResourceModel{Id: types.Int64Unknown()}
+	resp := &resource.CreateResponse{}
+	created := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "which identifies the new object")
+}
+
+// TestPetResource_Read_Happy exercises PetResource.readRemote against an httptest mock: happy path returns the success status and reports removed=false with no errors.
+func TestPetResource_Read_Happy(t *testing.T) {
+	r := &PetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/pets/1"}, 200, "{\"id\":1,\"name\":\"value of name\",\"tag\":\"value of tag\"}"))}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	removed := r.readRemote(context.Background(), &m, resp)
+	if removed {
+		t.Fatalf("expected removed=false on happy path")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "name", m.Name, types.StringValue("value of name"))
+	requireValue(t, "tag", m.Tag, types.StringValue("value of tag"))
+}
+
+// TestPetResource_Read_NilClient exercises PetResource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestPetResource_Read_NilClient(t *testing.T) {
+	r := &PetResource{}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestPetResource_Read_BuildError exercises PetResource.readRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestPetResource_Read_BuildError(t *testing.T) {
+	r := &PetResource{client: newMalformedBaseURLClient(t)}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestPetResource_Read_SendError exercises PetResource.readRemote against an httptest mock: transport error surfaces Could not send request.
+func TestPetResource_Read_SendError(t *testing.T) {
+	r := &PetResource{client: newTransportErrorClient(t)}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestPetResource_Read_NotFound exercises PetResource.readRemote against an httptest mock: 404 reports removed=true with no error so the framework drops the resource from state.
+func TestPetResource_Read_NotFound(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 404, "")}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	removed := r.readRemote(context.Background(), &m, resp)
+	if !removed {
+		t.Fatalf("expected removed=true on 404")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestPetResource_Read_APIError exercises PetResource.readRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestPetResource_Read_APIError(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error reading mycloud-pets_pet")
+}
+
+// TestPetResource_Read_APIErrorReadBody exercises PetResource.readRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestPetResource_Read_APIErrorReadBody(t *testing.T) {
+	r := &PetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestPetResource_Read_InvalidJSON exercises PetResource.readRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestPetResource_Read_InvalidJSON(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 200, "{{")}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestPetResource_Read_MapError exercises PetResource.readRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestPetResource_Read_MapError(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 200, "{\"id\":\"not-valid\"}")}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestPetResource_Read_MissingPathValue exercises PetResource.readRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestPetResource_Read_MissingPathValue(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 404, "")}
+	m := PetResourceModel{}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestPetResource_Delete_MissingPathValue exercises PetResource.deleteRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestPetResource_Delete_MissingPathValue(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 404, "")}
+	m := PetResourceModel{}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestPetResource_Delete_Happy exercises PetResource.deleteRemote against an httptest mock: happy path returns the success status with no errors.
+func TestPetResource_Delete_Happy(t *testing.T) {
+	r := &PetResource{client: newMockClient(t, respondTo(t, wantRequest{method: "DELETE", path: "/pets/1"}, 200, "{\"id\":1}"))}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestPetResource_Delete_NilClient exercises PetResource.deleteRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestPetResource_Delete_NilClient(t *testing.T) {
+	r := &PetResource{}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestPetResource_Delete_BuildError exercises PetResource.deleteRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestPetResource_Delete_BuildError(t *testing.T) {
+	r := &PetResource{client: newMalformedBaseURLClient(t)}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestPetResource_Delete_SendError exercises PetResource.deleteRemote against an httptest mock: transport error surfaces Could not send request.
+func TestPetResource_Delete_SendError(t *testing.T) {
+	r := &PetResource{client: newTransportErrorClient(t)}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestPetResource_Delete_NotFoundSuccess exercises PetResource.deleteRemote against an httptest mock: 404 is treated as already deleted and surfaces no error.
+func TestPetResource_Delete_NotFoundSuccess(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 404, "")}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestPetResource_Delete_APIError exercises PetResource.deleteRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestPetResource_Delete_APIError(t *testing.T) {
+	r := &PetResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error deleting mycloud-pets_pet")
+}
+
+// TestPetResource_Delete_APIErrorReadBody exercises PetResource.deleteRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestPetResource_Delete_APIErrorReadBody(t *testing.T) {
+	r := &PetResource{client: newMockClientReadErrorBody(t, 500)}
+	m := PetResourceModel{Id: types.Int64Value(1)}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

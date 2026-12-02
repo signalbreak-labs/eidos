@@ -2,7 +2,6 @@ package parser
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
@@ -132,42 +131,35 @@ func detectOpenAPIVersion(entry MapEntry, rootLoc SourceLocation) (Version, []Di
 		return unsupportedOpenAPIVersion(val, loc)
 	}
 
-	major, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return unsupportedOpenAPIVersion(val, loc)
-	}
-	minor, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return unsupportedOpenAPIVersion(val, loc)
-	}
-
-	if major != 3 || minor < 0 {
-		return unsupportedOpenAPIVersion(val, loc)
-	}
-
 	// Validate patch if present. The OpenAPI spec uses the `major.minor.patch`
 	// form; a missing patch (e.g. "3.0") is accepted as a deliberate leniency
 	// (the spec's SHOULD) and is exercised by version tests, but a version
 	// with more than three segments (e.g. "3.0.0.1") is rejected so trailing
-	// garbage is not silently ignored (L-91: the prior check validated only
+	// garbage is not silently ignored (the prior check validated only
 	// the first three segments and dropped any extras).
 	if len(parts) > 3 {
 		return unsupportedOpenAPIVersion(val, loc)
 	}
-	if len(parts) == 3 {
-		if _, err := strconv.Atoi(parts[2]); err != nil {
+	for _, part := range parts {
+		if !isVersionNumber(part) {
 			return unsupportedOpenAPIVersion(val, loc)
 		}
 	}
 
-	switch minor {
-	case 0:
+	switch parts[0] + "." + parts[1] {
+	case "3.0":
 		return Version3_0, nil
-	case 1:
+	case "3.1":
 		return Version3_1, nil
 	default:
 		return unsupportedOpenAPIVersion(val, loc)
 	}
+}
+
+// isVersionNumber reports whether s is a number as semantic versioning defines
+// it: digits only, so without a sign, and without leading zeros.
+func isVersionNumber(s string) bool {
+	return s != "" && digitsEnd(s, 0) == len(s) && (s == "0" || s[0] != '0')
 }
 
 func unsupportedOpenAPIVersion(val string, loc SourceLocation) (Version, []Diagnostic) {
@@ -179,9 +171,9 @@ func unsupportedOpenAPIVersion(val string, loc SourceLocation) (Version, []Diagn
 	}}
 }
 
-// scalarString extracts the string value of a version field. It relies on the
-// lexer to preserve `openapi`/`swagger` values as string scalars (including
-// unquoted YAML values), so only a genuine type mismatch produces a diagnostic.
+// scalarString extracts the string value of a version field. An unquoted version
+// such as 3.0 is its source text, so only a genuine type mismatch produces a
+// diagnostic.
 func scalarString(entry MapEntry, rootLoc SourceLocation) (string, SourceLocation, *Diagnostic) {
 	if entry.Value == nil {
 		return "", rootLoc, &Diagnostic{
@@ -201,12 +193,12 @@ func scalarString(entry MapEntry, rootLoc SourceLocation) (string, SourceLocatio
 			SourceLocation: &loc,
 		}
 	}
-	str, ok := s.Value.(string)
+	str, ok := asString(s)
 	if !ok {
 		return "", loc, &Diagnostic{
 			Severity:       SeverityError,
 			Summary:        "Invalid version value",
-			Detail:         fmt.Sprintf("The version field must be a string, got %T.", s.Value),
+			Detail:         fmt.Sprintf("The version field must be a string, got %s.", describeNode(s)),
 			SourceLocation: &loc,
 		}
 	}
@@ -222,11 +214,11 @@ func nodeLoc(n Node) SourceLocation {
 
 func findMapEntry(m *MapNode, key string) *MapEntry {
 	// Iterate in reverse so a duplicated key resolves to the last occurrence,
-	// matching the converters' last-wins map assignment (H-2). Previously this
+	// matching the converters' last-wins map assignment. Previously this
 	// returned the first occurrence while conversion kept the last, so $ref
 	// resolution and the converted Spec could disagree about one document.
 	for i := len(m.Entries) - 1; i >= 0; i-- {
-		if m.Entries[i].Key != nil && m.Entries[i].Key.Value == key {
+		if k, ok := entryKey(m.Entries[i]); ok && k == key {
 			return &m.Entries[i]
 		}
 	}

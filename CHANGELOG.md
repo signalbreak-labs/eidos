@@ -2,8 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+[release-please](https://github.com/googleapis/release-please) writes this file
+from the [Conventional Commits](https://www.conventionalcommits.org/) of each
+release, and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.11.0](https://github.com/signalbreak-labs/eidos/compare/v0.10.1...v0.11.0) (2026-11-10)
 
@@ -275,7 +277,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * update codecov ([6ec7be6](https://github.com/signalbreak-labs/eidos/commit/6ec7be673a92c743583247de55e833d37b71c2b4))
 * update docs for accuracy ([af73f1a](https://github.com/signalbreak-labs/eidos/commit/af73f1a67bc6abf63e2c7a4cfc4efcbd1d0d77fd))
 
-## [0.3.0](https://github.com/signalbreak-labs/eidos/compare/v0.2.0...v0.3.0) (2026-08-08)
+## [0.3.0](https://github.com/signalbreak-labs/eidos/compare/eidos-v0.2.0...v0.3.0) (2026-08-08)
 
 
 ### Features
@@ -297,12 +299,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * **main:** release eidos 0.2.0 ([75fda5f](https://github.com/signalbreak-labs/eidos/commit/75fda5f3938428d2d78e06db12d2e6e0558fe7ea))
 * remove hardcoded release ([3eddef2](https://github.com/signalbreak-labs/eidos/commit/3eddef23e30578cf4ce7d91c103d3c02fad405d6))
 
-
-### Documentation
-
-* fix inaccuracies and formatting ([ade480b](https://github.com/signalbreak-labs/eidos/commit/ade480b5f383333e98842fc92ceb93fdd88ce3ee))
-
-## [0.2.0](https://github.com/signalbreak-labs/eidos/compare/eidos-v0.1.0...eidos-v0.2.0) (2026-08-08)
+## [0.2.0](https://github.com/signalbreak-labs/eidos/commits/eidos-v0.2.0) (2026-08-08)
 
 
 ### Features
@@ -320,5 +317,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 * fix inaccuracies and formatting ([ade480b](https://github.com/signalbreak-labs/eidos/commit/ade480b5f383333e98842fc92ceb93fdd88ce3ee))
-
-## [Unreleased]

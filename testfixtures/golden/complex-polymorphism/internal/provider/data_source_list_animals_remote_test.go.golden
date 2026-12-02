@@ -1,0 +1,62 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import "github.com/hashicorp/terraform-plugin-framework/datasource"
+
+// TestListAnimalsDataSource_Read_Happy exercises ListAnimalsDataSource.readListRemote against an httptest mock: happy path returns the success status with a JSON array body and no errors.
+func TestListAnimalsDataSource_Read_Happy(t *testing.T) {
+	r := &ListAnimalsDataSource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/animals"}, 200, "[]"))}
+	m := ListAnimalsDataSourceModel{}
+	resp := &datasource.ReadResponse{}
+	r.readListRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestListAnimalsDataSource_Read_NilClient exercises ListAnimalsDataSource.readListRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestListAnimalsDataSource_Read_NilClient(t *testing.T) {
+	r := &ListAnimalsDataSource{}
+	m := ListAnimalsDataSourceModel{}
+	resp := &datasource.ReadResponse{}
+	r.readListRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestListAnimalsDataSource_Read_APIError exercises ListAnimalsDataSource.readListRemote against an httptest mock: non-success status surfaces Could not read list response carrying the API error status and body.
+func TestListAnimalsDataSource_Read_APIError(t *testing.T) {
+	r := &ListAnimalsDataSource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := ListAnimalsDataSourceModel{}
+	resp := &datasource.ReadResponse{}
+	r.readListRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read list response")
+	hasErrorContaining(t, resp.Diagnostics, "{\"message\":\"boom\"}")
+}
+
+// TestListAnimalsDataSource_Read_BuildError exercises ListAnimalsDataSource.readListRemote against an httptest mock: malformed base URL surfaces Could not read list response.
+func TestListAnimalsDataSource_Read_BuildError(t *testing.T) {
+	r := &ListAnimalsDataSource{client: newMalformedBaseURLClient(t)}
+	m := ListAnimalsDataSourceModel{}
+	resp := &datasource.ReadResponse{}
+	r.readListRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read list response")
+}
+
+// TestListAnimalsDataSource_Read_SendError exercises ListAnimalsDataSource.readListRemote against an httptest mock: transport error surfaces Could not read list response.
+func TestListAnimalsDataSource_Read_SendError(t *testing.T) {
+	r := &ListAnimalsDataSource{client: newTransportErrorClient(t)}
+	m := ListAnimalsDataSourceModel{}
+	resp := &datasource.ReadResponse{}
+	r.readListRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read list response")
+}
+
+// TestListAnimalsDataSource_Read_InvalidJSON exercises ListAnimalsDataSource.readListRemote against an httptest mock: success status with a malformed body surfaces Could not decode list page.
+func TestListAnimalsDataSource_Read_InvalidJSON(t *testing.T) {
+	r := &ListAnimalsDataSource{client: newMockClientStatus(t, 200, "{{")}
+	m := ListAnimalsDataSourceModel{}
+	resp := &datasource.ReadResponse{}
+	r.readListRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode list page")
+}

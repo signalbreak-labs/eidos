@@ -1,320 +1,241 @@
 package parser
 
-import (
-	"errors"
-	"fmt"
-	"strings"
-)
-
-// errFlowAliasResolution marks an alias-resolution failure inside a flow
-// collection. parseYAMLFlow propagates it (like ErrMaxNestingDepth) instead of
-// falling back to plain-scalar handling, because an unknown alias is a genuine
-// YAML semantic error, not a value that merely looks like flow (L-2).
-var errFlowAliasResolution = errors.New("flow alias resolution failed")
-
-// yamlFlowParser parses a single-line YAML flow-style collection ({...} or
-// [...]) that the JSON parser rejected because it uses YAML-only syntax such as
-// unquoted keys ({ type: string }). It implements the subset of YAML 1.2 flow
-// collections needed for OpenAPI specs: quoted or unquoted keys, YAML scalar
-// inference for values, nested flow collections, and null values. Multi-line
-// flow collections remain unsupported (see the package doc).
-type yamlFlowParser struct {
-	file string
-	text string
-	pos  int
-	// line is the 1-based line of the flow text within the source document.
-	// The flow parser operates on a single extracted line, so its own positions
-	// are all "line 1"; error messages and node locations must report the
-	// document line instead (N-7).
-	line  int
-	depth int
-	// owner is the block parser that invoked the flow parser. It supplies the
-	// anchor table and the alias-expansion guardrails so flow-style aliases
-	// ("*name" inside a flow collection) resolve identically to block-style
-	// ones and count against the same per-document budget (L-2, H-1).
-	owner *yamlParser
+// isFlowIndicator reports whether c delimits flow collections and their
+// entries. Plain scalars, anchors and tags inside one end there.
+func isFlowIndicator(c byte) bool {
+	switch c {
+	case ',', '[', ']', '{', '}':
+		return true
+	}
+	return false
 }
 
-// parseYAMLFlow parses text as a single-line YAML flow collection. ok is true
-// only when text is a well-formed flow collection that consumed the entire
-// input; otherwise ok is false and callers fall back to plain-scalar handling
-// (preserving the pre-existing lenient behavior for values that merely look
-// like flow, e.g. a description of "{foo}"). ErrMaxNestingDepth is propagated
-// so deeply-nested input cannot blow the stack. line is the 1-based source
-// line of text, used in error messages and node locations. owner is the block
-// parser that invoked the flow parser; it provides the anchor table for
-// flow-style alias resolution (L-2).
-func parseYAMLFlow(owner *yamlParser, file, text string, line, depth int) (node Node, ok bool, err error) {
-	p := &yamlFlowParser{owner: owner, file: file, text: text, line: line, depth: depth}
-	p.skipWS()
-	if p.pos >= len(p.text) {
-		return nil, false, nil
+// skipFlowSeparation skips whitespace, comments and line breaks inside the flow
+// collection that was opened at open. Indentation has no meaning there, but the
+// collection must be closed before the document ends.
+func (p *yamlParser) skipFlowSeparation(open SourceLocation, kind string) error {
+	p.skipSeparation()
+	if p.atDocumentEnd() {
+		return errorAt(open, "unterminated flow %s", kind)
 	}
-	loc := p.loc()
-	switch p.text[p.pos] {
-	case '{':
-		node, err = p.parseMap(loc)
-	case '[':
-		node, err = p.parseSeq(loc)
-	default:
-		return nil, false, nil
-	}
-	if err != nil {
-		if errors.Is(err, ErrMaxNestingDepth) || errors.Is(err, errFlowAliasResolution) {
-			return nil, false, err
-		}
-		return nil, false, nil
-	}
-	p.skipWS()
-	if p.pos != len(p.text) {
-		return nil, false, nil
-	}
-	return node, true, nil
-}
-
-func (p *yamlFlowParser) enterComposite() error {
-	if p.depth >= maxNestingDepth {
-		return fmt.Errorf("%s:%d:%d: %w (%d)", p.file, p.line, p.pos+1, ErrMaxNestingDepth, maxNestingDepth)
-	}
-	p.depth++
 	return nil
 }
 
-func (p *yamlFlowParser) leaveComposite() { p.depth-- }
-
-func (p *yamlFlowParser) skipWS() {
-	for p.pos < len(p.text) && (p.text[p.pos] == ' ' || p.text[p.pos] == '\t') {
-		p.pos++
+// endFlowEntry moves past the "," behind a flow entry, if there is one. A comma
+// may also follow the last entry.
+func (p *yamlParser) endFlowEntry(open SourceLocation, kind string, closer byte) error {
+	if err := p.skipFlowSeparation(open, kind); err != nil {
+		return err
 	}
+	switch p.cur() {
+	case ',':
+		p.advance()
+		return nil
+	case closer:
+		return nil
+	}
+	return p.errorf("expected ',' or %q in the flow %s that starts on line %d", closer, kind, open.Line)
 }
 
-func (p *yamlFlowParser) loc() SourceLocation {
-	return SourceLocation{File: p.file, Line: p.line, Column: p.pos + 1}
-}
-
-func (p *yamlFlowParser) errorf(format string, args ...any) error {
-	return fmt.Errorf("%s:%d:%d: %s", p.file, p.line, p.pos+1, fmt.Sprintf(format, args...))
-}
-
-// parseMap parses a flow mapping starting at the '{' at p.pos.
-func (p *yamlFlowParser) parseMap(loc SourceLocation) (*MapNode, error) {
-	if err := p.enterComposite(); err != nil {
+// parseFlowSequence parses the [...] collection at the cursor.
+func (p *yamlParser) parseFlowSequence(props yamlProps) (Node, error) {
+	if err := p.enter(); err != nil {
 		return nil, err
 	}
-	defer p.leaveComposite()
-	p.pos++ // consume '{'
-	node := &MapNode{SourceLocation: loc}
-	p.skipWS()
-	if p.pos < len(p.text) && p.text[p.pos] == '}' {
-		p.pos++
-		return node, nil
+	defer p.leave()
+	open := p.loc()
+	node := &SequenceNode{SourceLocation: open}
+	if err := p.startCollection(props, "seq"); err != nil {
+		return nil, err
 	}
+	p.advance()
 	for {
-		p.skipWS()
-		if p.pos >= len(p.text) {
-			return nil, p.errorf("unterminated flow mapping")
+		if err := p.skipFlowSeparation(open, "sequence"); err != nil {
+			return nil, err
 		}
-		key, err := p.parseKey()
+		if p.cur() == ']' {
+			p.advance()
+			props.define(node)
+			return node, nil
+		}
+		item, err := p.parseFlowItem(open)
 		if err != nil {
 			return nil, err
 		}
-		p.skipWS()
-		if p.pos >= len(p.text) || p.text[p.pos] != ':' {
-			return nil, p.errorf("expected ':' after flow mapping key")
+		if err := p.appendItem(node, item); err != nil {
+			return nil, err
 		}
-		p.pos++ // consume ':'
-		p.skipWS()
-		var value Node
-		if p.pos < len(p.text) && (p.text[p.pos] == ',' || p.text[p.pos] == '}') {
-			// A bare "key:" entry has a null value.
-			value = &ScalarNode{Value: nil, Raw: "null", SourceLocation: p.loc()}
-		} else {
-			value, err = p.parseValue()
-			if err != nil {
+		if err := p.endFlowEntry(open, "sequence", ']'); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// parseFlowItem parses an item of the flow sequence opened at open. An item
+// with the form "key: value" is a mapping with that single entry.
+func (p *yamlParser) parseFlowItem(open SourceLocation) (Node, error) {
+	start := p.loc()
+	if p.atIndicator('?') {
+		return p.parseFlowPair(open, start, nil)
+	}
+	atom, err := p.parseFlowAtom()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.skipFlowSeparation(open, "sequence"); err != nil {
+		return nil, err
+	}
+	if !p.atFlowValue(atom) {
+		return p.finishAtom(atom, yamlProps{})
+	}
+	if p.line != start.Line {
+		return nil, p.errorf("a mapping key must be on a single line")
+	}
+	return p.parseFlowPair(open, start, atom)
+}
+
+// parseFlowPair parses the single-entry mapping at start. key is its key if
+// that has already been read; otherwise the cursor is on the "?" before it.
+func (p *yamlParser) parseFlowPair(open, start SourceLocation, key *yamlAtom) (Node, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
+	if err := p.account(nodeOverheadBytes); err != nil {
+		return nil, err
+	}
+	node := &MapNode{SourceLocation: start}
+	var merges yamlMerges
+	if err := p.parseFlowEntry(node, &merges, key, open, "sequence"); err != nil {
+		return nil, err
+	}
+	return node, p.applyMerges(node, merges)
+}
+
+// parseFlowMapping parses the {...} collection at the cursor.
+func (p *yamlParser) parseFlowMapping(props yamlProps) (Node, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
+	open := p.loc()
+	node := &MapNode{SourceLocation: open}
+	if err := p.startCollection(props, "map"); err != nil {
+		return nil, err
+	}
+	p.advance()
+	var merges yamlMerges
+	for {
+		if err := p.skipFlowSeparation(open, "mapping"); err != nil {
+			return nil, err
+		}
+		if p.cur() == '}' {
+			p.advance()
+			if err := p.applyMerges(node, merges); err != nil {
 				return nil, err
 			}
-		}
-		node.Entries = append(node.Entries, MapEntry{Key: key, Value: value})
-		p.skipWS()
-		if p.pos >= len(p.text) {
-			return nil, p.errorf("unterminated flow mapping")
-		}
-		c := p.text[p.pos]
-		if c == '}' {
-			p.pos++
+			props.define(node)
 			return node, nil
 		}
-		if c != ',' {
-			return nil, p.errorf("expected ',' or '}' in flow mapping")
+		if err := p.parseFlowEntry(node, &merges, nil, open, "mapping"); err != nil {
+			return nil, err
 		}
-		p.pos++ // consume ','
+		if err := p.endFlowEntry(open, "mapping", '}'); err != nil {
+			return nil, err
+		}
 	}
 }
 
-// parseSeq parses a flow sequence starting at the '[' at p.pos.
-func (p *yamlFlowParser) parseSeq(loc SourceLocation) (*SequenceNode, error) {
-	if err := p.enterComposite(); err != nil {
+// parseFlowEntry parses a "key: value", "? key : value" or "key" entry and adds
+// it to node. key is the entry's key if it has already been read. open and kind
+// describe the enclosing collection.
+func (p *yamlParser) parseFlowEntry(node *MapNode, merges *yamlMerges, atom *yamlAtom, open SourceLocation, kind string) error {
+	if atom == nil {
+		if p.atIndicator('?') {
+			p.advance()
+			if err := p.skipFlowSeparation(open, kind); err != nil {
+				return err
+			}
+		}
+		var err error
+		if atom, err = p.parseFlowAtom(); err != nil {
+			return err
+		}
+		if err := p.skipFlowSeparation(open, kind); err != nil {
+			return err
+		}
+	}
+	key, err := p.keyFromAtom(atom)
+	if err != nil {
+		return err
+	}
+	value := yamlText{plain: true, loc: key.node.SourceLocation}
+	if !p.atFlowValue(atom) {
+		return p.addFlowEntry(node, merges, key, &yamlAtom{text: value})
+	}
+	p.advance() // ':'
+	if err := p.skipFlowSeparation(open, kind); err != nil {
+		return err
+	}
+	if c := p.cur(); c == ',' || c == ']' || c == '}' {
+		return p.addFlowEntry(node, merges, key, &yamlAtom{text: value})
+	}
+	valueAtom, err := p.parseFlowAtom()
+	if err != nil {
+		return err
+	}
+	return p.addFlowEntry(node, merges, key, valueAtom)
+}
+
+func (p *yamlParser) addFlowEntry(node *MapNode, merges *yamlMerges, key yamlKey, atom *yamlAtom) error {
+	value, err := p.finishAtom(atom, yamlProps{})
+	if err != nil {
+		return err
+	}
+	return p.addEntry(node, merges, key, value)
+}
+
+// parseFlowAtom parses the node at the cursor. The atom's scalar text is
+// complete, unlike that of a plain scalar in block context.
+func (p *yamlParser) parseFlowAtom() (*yamlAtom, error) {
+	loc := p.loc()
+	props, err := p.parseProps(true)
+	if err != nil {
 		return nil, err
 	}
-	defer p.leaveComposite()
-	p.pos++ // consume '['
-	node := &SequenceNode{SourceLocation: loc}
-	p.skipWS()
-	if p.pos < len(p.text) && p.text[p.pos] == ']' {
-		p.pos++
-		return node, nil
+	switch c := p.cur(); {
+	case c == ',' || c == ']' || c == '}' || c == ':' && p.flowSeparatorAt(1):
+		if props.empty() {
+			return nil, p.errorf("unexpected %q: a value or key is missing", c)
+		}
+		return &yamlAtom{text: yamlText{plain: true, loc: loc}, props: props}, nil
+	case p.atDocumentEnd():
+		// Only reachable behind properties; the caller reports the end.
+		return &yamlAtom{text: yamlText{plain: true, loc: loc}, props: props}, nil
 	}
-	for {
-		p.skipWS()
-		if p.pos >= len(p.text) {
-			return nil, p.errorf("unterminated flow sequence")
-		}
-		value, err := p.parseValue()
-		if err != nil {
-			return nil, err
-		}
-		node.Items = append(node.Items, value)
-		p.skipWS()
-		if p.pos >= len(p.text) {
-			return nil, p.errorf("unterminated flow sequence")
-		}
-		c := p.text[p.pos]
-		if c == ']' {
-			p.pos++
-			return node, nil
-		}
-		if c != ',' {
-			return nil, p.errorf("expected ',' or ']' in flow sequence")
-		}
-		p.pos++ // consume ','
-	}
-}
-
-// parseValue parses a flow value: a nested collection, a quoted string, or a
-// plain scalar.
-func (p *yamlFlowParser) parseValue() (Node, error) {
-	p.skipWS()
-	if p.pos >= len(p.text) {
-		return nil, p.errorf("unexpected end of flow collection")
-	}
-	loc := p.loc()
-	switch p.text[p.pos] {
-	case '{':
-		return p.parseMap(loc)
-	case '[':
-		return p.parseSeq(loc)
-	case '"':
-		return p.parseQuoted(loc, '"')
-	case '\'':
-		return p.parseQuoted(loc, '\'')
-	default:
-		return p.parsePlain(loc, false)
-	}
-}
-
-// parseKey parses a flow mapping key: a quoted string or a plain scalar that
-// ends at the ':' separator (a colon not followed by whitespace is part of the
-// key, e.g. "a:b"). A flow-style alias key must resolve to a scalar.
-func (p *yamlFlowParser) parseKey() (*ScalarNode, error) {
-	p.skipWS()
-	if p.pos >= len(p.text) {
-		return nil, p.errorf("unexpected end of flow mapping")
-	}
-	loc := p.loc()
-	switch p.text[p.pos] {
-	case '"':
-		return p.parseQuoted(loc, '"')
-	case '\'':
-		return p.parseQuoted(loc, '\'')
-	default:
-		n, err := p.parsePlain(loc, true)
-		if err != nil {
-			return nil, err
-		}
-		s, ok := n.(*ScalarNode)
-		if !ok {
-			return nil, p.errorf("flow mapping key alias does not resolve to a scalar")
-		}
-		return s, nil
-	}
-}
-
-// parseQuoted parses a single- or double-quoted string starting at p.pos.
-func (p *yamlFlowParser) parseQuoted(loc SourceLocation, quote byte) (*ScalarNode, error) {
-	start := p.pos
-	p.pos++ // consume opening quote
-	for p.pos < len(p.text) {
-		c := p.text[p.pos]
-		if quote == '\'' {
-			if c == '\'' {
-				if p.pos+1 < len(p.text) && p.text[p.pos+1] == '\'' {
-					p.pos += 2 // escaped '' (YAML 1.2 §7.3.2)
-					continue
-				}
-				p.pos++ // closing quote
-				raw := p.text[start:p.pos]
-				return &ScalarNode{Value: unescapeYAMLSingleQuoted(raw[1 : len(raw)-1]), Raw: raw, SourceLocation: loc}, nil
-			}
-			p.pos++
-			continue
-		}
-		// Double-quoted: backslash escapes the next character.
-		if c == '\\' {
-			p.pos += 2
-			continue
-		}
-		if c == '"' {
-			p.pos++
-			raw := p.text[start:p.pos]
-			val, err := unescapeYAMLDoubleQuoted(raw[1 : len(raw)-1])
-			if err != nil {
-				return nil, p.errorf("invalid double-quoted string: %v", err)
-			}
-			return &ScalarNode{Value: val, Raw: raw, SourceLocation: loc}, nil
-		}
-		p.pos++
-	}
-	return nil, p.errorf("unterminated quoted string in flow collection")
-}
-
-// parsePlain parses an unquoted flow scalar. When isKey is true the token ends
-// at a ':' followed by whitespace or end-of-input (the mapping separator);
-// otherwise it ends at a flow indicator (',', '}', ']'). The token is trimmed
-// and passed through YAML scalar inference so numbers, booleans, and null keep
-// their types. A token that is a YAML alias ("*name") resolves against the
-// block parser's anchor table instead of becoming a literal string (L-2); the
-// resolved node may be a collection, so the return type is Node.
-func (p *yamlFlowParser) parsePlain(loc SourceLocation, isKey bool) (Node, error) {
-	start := p.pos
-	for p.pos < len(p.text) {
-		c := p.text[p.pos]
-		if c == ',' || c == '}' || c == ']' {
-			break
-		}
-		if isKey && c == ':' {
-			if p.pos+1 >= len(p.text) || p.text[p.pos+1] == ' ' || p.text[p.pos+1] == '\t' {
-				break
-			}
-		}
-		p.pos++
-	}
-	token := strings.TrimSpace(p.text[start:p.pos])
-	if token == "" {
-		return nil, p.errorf("empty flow scalar")
-	}
-	if alias, ok := splitAliasIndicator(token); ok {
-		if p.owner == nil {
-			return nil, fmt.Errorf("%w: %s", errFlowAliasResolution, p.errorf("unknown YAML alias *%s (no anchor table in flow context)", alias).Error())
-		}
-		resolved, err := p.owner.resolveAliasNode(alias, loc)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s", errFlowAliasResolution, p.errorf("%s", err.Error()).Error())
-		}
-		return resolved, nil
-	}
-	val, err := inferScalar(token)
+	atom, err := p.parseAtom(props, true)
 	if err != nil {
-		return nil, p.errorf("invalid flow scalar %q: %v", token, err)
+		return nil, err
 	}
-	return &ScalarNode{Value: val, Raw: token, SourceLocation: loc}, nil
+	if atom.plain() {
+		err = p.foldPlain(&atom.text, true, 0)
+	}
+	return atom, err
+}
+
+// flowSeparatorAt reports whether the byte offset positions ahead ends a plain
+// scalar in flow context.
+func (p *yamlParser) flowSeparatorAt(offset int) bool {
+	return p.separatorAt(offset) || isFlowIndicator(p.at(offset))
+}
+
+// atFlowValue reports whether the cursor is at the ":" between key and its
+// value. As in JSON, the value may directly follow if the key is quoted or a
+// flow collection; otherwise the ":" would be part of a plain scalar.
+func (p *yamlParser) atFlowValue(key *yamlAtom) bool {
+	if p.cur() != ':' {
+		return false
+	}
+	jsonLike := !key.alias && !key.plain()
+	return jsonLike || p.flowSeparatorAt(1)
 }

@@ -1,10 +1,11 @@
 package generator
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/token"
-	"path"
+	"slices"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
@@ -12,6 +13,11 @@ import (
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/schema"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
+
+// ErrUnknownListBlockNesting is the sentinel returned (via panic, then recovered
+// into an ErrorFile by the per-file wrapper) when a list resource block has a
+// NestingMode the generator does not recognize.
+var ErrUnknownListBlockNesting = errors.New("unknown list resource block nesting mode")
 
 // listResourceSetFallbackComment is the warning emitted when a Set collection
 // is downgraded to a List attribute because list/schema does not support Set
@@ -29,10 +35,13 @@ const listResourceSetBlockFallbackComment = "Set-nested blocks are not supported
 // internal/client package; when it is non-empty and the list mapping resolves
 // (planListResourceWiring), the generated List method streams real instances
 // from the API instead of the honest scaffold diagnostic.
-func ListResourceFile(lr ir.ListResourceIR, clientImport string) File {
-	relPath := path.Join("internal", "provider", fmt.Sprintf("list_%s.go", naming.SnakeCase(lr.Name)))
+//
+// paired is the managed resource with the same type name, whose model holds the
+// listed resources. Without it (nil), results only have an identity.
+func ListResourceFile(lr ir.ListResourceIR, paired *ir.ResourceIR, clientImport string) File {
+	relPath := constructGoPath(kindListFile, lr.Name, "")
 	file, err := renderEntitySafely(func() (*ast.File, error) {
-		return generateListResourceFile(lr, clientImport), nil
+		return generateListResourceFile(lr, paired, clientImport), nil
 	})
 	if err != nil {
 		return ErrorFile(relPath, err)
@@ -44,10 +53,14 @@ func ListResourceFile(lr ir.ListResourceIR, clientImport string) File {
 // ListResourceIR in the provider. Files are emitted in the order the resources
 // are supplied. clientImport is the import path of the generated
 // internal/client package (see ListResourceFile).
-func ListResourceFiles(listResources []ir.ListResourceIR, clientImport string) []File {
+func ListResourceFiles(listResources []ir.ListResourceIR, resources []ir.ResourceIR, clientImport string) []File {
+	byType := make(map[string]*ir.ResourceIR, len(resources))
+	for i := range resources {
+		byType[resourceTypeName(resources[i])] = &resources[i]
+	}
 	files := make([]File, 0, len(listResources))
 	for _, lr := range listResources {
-		files = append(files, ListResourceFile(lr, clientImport))
+		files = append(files, ListResourceFile(lr, byType[listResourceTypeName(lr)], clientImport))
 	}
 	return files
 }
@@ -56,7 +69,7 @@ func ListResourceFiles(listResources []ir.ListResourceIR, clientImport string) [
 // prefers ListResourceIR.TypeName and falls back to a snake_cased
 // ListResourceIR.Name (via typeNameFallback) so a camelCase operation-derived
 // name produces a valid Terraform type name rather than failing framework
-// validation (M-19).
+// validation.
 func listResourceTypeName(lr ir.ListResourceIR) string {
 	if strings.TrimSpace(lr.TypeName) != "" {
 		return strings.TrimSpace(lr.TypeName)
@@ -104,14 +117,26 @@ func listResourceTypeDecls(f *astgen.File, lr ir.ListResourceIR, wiring listReso
 	// Config model. Scaffolds and attribute-free list resources need no model.
 	if wired && wiring.hasConfigModel {
 		f.AddCommentf("%s describes the %s list filter configuration shape.", modelName, typeName)
-		modelFields := make([]*ast.Field, 0, len(lr.ConfigSchema.Attributes))
+		modelFields := make([]*ast.Field, 0, len(lr.ConfigSchema.Attributes)+len(lr.ConfigSchema.Blocks))
 		for _, attr := range lr.ConfigSchema.Attributes {
+			if isSetFallbackAttribute(attr) {
+				collection := *attr.Schema.Collection
+				collection.Kind = ir.List
+				attr.Schema.Collection = &collection
+			}
 			modelFields = append(modelFields, astgen.Field(
 				naming.GoFieldName(attr.Name),
 				modelFieldType(attr),
 				modelFieldTags(attr),
 			))
 		}
+		blocks := slices.Clone(lr.ConfigSchema.Blocks)
+		for i := range blocks {
+			if blocks[i].NestingMode == ir.NestingSet {
+				blocks[i].NestingMode = ir.NestingList
+			}
+		}
+		modelFields = append(modelFields, blockModelFields(blocks)...)
 		f.AddDecl(astgen.TypeDecl(modelName, astgen.StructType(modelFields...)))
 	}
 }
@@ -152,7 +177,7 @@ func listResourceNeedsTypesImport(lr ir.ListResourceIR) bool {
 func schemaReferencesTypes(s ir.SchemaIR) bool {
 	if s.Collection != nil {
 		elem := schema.DynamicUnionElement(s.Collection.ElementType)
-		if schema.IsPrimitiveSchema(elem) {
+		if schema.HasElementType(elem) {
 			return true
 		}
 		if schema.IsObjectLike(elem) {
@@ -189,7 +214,7 @@ func objectSchemaReferencesTypes(s ir.ObjectSchemaIR) bool {
 // clientImport is the import path of the generated internal/client package;
 // when non-empty and the list mapping resolves, the generated struct stores
 // the API client and the List method streams real instances (F1).
-func generateListResourceFile(lr ir.ListResourceIR, clientImport string) *ast.File {
+func generateListResourceFile(lr ir.ListResourceIR, paired *ir.ResourceIR, clientImport string) *ast.File {
 	f := astgen.NewFile("provider")
 
 	structName := listResourceStructName(lr)
@@ -265,14 +290,9 @@ func generateListResourceFile(lr ir.ListResourceIR, clientImport string) *ast.Fi
 	// the generated client; list resources without a resolvable list mapping
 	// keep the honest scaffold body.
 	f.AddComment("List streams matching resource instances for terraform query.")
-	f.AddDecl(listMethodDecl(lr, wiring, structName, modelName, wired))
-	// listRemote helper. Wired list resources extract the HTTP/pagination
-	// exchange into a method on the receiver so it is unit-testable without a
-	// list.ListRequest (whose identity schema type is built from an internal
-	// fwschema type generated code cannot instantiate). Emitted in the same file
-	// as List so the l.client.NewRequest marker stays put.
+	f.AddDecl(listMethodDecl(lr, paired, wiring, structName, modelName, wired))
 	if wired {
-		f.AddComment("listRemote fetches and decodes the collection pages, returning the items and any diagnostics for the List iterator to surface.")
+		f.AddComment("listRemote returns the items of the list. It requests each page when its first item is needed.")
 		f.AddDecl(wiredListHelperDecl(lr, wiring, modelName, structName))
 	}
 
@@ -293,16 +313,12 @@ func generateListResourceFile(lr ir.ListResourceIR, clientImport string) *ast.Fi
 	f.AddImport("github.com/hashicorp/terraform-plugin-framework/list/schema", "listschema")
 	f.AddImport("github.com/hashicorp/terraform-plugin-framework/resource", "resource")
 	if wired {
-		// Wired List bodies fetch pages through the generated client
-		// (client.ListAllPages), decode items with encoding/json, and convert
-		// them into the identity/resource types via tftypes.ValueFromJSON.
 		f.AddImport(clientImport, "client")
-		f.AddImports("encoding/json", "fmt", "net/http", "net/url")
-		f.AddImport("github.com/hashicorp/terraform-plugin-go/tftypes", "tftypes")
-		if wiring.needsStrings {
+		f.AddImports("fmt", "iter", "net/http", "net/url")
+		if len(wiring.read.subs) > 0 {
 			f.AddImport("strings", "")
 		}
-		if wiring.needsStrconv {
+		if wiring.read.needsStrconv() {
 			f.AddImport("strconv", "")
 		}
 	}
@@ -310,28 +326,12 @@ func generateListResourceFile(lr ir.ListResourceIR, clientImport string) *ast.Fi
 	// attribute whose element type is primitive (see
 	// listResourceNeedsTypesImport), and — for a wired list resource with a
 	// config model — by every model field. The gate mirrors the exact render
-	// decision so the import is never unused (the §6 latent unused-import bug).
+	// decision so the import is never unused.
 	if listResourceNeedsTypesImport(lr) || (wired && wiring.hasConfigModel) {
 		f.AddImport("github.com/hashicorp/terraform-plugin-framework/types", "types")
 	}
-	// schema/validator is referenced by block size validators
-	// ([]validator.List/Set) and by a discriminated union's
-	// DiscriminatorValidator ([]validator.Object, D2); listvalidator only by
-	// the former. Gate each import on its own condition.
-	needsBlockValidators := false
-	for _, block := range lr.ConfigSchema.Blocks {
-		if block.NestingMode == ir.NestingList || block.NestingMode == ir.NestingSet {
-			if block.MinItems != nil || block.MaxItems != nil {
-				needsBlockValidators = true
-				break
-			}
-		}
-	}
-	if needsBlockValidators || schema.ObjectSchemaHasDiscriminatedUnion(lr.ConfigSchema) {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework/schema/validator", "validator")
-	}
-	if needsBlockValidators {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/listvalidator", "listvalidator")
+	for _, imp := range schema.UsedSchemaImports(schemaValues) {
+		f.AddImport(imp[0], imp[1])
 	}
 
 	return f.AST()
@@ -344,7 +344,7 @@ func generateListResourceFile(lr ir.ListResourceIR, clientImport string) *ast.Fi
 // contains a nested dynamic renders as a DynamicAttribute instead of a List, and
 // labeling that Dynamic as a "Set falls back to List" would make the generated
 // docs untrustworthy for exactly the edge cases a reader would consult the
-// comment about (N-28). The warning comment is added by the caller
+// comment about. The warning comment is added by the caller
 // (generateListResourceFile) so it appears near the config schema method rather
 // than inside the map literal.
 func isSetFallbackAttribute(attr ir.AttributeIR) bool {
@@ -355,14 +355,14 @@ func isSetFallbackAttribute(attr ir.AttributeIR) bool {
 	if elem.Type == ir.TypeDynamic || elem.Type == ir.TypeNull || schema.ContainsNestedDynamic(elem) {
 		return false
 	}
-	return schema.IsPrimitiveSchema(elem) || schema.IsObjectLike(elem)
+	return schema.HasElementType(elem) || schema.IsObjectLike(elem)
 }
 
 // listMethodDecl returns the List method declaration for a list resource: the
 // wired streaming body when the list mapping resolved, otherwise the honest
 // scaffold body surfacing a fatal error diagnostic through the results stream
-// rather than silently returning zero results (M-18).
-func listMethodDecl(lr ir.ListResourceIR, wiring listResourceWiringPlan, structName, modelName string, wired bool) *ast.FuncDecl {
+// rather than silently returning zero results.
+func listMethodDecl(lr ir.ListResourceIR, paired *ir.ResourceIR, wiring listResourceWiringPlan, structName, modelName string, wired bool) *ast.FuncDecl {
 	if wired {
 		return astgen.MethodDecl(
 			"List", "l", astgen.StarExpr(astgen.Ident(structName)),
@@ -372,7 +372,7 @@ func listMethodDecl(lr ir.ListResourceIR, wiring listResourceWiringPlan, structN
 				astgen.Field("stream", astgen.StarExpr(astgen.QualExpr("list", "ListResultsStream")), ""),
 			),
 			astgen.Results(),
-			astgen.Block(wiredListBody(lr, wiring, modelName)...),
+			astgen.Block(wiredListBody(lr, paired, wiring, modelName)...),
 		)
 	}
 	return astgen.MethodDecl(
@@ -462,7 +462,7 @@ func listResourceAttributeExprWithPath(attr ir.AttributeIR, parentPath, resource
 		// A nested attribute that cannot be represented (e.g. a nested
 		// collection) is dropped by the nested map builder; a top-level
 		// attribute should never be nil because the framework expr falls back
-		// to DynamicAttribute (G2).
+		// to DynamicAttribute.
 		if parentPath == "" {
 			panic(fmt.Sprintf("list resource %q attribute %q: schema has no recognizable type or nested shape", resourceName, attrPath))
 		}
@@ -497,8 +497,8 @@ func listResourceFrameworkAttributeExpr(attr ir.AttributeIR, attrPath, resourceN
 
 	// Union types (oneOf/anyOf): a discriminated union renders via the
 	// dynamic-union strategy as a SingleNestedAttribute merging all variant
-	// fields plus the discriminator attribute, with a DiscriminatorValidator
-	// (D2); any other union falls back to DynamicAttribute because the
+	// fields plus the discriminator attribute, with a DiscriminatorValidator;
+	// any other union falls back to DynamicAttribute because the
 	// plugin-framework list resource schema has no first-class union attribute.
 	// When a schema has both Type and Union set, the primitive Type branch wins.
 	if s.Union != nil {
@@ -521,10 +521,9 @@ func listResourceFrameworkAttributeExpr(attr ir.AttributeIR, attrPath, resourceN
 	}
 
 	// Unrepresentable shapes (e.g. a nested collection) cannot map to a
-	// framework attribute. At the top level a DynamicAttribute is valid and
-	// honest; nested inside a collection it would be rejected by the
-	// framework, so the nested map builder drops it (G2).
-	if strings.Contains(attrPath, ".") {
+	// framework attribute. A DynamicAttribute is valid and honest, but inside a collection it would be rejected by the
+	// framework, so the nested map builder drops it.
+	if insideCollection(attrPath) {
 		return nil
 	}
 	return astgen.CompositeLit(astgen.QualExpr("listschema", "DynamicAttribute"), listResourceAttributeValues(attr, nil)...)
@@ -532,15 +531,15 @@ func listResourceFrameworkAttributeExpr(attr ir.AttributeIR, attrPath, resourceN
 
 // listResourceCollectionAttributeExpr maps a collection-typed attribute to its
 // framework attribute, or nil when the shape falls through to the
-// primitive/union/unrepresentable handling below (G12). Set is not supported by
+// primitive/union/unrepresentable handling below. Set is not supported by
 // list/schema, so it falls back to List.
 func listResourceCollectionAttributeExpr(attr ir.AttributeIR, attrPath, resourceName string) ast.Expr {
 	elem := schema.DynamicUnionElement(attr.Schema.Collection.ElementType)
 	// A collection whose element is dynamic/null cannot be represented as a
 	// framework collection (List{ElementType: DynamicType} is rejected by
-	// the framework); treat it as an unrepresentable shape (G12).
+	// the framework); treat it as an unrepresentable shape.
 	if elem.Type == ir.TypeDynamic || elem.Type == ir.TypeNull {
-		if strings.Contains(attrPath, ".") {
+		if insideCollection(attrPath) {
 			return nil
 		}
 		return astgen.CompositeLit(astgen.QualExpr("listschema", "DynamicAttribute"), listResourceAttributeValues(attr, nil)...)
@@ -568,9 +567,9 @@ func listResourceCollectionAttributeExpr(attr ir.AttributeIR, attrPath, resource
 // listResourceListElementAttributeExpr maps a List/Set element to its framework
 // attribute (ListAttribute or ListNestedAttribute; Set falls back to List).
 func listResourceListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attrPath, resourceName string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := listResourceAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("listschema", "ListAttribute"), d...)
 	}
@@ -578,7 +577,7 @@ func listResourceListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR,
 		d := listResourceAttributeValues(attr, []ast.Expr{
 			astgen.KeyValue("NestedObject", astgen.CompositeLit(
 				astgen.QualExpr("listschema", "NestedAttributeObject"),
-				astgen.KeyValue("Attributes", listResourceNestedAttributesMapFromSchema(elem, attrPath, resourceName)),
+				astgen.KeyValue("Attributes", listResourceNestedAttributesMapFromSchema(elem, elementPath(attrPath), resourceName)),
 			)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("listschema", "ListNestedAttribute"), d...)
@@ -589,9 +588,9 @@ func listResourceListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR,
 // listResourceMapElementAttributeExpr maps a Map element to its framework
 // attribute (MapAttribute or MapNestedAttribute).
 func listResourceMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attrPath, resourceName string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := listResourceAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("listschema", "MapAttribute"), d...)
 	}
@@ -599,7 +598,7 @@ func listResourceMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, 
 		d := listResourceAttributeValues(attr, []ast.Expr{
 			astgen.KeyValue("NestedObject", astgen.CompositeLit(
 				astgen.QualExpr("listschema", "NestedAttributeObject"),
-				astgen.KeyValue("Attributes", listResourceNestedAttributesMapFromSchema(elem, attrPath, resourceName)),
+				astgen.KeyValue("Attributes", listResourceNestedAttributesMapFromSchema(elem, elementPath(attrPath), resourceName)),
 			)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("listschema", "MapNestedAttribute"), d...)
@@ -620,10 +619,10 @@ func listResourcePrimitiveAttributeExpr(attr ir.AttributeIR, attrPath string) as
 	case ir.TypeBool:
 		return astgen.CompositeLit(astgen.QualExpr("listschema", "BoolAttribute"), listResourceAttributeValues(attr, nil)...)
 	case ir.TypeDynamic:
-		// A DynamicAttribute is only valid at the top level; nested inside a
+		// A DynamicAttribute is valid in objects, but inside a
 		// collection it is rejected by the framework, so the nested map
-		// builder drops it (G12).
-		if strings.Contains(attrPath, ".") {
+		// builder drops it.
+		if insideCollection(attrPath) {
 			return nil
 		}
 		return astgen.CompositeLit(astgen.QualExpr("listschema", "DynamicAttribute"), listResourceAttributeValues(attr, nil)...)
@@ -634,30 +633,30 @@ func listResourcePrimitiveAttributeExpr(attr ir.AttributeIR, attrPath string) as
 // listResourceBlockExpr returns an ast expression for a list/schema Block.
 // Set-nested blocks are not supported by list/schema, so they fall back to
 // ListNestedBlock. resourceName is included in panic messages for unsupported
-// nested attributes. Blocks are always top-level in list resource schemas, so
-// block.Name is used directly as the parent path for the block's nested
-// attributes.
+// nested attributes. Blocks are always top-level in list resource schemas.
 func listResourceBlockExpr(block ir.BlockIR, resourceName string) ast.Expr {
-	// block.Name is both the Terraform block name and the parent path for nested
-	// attributes (the doc comment above explains why blocks are always top-level
-	// for list resources; L-46 removed the duplicated inline restatement).
-	pathForNesting := block.Name
-	elems := []ast.Expr{
-		astgen.KeyValue("Attributes", listResourceNestedAttributesMap(block.Schema, pathForNesting, resourceName)),
-	}
+	attrs := listResourceNestedAttributesMap(block.Schema, blockAttributesPath("", block), resourceName)
 
 	var kind string
+	var elems []ast.Expr
 	switch block.NestingMode {
 	case ir.NestingList, ir.NestingSet:
 		kind = "ListNestedBlock"
+		elems = append(elems, astgen.KeyValue("NestedObject", astgen.CompositeLit(
+			astgen.QualExpr("listschema", "NestedBlockObject"),
+			astgen.KeyValue("Attributes", attrs),
+		)))
 		if exprs := listResourceBlockSizeValidatorExprs(block); len(exprs) > 0 {
 			elems = append(elems, astgen.KeyValueExpr(
 				astgen.Ident("Validators"),
 				astgen.CompositeLit(astgen.SliceType(astgen.QualExpr("validator", "List")), exprs...),
 			))
 		}
-	default:
+	case ir.NestingSingle:
 		kind = "SingleNestedBlock"
+		elems = append(elems, astgen.KeyValue("Attributes", attrs))
+	default:
+		panic(fmt.Errorf("%w: %q for block %q", ErrUnknownListBlockNesting, block.NestingMode, block.Name))
 	}
 
 	if block.Description != "" {
@@ -741,7 +740,7 @@ func listResourceNestedAttributesMap(s ir.ObjectSchemaIR, parentPath, resourceNa
 		if expr == nil {
 			// Nested attribute is unrepresentable (e.g. a nested collection);
 			// drop it from the schema rather than emitting a framework-invalid
-			// DynamicAttribute inside a collection (G2).
+			// DynamicAttribute inside a collection.
 			continue
 		}
 		elems = append(elems, astgen.KeyValueExpr(

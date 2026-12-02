@@ -1,0 +1,4 @@
+data "mycloud-data_list_fields" "example" {
+  dataset = "example"
+  version = "example"
+}

@@ -1,0 +1,4 @@
+# Example: provider::search-api::search_users("<query>", 0)
+output "example" {
+  value = provider::search-api::search_users("<query>", 0)
+}

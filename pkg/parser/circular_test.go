@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -24,12 +23,13 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected circular ref #/components/schemas/Node, got %v", refs)
 	}
-	if len(diags) != 1 || diags[0].Severity != SeverityWarning {
-		t.Fatalf("expected one warning, got %v", diags)
+	// A recursive schema is valid OpenAPI, so the cycle is reported as Info.
+	if len(diags) != 1 || diags[0].Severity != SeverityInfo {
+		t.Fatalf("expected one info diagnostic, got %v", diags)
 	}
 
 	spec, convertDiags, err := ConvertV30(root)
@@ -73,7 +73,7 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	want := []string{"#/components/schemas/A", "#/components/schemas/B"}
 	for _, ref := range want {
 		if !slices.Contains(refs, ref) {
@@ -114,7 +114,7 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 0 {
 		t.Fatalf("expected no circular refs, got %v", refs)
 	}
@@ -157,7 +157,7 @@ definitions:
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	want := []string{"#/definitions/A", "#/definitions/B"}
 	for _, ref := range want {
 		if !slices.Contains(refs, ref) {
@@ -198,7 +198,7 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected circular ref #/components/schemas/Node, got %v", refs)
 	}
@@ -234,7 +234,7 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, _ := DetectCircularSchemaRefs(root)
+	refs, _ := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/A" {
 		t.Fatalf("expected circular ref #/components/schemas/A, got %v", refs)
 	}
@@ -264,7 +264,7 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected circular ref #/components/schemas/Node, got %v", refs)
 	}
@@ -299,7 +299,7 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected circular ref #/components/schemas/Node, got %v", refs)
 	}
@@ -332,7 +332,7 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	_, diags := DetectCircularSchemaRefs(root)
+	_, diags := detectCircularSchemaRefs(root)
 	if len(diags) != 1 {
 		t.Fatalf("expected one warning, got %v", diags)
 	}
@@ -374,7 +374,7 @@ components:
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected circular ref #/components/schemas/Node, got %v", refs)
 	}
@@ -418,7 +418,7 @@ components:
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected circular ref #/components/schemas/Node, got %v", refs)
 	}
@@ -432,43 +432,6 @@ components:
 	}
 	if !spec.Webhooks["newNode"].Post.RequestBody.Content["application/json"].Schema.Opaque {
 		t.Fatalf("expected webhook request body schema to be Opaque")
-	}
-}
-
-func TestDetectCircularSchemaRefsOpaqueRoundTrip(t *testing.T) {
-	data := []byte(`openapi: "3.0.3"
-components:
-  schemas:
-    Node:
-      type: object
-      properties:
-        next:
-          $ref: '#/components/schemas/Node'
-paths: {}
-`)
-	root, err := LoadFile("roundtrip.yaml", data)
-	if err != nil {
-		t.Fatalf("LoadFile: %v", err)
-	}
-
-	spec, _, err := ConvertV30(root)
-	if err != nil {
-		t.Fatalf("ConvertV30: %v", err)
-	}
-	if !spec.Components.Schemas["Node"].Properties["next"].Opaque {
-		t.Fatalf("expected Opaque before round-trip")
-	}
-
-	b, err := json.Marshal(spec)
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	var round Spec
-	if err := json.Unmarshal(b, &round); err != nil {
-		t.Fatalf("Unmarshal: %v", err)
-	}
-	if !round.Components.Schemas["Node"].Properties["next"].Opaque {
-		t.Fatalf("expected Opaque after JSON round-trip")
 	}
 }
 
@@ -488,7 +451,7 @@ definitions:
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/definitions/Node" {
 		t.Fatalf("expected circular ref #/definitions/Node, got %v", refs)
 	}
@@ -504,8 +467,8 @@ definitions:
 	if node == nil {
 		t.Fatalf("Node schema missing")
 	}
-	if !node.Opaque {
-		t.Fatalf("expected Node schema to be Opaque when additionalProperties is a circular $ref")
+	if ap, ok := node.AdditionalProperties.(*Schema); !ok || !ap.Opaque {
+		t.Fatalf("additionalProperties = %#v, want an Opaque reference schema", node.AdditionalProperties)
 	}
 }
 
@@ -525,7 +488,7 @@ paths: {}
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected circular ref #/components/schemas/Node, got %v", refs)
 	}
@@ -546,7 +509,7 @@ paths: {}
 }
 
 func TestMarkParameter_MarksCircularSchema(t *testing.T) {
-	circular := map[string]struct{}{"#/components/schemas/Pet": {}}
+	circular := matchPetRef
 	schema := &Schema{Ref: "#/components/schemas/Pet"}
 	p := &Parameter{Schema: schema}
 	markParameter(p, circular)
@@ -556,12 +519,21 @@ func TestMarkParameter_MarksCircularSchema(t *testing.T) {
 }
 
 func TestMarkParameter_Nil(t *testing.T) {
-	// Should not panic.
-	markParameter(nil, nil)
+	markParameter(nil, matchNothing(t))
+}
+
+// matchNothing returns a matcher that fails the test when it is asked about a
+// reference, for when there is nothing to mark.
+func matchNothing(t *testing.T) circularMatcher {
+	t.Helper()
+	return func(ref string, _ SourceLocation) bool {
+		t.Errorf("looked up %q", ref)
+		return false
+	}
 }
 
 func TestMarkHeader_MarksCircularSchema(t *testing.T) {
-	circular := map[string]struct{}{"#/components/schemas/Pet": {}}
+	circular := matchPetRef
 	schema := &Schema{Ref: "#/components/schemas/Pet"}
 	h := &Header{Schema: schema}
 	markHeader(h, circular)
@@ -571,7 +543,7 @@ func TestMarkHeader_MarksCircularSchema(t *testing.T) {
 }
 
 func TestMarkCallback_MarksCircularPathItems(t *testing.T) {
-	circular := map[string]struct{}{"#/components/schemas/Pet": {}}
+	circular := matchPetRef
 	schema := &Schema{Ref: "#/components/schemas/Pet"}
 	cb := Callback{
 		"newPet": &PathItem{
@@ -590,51 +562,46 @@ func TestMarkCallback_MarksCircularPathItems(t *testing.T) {
 	}
 }
 
-func TestDetectCircularSchemaRefsDepthLimit(t *testing.T) {
-	// Temporarily lower the recursion limit so we can exercise the
-	// depth-limit path with a small, hand-written fixture.
-	oldLimit := maxReachDepth
-	maxReachDepth = 5
-	defer func() { maxReachDepth = oldLimit }()
-
+// A cycle is found however long it is: the search follows references, not
+// document nesting, so it has no depth at which it could give up.
+func TestDetectCircularSchemaRefsLongCycle(t *testing.T) {
+	const length = 5000
 	var b strings.Builder
-	b.WriteString(`openapi: "3.0.3"
-paths: {}
-components:
-  schemas:
-`)
-	// A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7 -> A1 forms a cycle,
-	// but with maxReachDepth=5 the search is truncated before it closes.
-	for i := 1; i <= 7; i++ {
-		next := i + 1
-		if next > 7 {
-			next = 1
-		}
-		fmt.Fprintf(&b, "    A%d:\n      $ref: '#/components/schemas/A%d'\n", i, next)
+	b.WriteString("openapi: \"3.0.3\"\npaths: {}\ncomponents:\n  schemas:\n")
+	for i := range length {
+		fmt.Fprintf(&b, "    A%d:\n      $ref: '#/components/schemas/A%d'\n", i, (i+1)%length)
 	}
-
-	root, err := LoadFile("depth.yaml", []byte(b.String()))
+	root, err := LoadFile("cycle.yaml", []byte(b.String()))
 	if err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}
-
-	refs, diags := DetectCircularSchemaRefs(root)
-	if len(refs) != 0 {
-		t.Fatalf("expected no proven circular refs when search is truncated, got %v", refs)
-	}
-
-	var depthWarnings int
-	for _, d := range diags {
-		if d.Summary == "Schema reference search depth exceeded" {
-			depthWarnings++
-		}
-	}
-	if depthWarnings == 0 {
-		t.Fatalf("expected a depth-limit warning, got %v", diags)
+	refs, _ := detectCircularSchemaRefs(root)
+	if len(refs) != length {
+		t.Fatalf("got %d circular refs, want %d", len(refs), length)
 	}
 }
 
-// TestDetectCircularSchemaRefsNoSpuriousScalarWarning locks in the M-24 fix:
+// matchPetRef is a circularMatcher for references to the Pet component.
+func matchPetRef(ref string, _ SourceLocation) bool { return ref == petRef }
+
+// detectCircularSchemaRefs returns the sorted identities of the references
+// that close a schema cycle, with the diagnostics reported for them.
+func detectCircularSchemaRefs(root Node) ([]string, []Diagnostic) {
+	version := Version3_1
+	if m, ok := root.(*MapNode); ok && mapEntry(m, "swagger") != nil {
+		version = Version2_0
+	}
+	r := newRefResolver(root, version)
+	diags := r.findCircularRefs()
+	refs := make([]string, 0, len(r.circular))
+	for ref := range r.circular {
+		refs = append(refs, ref)
+	}
+	slices.Sort(refs)
+	return refs, diags
+}
+
+// TestDetectCircularSchemaRefsNoSpuriousScalarWarning locks in the fix:
 // a literal string scalar (an example value, a description, an enum entry)
 // whose text happens to equal a local schema pointer must NOT be reported as a
 // circular reference, even when the scalar sits inside the referenced schema's
@@ -658,7 +625,7 @@ components:
 		t.Fatalf("LoadFile: %v", err)
 	}
 
-	refs, diags := DetectCircularSchemaRefs(root)
+	refs, diags := detectCircularSchemaRefs(root)
 	// The only genuine cycle is the $ref under properties.next.
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected only #/components/schemas/Node to be circular, got %v", refs)
@@ -672,7 +639,7 @@ components:
 
 // TestDetectCircularSchemaRefsBareRefInSequence confirms a bare schema-pointer
 // string inside a schema-bearing sequence (allOf) is still detected as a ref
-// after the M-24 narrowing (sequence items inherit their enclosing key).
+// after the narrowing (sequence items inherit their enclosing key).
 func TestDetectCircularSchemaRefsBareRefInSequence(t *testing.T) {
 	data := []byte(`openapi: "3.0.3"
 paths: {}
@@ -687,7 +654,7 @@ components:
 	if err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}
-	refs, _ := DetectCircularSchemaRefs(root)
+	refs, _ := detectCircularSchemaRefs(root)
 	if len(refs) != 1 || refs[0] != "#/components/schemas/Node" {
 		t.Fatalf("expected #/components/schemas/Node circular via bare allOf ref, got %v", refs)
 	}

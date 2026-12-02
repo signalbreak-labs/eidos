@@ -313,7 +313,7 @@ func TestWriteHCLCollectionAttribute_SetObjectAssignment(t *testing.T) {
 // TestWriteHCLCollectionAttribute_ListObjectAssignment verifies that a list
 // collection whose element schema has attributes renders as a list-of-objects
 // assignment literal (ListNestedAttribute), not repeated block syntax. This is
-// the H-4 regression.
+// the regression.
 func TestWriteHCLCollectionAttribute_ListObjectAssignment(t *testing.T) {
 	r := ir.ResourceIR{
 		Name:     "pet",
@@ -346,7 +346,7 @@ func TestWriteHCLCollectionAttribute_ListObjectAssignment(t *testing.T) {
 		t.Errorf("list of objects assignment literal should close with }]\n%s", got)
 	}
 	if strings.Contains(got, "owners {") {
-		t.Errorf("list of objects must not use block syntax (H-4)\n%s", got)
+		t.Errorf("list of objects must not use block syntax\n%s", got)
 	}
 }
 
@@ -387,7 +387,7 @@ func TestWriteHCLCollectionAttribute_MapKeyFromName(t *testing.T) {
 // (DynamicUnionElement), so the collection degrades to a DynamicAttribute and
 // the example writer emits a populated placeholder matching the collection shape
 // (a list/set literal or a map literal with a single "example" element) rather
-// than a bare null. This is the H-5 regression: previously
+// than a bare null. This is the regression: previously
 // writeHCLCollectionAttribute panicked for `array` with `items: {oneOf: ...}`,
 // and the ExampleFiles call path had no recover, crashing the whole CLI run.
 func TestWriteHCLCollectionAttribute_UnionElementGraceful(t *testing.T) {
@@ -598,7 +598,7 @@ func TestWriteHCLAttributeValue_DynamicCollection(t *testing.T) {
 					},
 				},
 			},
-			want:   `["example"]`,
+			want:   `[["example"]]`,
 			single: true,
 		},
 		{
@@ -614,7 +614,7 @@ func TestWriteHCLAttributeValue_DynamicCollection(t *testing.T) {
 					},
 				},
 			},
-			want:   `{ "key" = "example" }`,
+			want:   `{ "key" = ["example"] }`,
 			single: true,
 		},
 		{

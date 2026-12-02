@@ -1,10 +1,9 @@
 package transformer
 
 import (
-	"fmt"
-	"sort"
+	"reflect"
+	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
@@ -25,130 +24,29 @@ type EphemeralResourceIR struct {
 	CloseMapping    *Operation        `json:"close_mapping,omitempty"`
 	HasRenew        bool              `json:"has_renew,omitempty"`
 	HasClose        bool              `json:"has_close,omitempty"`
-	Tags            []string          `json:"tags,omitempty"`
 	SourceOperation string            `json:"source_operation,omitempty"`
-}
-
-// InferEphemeralResources identifies OpenAPI operations that should be exposed
-// as Terraform ephemeral resources. Candidates are operations whose response
-// contains writeOnly data, whose response uses the password format, or whose
-// path/operationId strongly suggests a credential or token endpoint. The
-// returned resources are sorted deterministically by name.
-//
-// To avoid duplicating other inferred constructs (M-38):
-//   - A GET is never an ephemeral open. A GET returning data is a data source
-//     (collection) or a managed-resource Read (instance), not an ephemeral
-//     resource, which is opened by a mutating operation.
-//   - A POST that is a managed-resource Create (the collection has a paired
-//     instance subpath) is skipped, mirroring InferActions, so it is not
-//     emitted as both a managed resource and an ephemeral resource.
-//
-// Deprecated: unreachable from production. The live pipeline classifies
-// operations in pkg/api (classifyOperation) and builds ephemeral IR there;
-// this function is retained only for its test coverage and must not be
-// extended (M-7). See AUDIT.md.
-func InferEphemeralResources(pathOps map[string]map[HTTPMethod]Operation) []EphemeralResourceIR {
-	allPaths := make(map[string]struct{}, len(pathOps))
-	for path := range pathOps {
-		allPaths[path] = struct{}{}
-	}
-
-	var resources []EphemeralResourceIR
-	for _, path := range sortedKeys(pathOps) {
-		ops := pathOps[path]
-		for _, op := range ops {
-			if op.Method == MethodGet {
-				continue
-			}
-			if op.Method == MethodPost && isCRUDCreate(path, allPaths) {
-				continue
-			}
-			if isInstancePath(path) {
-				// Mutating operations on an instance path (PUT/PATCH/DELETE) are a
-				// managed-resource Update/Delete, not an ephemeral open. The open is
-				// a collection/singleton-level operation (M-38).
-				continue
-			}
-			if !isEphemeralCandidate(op, path) {
-				continue
-			}
-			resources = append(resources, inferEphemeralResource(op, path, pathOps))
-		}
-	}
-
-	sort.SliceStable(resources, func(i, j int) bool {
-		return resources[i].Name < resources[j].Name
-	})
-	resources = dedupByName(resources, func(e EphemeralResourceIR) string { return e.Name }, nil)
-	return resources
 }
 
 var lifecycleSuffixes = []string{"renew", "close", "revoke", "refresh", "rotate"}
 
-func isEphemeralCandidate(op Operation, path string) bool {
-	if isLifecycleSubpath(path) {
-		return false
-	}
+// expiryWords are the words of a property name that say when something ends.
+var expiryWords = []string{"expires", "expiry", "expiration", "expire", "ttl", "lease"}
 
-	if op.ResponseBody && op.ResponseSchema != nil {
-		if schemaContainsWriteOnly(op.ResponseSchema) {
+// HasSecretOrExpiry reports whether an object has a property that holds a
+// secret or says when the object expires.
+func HasSecretOrExpiry(object *SchemaSpec) bool {
+	for name, prop := range object.Properties {
+		snake := ToSnakeCase(name)
+		if strings.EqualFold(prop.Type, "string") && looksSensitive(snake, ir.SchemaIR{Type: ir.TypeString, Format: prop.Format}) {
 			return true
 		}
-		if schemaHasFormat(op.ResponseSchema, "password") {
-			return true
-		}
-	}
-
-	cues := []string{"token", "credential", "credentials", "session", "password", "secret"}
-	for _, cue := range cues {
-		if cueMatches(path, cue) || cueMatches(op.OperationID, cue) {
-			return true
+		for _, word := range strings.Split(snake, "_") {
+			if slices.Contains(expiryWords, word) {
+				return true
+			}
 		}
 	}
 	return false
-}
-
-// cueMatches reports whether any identifier token in s matches the cue. Tokens
-// are split on non-alphanumeric boundaries and camelCase (lower→upper)
-// transitions, and a simple plural (cue+"s") is also accepted, so "token"
-// matches "createToken" and "/tokens" but not "/tokenizers", and "password"
-// matches "/passwords" but not "/passwordless-policy" (L-94).
-func cueMatches(s, cue string) bool {
-	for _, tok := range identTokens(s) {
-		if tok == cue || tok == cue+"s" {
-			return true
-		}
-	}
-	return false
-}
-
-// identTokens splits s into lowercased identifier tokens on non-alphanumeric
-// boundaries and camelCase (lower→upper) transitions: "createToken" yields
-// ["create", "token"], "passwordless-policy" yields ["passwordless", "policy"].
-func identTokens(s string) []string {
-	var tokens []string
-	var b strings.Builder
-	runes := []rune(s)
-	for i, r := range runes {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			if b.Len() > 0 {
-				tokens = append(tokens, strings.ToLower(b.String()))
-				b.Reset()
-			}
-			continue
-		}
-		if i > 0 && unicode.IsLower(runes[i-1]) && unicode.IsUpper(r) {
-			if b.Len() > 0 {
-				tokens = append(tokens, strings.ToLower(b.String()))
-				b.Reset()
-			}
-		}
-		b.WriteRune(r)
-	}
-	if b.Len() > 0 {
-		tokens = append(tokens, strings.ToLower(b.String()))
-	}
-	return tokens
 }
 
 // IsLifecycleSubpath reports whether path ends in an ephemeral lifecycle
@@ -173,166 +71,22 @@ func isLifecycleSubpath(path string) bool {
 	return false
 }
 
-// isInstancePath reports whether path ends in a templated (param) segment, e.g.
-// /pets/{petId}. Such paths address a single managed-resource instance; their
-// mutating operations are CRUD Update/Delete, not ephemeral opens.
-func isInstancePath(path string) bool {
-	segs := parsePath(path)
-	if len(segs) == 0 {
-		return false
-	}
-	return segs[len(segs)-1].IsParam
-}
-
-func schemaContainsWriteOnly(spec *SchemaSpec) bool {
-	return schemaContainsWriteOnlyDepth(spec, 0)
-}
-
-func schemaContainsWriteOnlyDepth(spec *SchemaSpec, depth int) bool {
-	if spec == nil {
-		return false
-	}
-	if spec.WriteOnly {
-		return true
-	}
-	// Depth backstop against unbounded recursion on a deeply-nested or cyclic
-	// schema spec (M-41). The parser marks $ref cycles as Opaque, which
-	// schemaSpecFromParser honors by stopping descent, so cycles do not reach
-	// here; this cap guards the remaining deep-nesting path.
-	if depth >= maxSchemaDepth {
-		return false
-	}
-	for _, prop := range spec.Properties {
-		if schemaContainsWriteOnlyDepth(&prop, depth+1) {
-			return true
-		}
-	}
-	if spec.Items != nil && schemaContainsWriteOnlyDepth(spec.Items, depth+1) {
-		return true
-	}
-	if spec.AdditionalProperties != nil && schemaContainsWriteOnlyDepth(spec.AdditionalProperties, depth+1) {
-		return true
-	}
-	return false
-}
-
-func schemaHasFormat(spec *SchemaSpec, format string) bool {
-	return schemaHasFormatDepth(spec, format, 0)
-}
-
-func schemaHasFormatDepth(spec *SchemaSpec, format string, depth int) bool {
-	if spec == nil {
-		return false
-	}
-	if strings.EqualFold(spec.Format, format) {
-		return true
-	}
-	if depth >= maxSchemaDepth {
-		return false
-	}
-	for _, prop := range spec.Properties {
-		if schemaHasFormatDepth(&prop, format, depth+1) {
-			return true
-		}
-	}
-	if spec.Items != nil && schemaHasFormatDepth(spec.Items, format, depth+1) {
-		return true
-	}
-	if spec.AdditionalProperties != nil && schemaHasFormatDepth(spec.AdditionalProperties, format, depth+1) {
-		return true
-	}
-	return false
-}
-
-func inferEphemeralResource(op Operation, path string, pathOps map[string]map[HTTPMethod]Operation) EphemeralResourceIR {
-	name := ephemeralName(op, path)
-	er := EphemeralResourceIR{
-		Name:            name,
-		FullName:        toHumanName(name),
-		TypeName:        name,
-		Description:     op.OperationID,
-		ConfigSchema:    ObjectSchemaFromOperation(op),
-		ResultSchema:    ResultSchemaFromResponse(op.ResponseSchema),
-		OpenMapping:     op,
-		SourceOperation: op.OperationID,
-	}
-
-	if renew, ok := pathOps[path+"/renew"][MethodPost]; ok {
-		er.RenewMapping = &renew
-		er.HasRenew = true
-	}
-	if closeOps, ok := pathOps[path+"/close"]; ok {
-		if del, ok2 := closeOps[MethodDelete]; ok2 {
-			er.CloseMapping = &del
-			er.HasClose = true
-		}
-	}
-	if !er.HasClose {
-		if revokeOps, ok := pathOps[path+"/revoke"]; ok {
-			if del, ok2 := revokeOps[MethodDelete]; ok2 {
-				er.CloseMapping = &del
-				er.HasClose = true
-			}
-		}
-	}
-
-	return er
-}
-
-func ephemeralName(op Operation, path string) string {
-	if op.OperationID != "" {
-		return ToSnakeCase(op.OperationID)
-	}
-	segs := parsePath(path)
-	for i := len(segs) - 1; i >= 0; i-- {
-		if !segs[i].IsParam {
-			return segs[i].Value
-		}
-	}
-	return "ephemeral"
-}
-
-// ResultSchemaFromResponse builds the computed (output) schema for an
-// ephemeral resource from the Open operation's response schema. An object
-// response contributes one Computed attribute per property (write-only or
-// password-format properties are Sensitive); a non-object response contributes
-// a single Computed `result` attribute.
-func ResultSchemaFromResponse(spec *SchemaSpec) ir.ObjectSchemaIR {
-	return ResultSchemaFromResponseWithDiagnostics(spec, nil)
-}
-
-// ResultSchemaFromResponseWithDiagnostics is ResultSchemaFromResponse that
-// appends fail-loud diagnostics to diags (a nil diags is allowed and simply
-// suppresses emission). It emits a Warning when two distinct response properties
-// sanitize to the same Terraform attribute name (e.g. "fooBar" and "foo_bar"),
-// dropping the later property so the schema never carries duplicate attributes
-// (H-3).
+// ResultSchemaFromResponseWithDiagnostics returns the output attributes of an
+// ephemeral resource: the properties of the response, or one attribute named
+// "result" for a response that has none, such as a string or a list. It appends
+// fail-loud diagnostics to diags (a nil diags is allowed and simply suppresses
+// emission). It emits a Warning when two distinct response properties
+// sanitize to the same Terraform attribute name (e.g. "fooBar" and "foo_bar")
+// and one of them gets another one.
 func ResultSchemaFromResponseWithDiagnostics(spec *SchemaSpec, diags *diagnostics.Diagnostics) ir.ObjectSchemaIR {
 	if spec == nil {
 		return ir.ObjectSchemaIR{}
 	}
-	switch strings.ToLower(strings.TrimSpace(spec.Type)) {
-	case "object":
-		names := make([]string, 0, len(spec.Properties))
-		for name := range spec.Properties {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		attrs := make([]ir.AttributeIR, 0, len(names))
-		seen := make(map[string]string, len(names))
-		for _, name := range names {
-			snake := SanitizeAttributeName(name)
-			if prev, dup := seen[snake]; dup {
-				if diags != nil {
-					*diags = diags.Append(diagnostics.Diagnostic{
-						Severity: diagnostics.Warning,
-						Summary:  "duplicate attribute after name normalization",
-						Detail:   fmt.Sprintf("properties %q and %q both normalize to %q; dropping %q", prev, name, snake, name),
-					})
-				}
-				continue
-			}
-			seen[snake] = name
+	if len(spec.Properties) > 0 {
+		attrs := make([]ir.AttributeIR, 0, len(spec.Properties))
+		names := modelAttributeNames(spec.Properties)
+		warnRenames(diags, "properties of an ephemeral result", names)
+		for _, name := range sortedKeys(spec.Properties) {
 			prop := spec.Properties[name]
 			schema := schemaIRFromSpec(prop)
 			// The request-body mapper produces Required/Optional nested
@@ -343,26 +97,26 @@ func ResultSchemaFromResponseWithDiagnostics(spec *SchemaSpec, diags *diagnostic
 			if prop.WriteOnly || strings.EqualFold(prop.Format, "password") {
 				schema.Sensitive = true
 			}
-			attrs = append(attrs, ir.AttributeIR{
-				Name:        snake,
-				Schema:      schema,
-				Description: prop.Description,
-				Computed:    true,
-				Sensitive:   schema.Sensitive,
-			})
+			attr := propertyAttribute(names[name], name, prop, schema)
+			attr.ForceNew, attr.Computed = false, true
+			attr.Sensitive = attr.Sensitive || schema.Sensitive
+			attrs = append(attrs, attr)
 		}
 		return ir.ObjectSchemaIR{Attributes: attrs}
-	default:
-		schema := schemaIRFromSpec(*spec)
-		markResultSchemaComputed(&schema)
-		return ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{{
-				Name:        "result",
-				Schema:      schema,
-				Description: spec.Description,
-				Computed:    true,
-			}},
-		}
+	}
+	schema := schemaIRFromSpec(*spec)
+	markResultSchemaComputed(&schema)
+	return ir.ObjectSchemaIR{
+		Attributes: []ir.AttributeIR{{
+			Name:        "result",
+			Schema:      schema,
+			Description: spec.Description,
+			Computed:    true,
+			// When this is all that a credential endpoint returns, it is the
+			// credential.
+			Sensitive: true,
+			WholeBody: true,
+		}},
 	}
 }
 
@@ -381,4 +135,70 @@ func markResultSchemaComputed(s *ir.SchemaIR) {
 	if s.Collection != nil {
 		markResultSchemaComputed(&s.Collection.ElementType)
 	}
+}
+
+// SeparateResults returns the attributes of the configuration and of the result
+// of an ephemeral resource, which share one schema, so that attributes of both
+// with the same name have the same type. Where they have not, such as for the
+// key of an object and that object itself, the result gets an attribute of its
+// own. conflicts holds the names of the latter by those of the former.
+func SeparateResults(config, result []ir.AttributeIR) (separateConfig, separateResult []ir.AttributeIR, conflicts map[string]string) {
+	used := nameSet{"": false}
+	indexes := make(map[string]int, len(config))
+	for i, attr := range config {
+		indexes[attr.Name] = i
+		used.add(attr.Name)
+	}
+	for _, attr := range result {
+		used.add(attr.Name)
+	}
+	separateConfig, separateResult = slices.Clone(config), slices.Clone(result)
+	conflicts = make(map[string]string)
+	for i, attr := range separateResult {
+		j, ok := indexes[attr.Name]
+		if !ok || sameShape(separateConfig[j].Schema, attr.Schema) {
+			continue
+		}
+		name := used.unused(attr.Name + "_response")
+		conflicts[attr.Name] = name
+		separateConfig[j].WireDirection = ir.WireRequest
+		separateResult[i].WireDirection = ir.WireResponse
+		if separateResult[i].WireName == "" {
+			separateResult[i].WireName = attr.Name
+		}
+		separateResult[i].Name = name
+	}
+	return separateConfig, separateResult, conflicts
+}
+
+// sameUnion reports whether a and b have the same alternatives, at all levels.
+func sameUnion(a, b ir.UnionType) bool {
+	sameVariant := func(v, w ir.SchemaIR) bool { return v.Name == w.Name && sameShape(v, w) }
+	variantsA, variantsB := a.Variants, b.Variants
+	a.Variants, b.Variants = nil, nil
+	return reflect.DeepEqual(a, b) && slices.EqualFunc(variantsA, variantsB, sameVariant)
+}
+
+// sameShape reports whether a and b are the same type, at all levels.
+func sameShape(a, b ir.SchemaIR) bool {
+	if a.Type != b.Type || (a.Collection == nil) != (b.Collection == nil) || (a.Union == nil) != (b.Union == nil) ||
+		a.VariantUnion != b.VariantUnion || len(a.Attributes) != len(b.Attributes) || len(a.Blocks) != len(b.Blocks) {
+		return false
+	}
+	if a.Collection != nil && (a.Collection.Kind != b.Collection.Kind || !sameShape(a.Collection.ElementType, b.Collection.ElementType)) {
+		return false
+	}
+	if a.Union != nil && !sameUnion(*a.Union, *b.Union) {
+		return false
+	}
+	attrs := make(map[string]ir.SchemaIR, len(a.Attributes))
+	for _, attr := range a.Attributes {
+		attrs[attr.Name] = attr.Schema
+	}
+	for _, attr := range b.Attributes {
+		if schema, ok := attrs[attr.Name]; !ok || !sameShape(schema, attr.Schema) {
+			return false
+		}
+	}
+	return len(a.Blocks) == 0 || reflect.DeepEqual(a.Blocks, b.Blocks)
 }

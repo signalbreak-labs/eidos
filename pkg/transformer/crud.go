@@ -32,9 +32,15 @@ const (
 // CRUD and ID inference are retained; richer request/response metadata is left
 // to later transformation stages.
 type Operation struct {
-	Method        HTTPMethod
-	Path          string
-	OperationID   string
+	Method      HTTPMethod
+	Path        string
+	OperationID string
+	// Summary and Description are the operation's OpenAPI summary and
+	// description, carried so constructs derived from the operation after
+	// grouping (e.g. a generate_datasource data source built from a resource's
+	// read) can document themselves from it.
+	Summary       string
+	Description   string
 	Parameters    []Parameter
 	RequestBody   bool
 	ResponseBody  bool
@@ -45,7 +51,7 @@ type Operation struct {
 	// (application/json preferred, else the first schema-bearing media type
 	// lexicographically) from the request body's content map. Empty for bodiless
 	// operations. Carried onto OperationMappingIR.MediaType so the generator emits
-	// the matching body encoding (A2).
+	// the matching body encoding.
 	RequestMediaType string
 	ResponseSchema   *SchemaSpec
 	// ResponseEnvelope is the property name of a {data: ...} response envelope
@@ -55,6 +61,10 @@ type Operation struct {
 	// response body before applying it to the model, so the schema and the
 	// response stay consistent after the envelope is flattened.
 	ResponseEnvelope string
+	// EnvelopedResponseSchema is the response schema before ResponseEnvelope was
+	// unwrapped, or nil when there was no envelope. Pagination detection looks
+	// in it for the metadata next to the payload.
+	EnvelopedResponseSchema *SchemaSpec
 	// ResponseHeaders holds response header names used for pagination/style detection.
 	// It is populated from the successful response's headers by OperationsFromSpec.
 	ResponseHeaders []string
@@ -75,20 +85,31 @@ type Parameter struct {
 	Required    bool
 	// Deprecated records the OpenAPI `deprecated: true` flag so the attributes
 	// derived from the parameter (data source and list-resource config inputs)
-	// can carry a deprecation message (M-10).
+	// can carry a deprecation message.
 	Deprecated bool
-	Type       string
+	// Schema is the schema of the parameter, with all references resolved. It
+	// is nil if there is none, and for parameters that were not converted from
+	// a specification.
+	Schema *SchemaSpec
+	// Type is the type of Schema.
+	Type string
 	// ItemsType is the scalar element type when Type is "array" (the `items`
 	// type of an array parameter); empty for non-array parameters. Used to model
 	// an array query parameter as a List of the element primitive so the
 	// generator serializes one repeated query value per element.
 	ItemsType string
+	// Default is the default value the parameter's schema declares, or nil.
+	Default any
+	// Fixed is set when the schema has a const, a default or an enum. A path
+	// parameter that no attribute supplies then has a value all the same.
+	Fixed bool
 	// Style is the OpenAPI 3.x serialization style of the parameter (e.g.
 	// "form", "spaceDelimited", "pipeDelimited"); the v2 parser converts
-	// collectionFormat to style. Empty means the default ("form" for query). The
-	// array-query-parameter modeling serializes repeated values (form +
-	// explode: true); a non-form style is lossy and surfaced with a fail-loud
-	// warning rather than dropped silently.
+	// collectionFormat to style. Empty means the default ("form" for query).
+	// Together with explode it decides how an array query parameter is sent
+	// (parser.QueryArraySeparator); a style that does not say how is surfaced
+	// with a fail-loud warning. For an object query parameter it is the result
+	// of parser.QueryObjectStyle.
 	Style string
 }
 
@@ -107,8 +128,13 @@ const (
 type IDInfo struct {
 	Kind           IDKind
 	ParameterNames []string
-	// AttributeName is the Terraform-style snake_case name of the id attribute
-	// for simple IDs (e.g. "pet_id").
+	// OwnParameters are the parameters at the end of the path, which identify
+	// the instance itself. The others identify what contains it. It is empty
+	// for an object that exists once per parent (/buckets/{bucket}/policy).
+	OwnParameters []string
+	// AttributeName is the Terraform-style snake_case name of the attribute for
+	// the one parameter that identifies the instance (e.g. "pet_id"). It is
+	// empty when several do.
 	AttributeName string
 	// ImportFormat is a printf-style format used to parse composite import IDs.
 	// For a simple ID it is "%s"; for two parameters it is "%s:%s", etc.
@@ -132,6 +158,12 @@ type ResourceCRUD struct {
 	ID             IDInfo
 }
 
+// Complete reports whether the group has the operations a managed resource
+// cannot do without.
+func (r ResourceCRUD) Complete() bool {
+	return r.Create != nil && r.Read != nil && r.Delete != nil
+}
+
 // pathSegment is a single path component, either a static literal or a
 // templated path parameter.
 type pathSegment struct {
@@ -143,111 +175,64 @@ type pathSegment struct {
 // static and parameter segments.
 type pathKey string
 
-var pathParamRe = regexp.MustCompile(`^\{([^}:]+)(?::[^}]*)?\}$`)
+var (
+	pathParamRe   = regexp.MustCompile(`^\{([^}:]+)(?::[^}]*)?\}$`)
+	placeholderRe = regexp.MustCompile(`\{([^{}:]+)(?::[^{}]*)?\}`)
+	// formatSuffixRe matches a response format at the end of a path
+	// ("/calls/{sid}.json", "/calls.{format}"). It says nothing about which
+	// object the path addresses.
+	formatSuffixRe = regexp.MustCompile(`(?i)\.(?:json|xml|ya?ml|csv|html?|txt|\{[^{}]+\})$`)
+)
 
-// InferResourceCRUD analyzes a normalized set of OpenAPI paths and operations
-// and infers Terraform managed resources with their CRUD mappings.
+// InferResourceCRUDWithDiagnostics groups the operations by the collection
+// their paths belong to and finds the CRUD operations of each group. Whether a
+// group is a managed resource (ResourceCRUD.Complete) depends only on which
+// operations exist, never on the words in their paths or operationIds.
 //
 // When usePutAsCreate is true (the default for auto-generated providers), a
-// CRUD group whose collection path has no POST but whose instance path has a
-// PUT (plus GET/DELETE) uses that PUT as the resource's Create mapping — an
-// upsert. The same PUT remains the Update mapping; Create and Update both issue
-// the upsert, which is correct. Collection POST still wins when present. This
-// surfaces an upsert-capable resource that would otherwise stay permanently
-// scaffolded; the handler emits an Info diagnostic when it fires so the
-// inference is never silent (AGENTS.md "fail loud, never silently").
+// group whose collection path has no POST, but whose instance path has a PUT,
+// uses that PUT as its Create: an upsert. The same PUT remains the Update. A
+// path that has GET, PUT and DELETE without being part of a collection
+// (/buckets/{bucket}/policy) is such a group on its own.
 //
-// The returned resources are sorted deterministically by resource name.
-func InferResourceCRUD(pathOps map[string]map[HTTPMethod]Operation, usePutAsCreate bool) []ResourceCRUD {
-	return InferResourceCRUDWithDiagnostics(pathOps, usePutAsCreate, nil)
-}
-
-// InferResourceCRUDWithDiagnostics is InferResourceCRUD with a diagnostics
-// channel. When diags is non-nil, a same-named group that dedupCRUDByName
-// renames to resolve the collision surfaces an Info naming both collection
-// paths and the new name, so a resource whose type name changed is never a
-// silent surprise (AGENTS.md "fail loud, never silently").
+// Two groups never have the same name: dedupCRUDByName renames one, and
+// reports it when both are managed resources. The groups are sorted by name.
 func InferResourceCRUDWithDiagnostics(pathOps map[string]map[HTTPMethod]Operation, usePutAsCreate bool, diags *diagnostics.Diagnostics) []ResourceCRUD {
-	parsed := make(map[string][]pathSegment, len(pathOps))
-	prefixKeys := make(map[string]pathKey, len(pathOps))
-	pathKeys := make(map[string]pathKey, len(pathOps))
-
-	// Iterate paths in sorted order so the grouping and instance-path selection
-	// are deterministic regardless of map iteration seed (M-39).
+	// Paths are visited in sorted order, so each group's paths are sorted too.
+	groups := make(map[string][]string)
 	for _, path := range sortedKeys(pathOps) {
-		segs := parsePath(path)
-		parsed[path] = segs
-		pathKeys[path] = keyForSegments(segs)
-		prefixKeys[path] = keyForSegments(prefixSegments(segs))
+		key := string(keyForSegments(prefixSegments(parsePath(path))))
+		groups[key] = append(groups[key], path)
+	}
+	var complete, partial []ResourceCRUD
+	for _, key := range sortedKeys(groups) {
+		group := buildResourceCRUD(pathKey(key), groups[key], pathOps, usePutAsCreate, diags)
+		if group.Complete() {
+			complete = append(complete, group)
+		} else {
+			partial = append(partial, group)
+		}
 	}
 
-	groups := make(map[pathKey][]string)
-	for _, path := range sortedKeys(pathOps) {
-		groups[prefixKeys[path]] = append(groups[prefixKeys[path]], path)
+	// Only complete groups become resources, so they choose their names first
+	// and only their renames are worth reporting.
+	byName := func(groups []ResourceCRUD) {
+		sort.SliceStable(groups, func(i, j int) bool { return groups[i].Name < groups[j].Name })
 	}
-
-	resources := make([]ResourceCRUD, 0, len(groups))
-	groupKeys := make([]pathKey, 0, len(groups))
-	for pk := range groups {
-		groupKeys = append(groupKeys, pk)
-	}
-	sort.Slice(groupKeys, func(i, j int) bool { return groupKeys[i] < groupKeys[j] })
-	for _, pk := range groupKeys {
-		paths := groups[pk]
-		resources = append(resources, buildResourceCRUD(pk, paths, pathOps, parsed, pathKeys, usePutAsCreate))
-	}
-
-	// Stable sort over already-deterministic input yields fully deterministic
-	// output, and dedupCRUDByName resolves same-named resources (e.g. /v1/pets
-	// and /v2/pets) so they cannot collide downstream (M-39). When two groups
-	// share a name, the one with the more complete CRUD keeps it — otherwise a
-	// degenerate same-named sub-path group (e.g. RBAC /access-control/.../teams)
-	// could shadow a full-CRUD group (e.g. /teams) and push it into a rename
-	// (G7). The loser is renamed with parent-segment qualification, not
-	// dropped.
-	sort.SliceStable(resources, func(i, j int) bool {
-		return resources[i].Name < resources[j].Name
-	})
-	resources = dedupCRUDByName(resources, diags)
-	// Renames reorder names, so re-sort to keep the "sorted by resource name"
-	// contract for callers.
-	sort.SliceStable(resources, func(i, j int) bool {
-		return resources[i].Name < resources[j].Name
-	})
-	return resources
+	byName(complete)
+	byName(partial)
+	taken := make(map[string]bool, len(groups))
+	out := dedupCRUDByName(complete, taken, diags)
+	out = append(out, dedupCRUDByName(partial, taken, nil)...)
+	byName(out)
+	return out
 }
 
-// HasFullCRUD reports whether the operation at (path, method) belongs to a
-// complete CRUD group (Create + Read + Delete). Operations that are not part of
-// a full CRUD group are reclassified as actions by the API layer: a scaffolded
-// resource with an empty model is worse than a wired action, and a resource
-// without a Delete cannot be destroyed by Terraform.
-//
-// Deprecated: unreachable from production. The live pipeline applies the
-// groupIsResource overlay in pkg/api (classifyOperation) instead of this
-// structural check; this function is retained only for its test coverage and
-// must not be extended (M-7). See AUDIT.md.
-func HasFullCRUD(path string, method HTTPMethod, pathOps map[string]map[HTTPMethod]Operation) bool {
-	for _, g := range InferResourceCRUD(pathOps, true) {
-		if g.Create == nil || g.Read == nil || g.Delete == nil {
-			continue
-		}
-		if groupHasOperation(g, path, method) {
-			return true
-		}
-	}
-	return false
-}
-
-// groupHasOperation reports whether the CRUD group contains the given
-// operation, comparing both path and method.
-func groupHasOperation(g ResourceCRUD, path string, method HTTPMethod) bool {
-	for _, op := range []*Operation{g.Create, g.Read, g.Update, g.Delete} {
-		if op != nil && op.Path == path && op.Method == method {
-			return true
-		}
-	}
-	return false
+// PathShape returns path without the names of its parameters and without a
+// response format, because neither decides which object a path addresses:
+// "/users/{id}/keys.json" becomes "/users/{}/keys".
+func PathShape(path string) string {
+	return string(keyForSegments(parsePath(path)))
 }
 
 // crudCompleteness returns a count of the CRUD operations a group actually
@@ -263,53 +248,37 @@ func crudCompleteness(r ResourceCRUD) int {
 	return n
 }
 
-// dedupCRUDByName resolves name collisions between CRUD groups. The group with
-// the higher CRUD-completeness score keeps the colliding name (stable for
-// ties, so the lexicographically first collection path wins — a degenerate
-// same-named sub-path group cannot shadow a full-CRUD group, G7). Every other
-// same-named group is renamed with parent-segment qualification derived from
-// its collection path (e.g. /apps/icap/profiles → "icap_profile") instead of
-// being dropped: a drop removes an entire API area's managed-resource
-// lifecycle from the generated provider (114 dropped CRUD groups in the
-// gigavuecore audit, §3.3), which no diagnostic can repair. Renames escalate
-// to more path segments, then to the full snake-cased path, until the name is
-// unique; each rename surfaces an Info diagnostic so the chosen type name is
-// never a surprise.
-func dedupCRUDByName(items []ResourceCRUD, diags *diagnostics.Diagnostics) []ResourceCRUD {
-	if len(items) == 0 {
-		return items
-	}
-	taken := make(map[string]bool, len(items))
-	for _, it := range items {
-		taken[it.Name] = true
-	}
-	out := make([]ResourceCRUD, 0, len(items))
-	seen := make(map[string]int, len(items))
-	for _, it := range items {
-		score := crudCompleteness(it)
-		if prev, ok := seen[it.Name]; ok {
-			if crudCompleteness(out[prev]) >= score {
-				// The earlier, equally-or-more-complete group keeps the name;
-				// the later same-named group is renamed.
-				renamed := it
-				renameCRUDGroup(&renamed, taken, diags, out[prev].CollectionPath)
-				seen[renamed.Name] = len(out)
-				out = append(out, renamed)
-				continue
-			}
-			// The later group is more complete; it keeps the name and the
-			// earlier entry is renamed (mirrors the old replacement rule).
-			earlier := out[prev]
-			renameCRUDGroup(&earlier, taken, diags, it.CollectionPath)
-			out[prev] = it
-			seen[earlier.Name] = len(out)
-			out = append(out, earlier)
+// dedupCRUDByName resolves name collisions between CRUD groups, which are
+// sorted by name. The group with the most operations keeps the colliding name
+// (the first one on ties), unless it is taken already. Every other group is
+// renamed with parent-segment qualification derived from its collection path
+// (e.g. /apps/icap/profiles → "icap_profile") instead of being dropped: a drop
+// removes an entire API area's managed-resource lifecycle from the generated
+// provider, which no diagnostic can repair. Renames escalate to more path
+// segments, then to the full snake-cased path, until the name is unique; each
+// rename surfaces an Info diagnostic so the chosen type name is never a
+// surprise. The names in use are added to taken.
+func dedupCRUDByName(items []ResourceCRUD, taken map[string]bool, diags *diagnostics.Diagnostics) []ResourceCRUD {
+	keepers := make(map[string]int, len(items))
+	for i, it := range items {
+		if taken[it.Name] {
 			continue
 		}
-		seen[it.Name] = len(out)
-		out = append(out, it)
+		if k, ok := keepers[it.Name]; !ok || crudCompleteness(it) > crudCompleteness(items[k]) {
+			keepers[it.Name] = i
+		}
 	}
-	return out
+	for name := range keepers {
+		taken[name] = true
+	}
+	for i := range items {
+		if keeper, ok := keepers[items[i].Name]; !ok {
+			renameCRUDGroup(&items[i], taken, nil, "")
+		} else if keeper != i {
+			renameCRUDGroup(&items[i], taken, diags, items[keeper].CollectionPath)
+		}
+	}
+	return items
 }
 
 // renameCRUDGroup renames a CRUD group that lost a name collision to the first
@@ -346,7 +315,7 @@ func qualifiedCRUDName(path, base string, taken map[string]bool) string {
 	var static []string
 	for _, s := range segs {
 		if !s.IsParam {
-			static = append(static, s.Value)
+			static = append(static, ToSnakeCase(s.Value))
 		}
 	}
 	for k := 2; k <= len(static); k++ {
@@ -361,100 +330,209 @@ func qualifiedCRUDName(path, base string, taken map[string]bool) string {
 	// remaining discriminator.
 	all := make([]string, 0, len(segs))
 	for _, s := range segs {
-		all = append(all, s.Value)
+		all = append(all, ToSnakeCase(s.Value))
 	}
 	candidate := strings.Join(all, "_")
-	for n := 2; taken[candidate]; n++ {
-		candidate = fmt.Sprintf("%s_%d", strings.Join(all, "_"), n)
+	if candidate == "" {
+		candidate = base
+	}
+	for n, full := 2, candidate; taken[candidate]; n++ {
+		candidate = fmt.Sprintf("%s_%d", full, n)
 	}
 	return candidate
 }
 
-func buildResourceCRUD(prefixKey pathKey, paths []string, pathOps map[string]map[HTTPMethod]Operation, parsed map[string][]pathSegment, pathKeys map[string]pathKey, usePutAsCreate bool) ResourceCRUD {
-	// The collection path is the prefix itself. If the prefix is not present
-	// as an original path, reconstruct it from the key.
-	collectionPath := string(prefixKey)
+// buildResourceCRUD finds the CRUD operations among the paths of one group:
+// those of the collection itself (key) and those that extend it with nothing
+// but parameters. paths is sorted.
+func buildResourceCRUD(key pathKey, paths []string, pathOps map[string]map[HTTPMethod]Operation, usePutAsCreate bool, diags *diagnostics.Diagnostics) ResourceCRUD {
+	var collection []string
+	instances := make(map[string][]string)
 	for _, p := range paths {
-		if pathKeys[p] == prefixKey {
-			collectionPath = p
-			break
+		if shape := keyForSegments(parsePath(p)); shape == key {
+			collection = append(collection, p)
+		} else {
+			instances[string(shape)] = append(instances[string(shape)], p)
 		}
 	}
 
-	// Choose the deepest path in the group that contains path parameters and
-	// is not the collection path itself as the instance path.
-	var instancePath string
-	var instanceSegs []pathSegment
-	for _, p := range paths {
-		if pathKeys[p] == prefixKey {
-			continue
+	// Several paths have one shape when they name a parameter differently or
+	// only differ in their response format.
+	find := func(paths []string, method HTTPMethod) *Operation {
+		for _, p := range paths {
+			if op := cloneOp(pathOps[p], method); op != nil {
+				return op
+			}
 		}
-		segs := parsed[p]
-		if !hasAnyParam(segs) {
-			continue
-		}
-		if instancePath == "" || len(segs) > len(instanceSegs) {
-			instancePath = p
-			instanceSegs = segs
-		}
+		return nil
 	}
 
+	instance := chooseInstancePaths(key, instances, find, diags)
 	resource := ResourceCRUD{
-		Name:           resourceNameFromPath(collectionPath),
-		CollectionPath: collectionPath,
-		InstancePath:   instancePath,
+		CollectionPath: string(key),
+		Create:         find(collection, MethodPost),
+		List:           find(collection, MethodGet),
+		Read:           find(instance, MethodGet),
+		Delete:         find(instance, MethodDelete),
 	}
-
-	if ops, ok := pathOps[collectionPath]; ok {
-		resource.Create = cloneOp(ops, MethodPost)
-		resource.List = cloneOp(ops, MethodGet)
+	switch {
+	case resource.Create != nil:
+		resource.CollectionPath = resource.Create.Path
+	case len(collection) > 0:
+		resource.CollectionPath = collection[0]
+	case len(instance) > 0:
+		// No operation uses the collection path. Keep the parameter names.
+		resource.CollectionPath = collectionPathOf(instance[0])
 	}
+	resource.Name = resourceNameFromPath(resource.CollectionPath)
 
-	if instancePath != "" {
-		resource.ID = detectID(instanceSegs)
-		if ops, ok := pathOps[instancePath]; ok {
-			resource.Read = cloneOp(ops, MethodGet)
-			resource.Delete = cloneOp(ops, MethodDelete)
-			resource.Update, resource.FullUpdate, resource.PartialUpdate = chooseUpdateOps(ops)
-			// PUT-as-create (upsert): when the collection path has no POST but
-			// the instance path has a PUT, use it as the Create mapping. The same
-			// PUT already became Update above; Create and Update both issue the
-			// upsert, which is correct. Collection POST still wins (Create was set
-			// above from the collection path in that case). Gated on usePutAsCreate
-			// so the kill-switch (use_put_as_create: false) restores the legacy
-			// scaffold behavior where the group stays Create-less.
-			if resource.Create == nil && usePutAsCreate {
-				if put := cloneOp(ops, MethodPut); put != nil {
-					resource.Create = put
-				}
+	if len(instance) > 0 {
+		resource.InstancePath = instance[0]
+		if resource.Read != nil {
+			resource.InstancePath = resource.Read.Path
+		}
+		resource.ID = DetectIDFromPath(resource.InstancePath)
+		resource.FullUpdate = find(instance, MethodPut)
+		resource.PartialUpdate = find(instance, MethodPatch)
+		// PUT-as-create (upsert): the practitioner chooses the identifier in
+		// the URL, and the same PUT creates and updates the instance.
+		if resource.Create == nil && usePutAsCreate && resource.FullUpdate != nil {
+			resource.Create = cloneOperation(resource.FullUpdate)
+		}
+		resource.Update = resource.FullUpdate
+		if resource.Update == nil {
+			resource.Update = resource.PartialUpdate
+		}
+		if post := find(instance, MethodPost); resource.Update == nil && updatesInstance(post, resource) {
+			resource.Update = post
+		}
+	}
+	if !resource.Complete() && usePutAsCreate {
+		for _, p := range collection {
+			if single, ok := singleObjectCRUD(p, pathOps[p]); ok {
+				return single
 			}
 		}
 	}
-
 	return resource
 }
 
-func chooseUpdateOps(ops map[HTTPMethod]Operation) (update, fullUpdate, partialUpdate *Operation) {
-	put := cloneOp(ops, MethodPut)
-	patch := cloneOp(ops, MethodPatch)
-	if put != nil && patch != nil {
-		return put, put, patch
+// chooseInstancePaths returns the paths that address one instance of the
+// collection key. When paths with different numbers of parameters extend it
+// (/files/{id} and /files/{id}/{version}), the shortest ones that can be read
+// and deleted win, or else the shortest ones.
+func chooseInstancePaths(key pathKey, instances map[string][]string, find func([]string, HTTPMethod) *Operation, diags *diagnostics.Diagnostics) []string {
+	// A shape that is a prefix of another one sorts first.
+	shapes := sortedKeys(instances)
+	for i, shape := range shapes {
+		paths := instances[shape]
+		if find(paths, MethodGet) == nil || find(paths, MethodDelete) == nil {
+			continue
+		}
+		if i > 0 && diags != nil {
+			*diags = append(*diags, diagnostics.Diagnostic{
+				Severity: diagnostics.Info,
+				Summary:  fmt.Sprintf("%s identifies the instances of %s", paths[0], key),
+				Detail: fmt.Sprintf(
+					"The shorter path %s cannot be both read and deleted, so it is not used for the resource. "+
+						"To choose other operations, set read_operation and delete_operation in a resource_overrides entry.",
+					instances[shapes[0]][0]),
+			})
+		}
+		return paths
 	}
-	if put != nil {
-		return put, put, nil
+	if len(shapes) == 0 {
+		return nil
 	}
-	if patch != nil {
-		return patch, nil, patch
-	}
-	return nil, nil, nil
+	return instances[shapes[0]]
 }
 
+// updatesInstance reports whether a POST on the instance path is its update,
+// as in APIs that modify objects with POST /things/{id}: it has to accept a
+// property that the instance is created with or that reading it returns.
+// Anything else is an action on the instance.
+func updatesInstance(post *Operation, resource ResourceCRUD) bool {
+	if post == nil || post.RequestSchema == nil || resource.Read == nil {
+		return false
+	}
+	known := []*SchemaSpec{resource.Read.ResponseSchema}
+	if resource.Create != nil {
+		known = append(known, resource.Create.RequestSchema)
+	}
+	for _, schema := range known {
+		if schema == nil {
+			continue
+		}
+		for name := range post.RequestSchema.Properties {
+			if _, ok := schema.Properties[name]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// singleObjectCRUD returns the group for a path that addresses one object
+// without a parameter of its own (a bucket's policy, the account settings): its
+// PUT creates and replaces the object that its GET returns and its DELETE
+// removes. A path that returns a list is a collection, not an object.
+func singleObjectCRUD(path string, ops map[HTTPMethod]Operation) (ResourceCRUD, bool) {
+	put, get, del := cloneOp(ops, MethodPut), cloneOp(ops, MethodGet), cloneOp(ops, MethodDelete)
+	if put == nil || get == nil || del == nil || get.ResponseSchema == nil || strings.EqualFold(get.ResponseSchema.Type, "array") {
+		return ResourceCRUD{}, false
+	}
+	return ResourceCRUD{
+		Name:           resourceNameFromPath(path),
+		CollectionPath: path,
+		InstancePath:   path,
+		Create:         cloneOperation(put),
+		Read:           get,
+		Update:         put,
+		FullUpdate:     put,
+		PartialUpdate:  cloneOp(ops, MethodPatch),
+		Delete:         del,
+		ID:             DetectIDFromPath(path),
+	}, true
+}
+
+// PathPlaceholders returns the names of the parameters in a path template, in
+// order. A segment may have several, or other text around them
+// ("/files/{name}.{format}").
+func PathPlaceholders(path string) []string {
+	matches := placeholderRe.FindAllStringSubmatch(path, -1)
+	names := make([]string, 0, len(matches))
+	for _, m := range matches {
+		names = append(names, m[1])
+	}
+	return names
+}
+
+// collectionPathOf returns path without the parameters at its end.
+func collectionPathOf(path string) string {
+	segments := strings.Split(strings.TrimSuffix(path, "/"), "/")
+	n := len(segments)
+	for n > 0 && pathParamRe.MatchString(formatSuffixRe.ReplaceAllString(segments[n-1], "")) {
+		n--
+	}
+	if joined := strings.Join(segments[:n], "/"); joined != "" {
+		return joined
+	}
+	return "/"
+}
+
+// parsePath splits a path template into its segments, without the response
+// format of the last one.
 func parsePath(path string) []pathSegment {
-	parts := strings.Split(path, "/")
+	parts := strings.Split(strings.TrimRight(path, "/"), "/")
 	segs := make([]pathSegment, 0, len(parts))
-	for _, p := range parts {
+	for i, p := range parts {
 		if p == "" {
 			continue
+		}
+		if i == len(parts)-1 {
+			if trimmed := formatSuffixRe.ReplaceAllString(p, ""); trimmed != "" {
+				p = trimmed
+			}
 		}
 		if m := pathParamRe.FindStringSubmatch(p); m != nil {
 			segs = append(segs, pathSegment{Value: m[1], IsParam: true})
@@ -465,13 +543,14 @@ func parsePath(path string) []pathSegment {
 	return segs
 }
 
+// keyForSegments leaves out the parameter names: they do not matter when paths
+// are matched, and specs do not always use the same one at the same place.
 func keyForSegments(segs []pathSegment) pathKey {
 	parts := make([]string, len(segs))
 	for i, s := range segs {
+		parts[i] = s.Value
 		if s.IsParam {
-			parts[i] = "{" + s.Value + "}"
-		} else {
-			parts[i] = s.Value
+			parts[i] = "{}"
 		}
 	}
 	return pathKey("/" + strings.Join(parts, "/"))
@@ -485,33 +564,28 @@ func prefixSegments(segs []pathSegment) []pathSegment {
 	return segs[:n]
 }
 
-func hasAnyParam(segs []pathSegment) bool {
-	for _, s := range segs {
-		if s.IsParam {
-			return true
-		}
-	}
-	return false
-}
-
 func resourceNameFromPath(path string) string {
 	segs := parsePath(path)
 	for i := len(segs) - 1; i >= 0; i-- {
 		if !segs[i].IsParam {
-			return singularize(segs[i].Value)
+			if name := SingularName(segs[i].Value); name != "" {
+				return name
+			}
 		}
 	}
 	return "resource"
 }
 
-func detectID(segs []pathSegment) IDInfo {
+// DetectIDFromPath infers the identifier of a resource from its instance path
+// template (e.g. "/pets/{petId}" → IDSimple with AttributeName "pet_id").
+func DetectIDFromPath(path string) IDInfo {
+	segs := parsePath(path)
 	var params []string
 	for _, s := range segs {
 		if s.IsParam {
 			params = append(params, s.Value)
 		}
 	}
-
 	info := IDInfo{
 		Kind:           IDSimple,
 		ParameterNames: params,
@@ -520,90 +594,32 @@ func detectID(segs []pathSegment) IDInfo {
 	if len(params) == 0 {
 		return info
 	}
+	if own := len(segs) - len(prefixSegments(segs)); own > 0 {
+		info.OwnParameters = params[len(params)-own:]
+	}
 	if len(params) > 1 {
 		info.Kind = IDComposite
-		info.ImportFormat = strings.Repeat("%s:", len(params))
-		info.ImportFormat = info.ImportFormat[:len(info.ImportFormat)-1]
-	} else {
+		info.ImportFormat = strings.TrimSuffix(strings.Repeat("%s:", len(params)), ":")
+	}
+	if len(info.OwnParameters) <= 1 {
 		// SanitizeAttributeName, not bare ToSnakeCase, so a path parameter whose
 		// name is a reserved Terraform root (e.g. GitLab's {provider}) yields the
 		// same "provider_" name the schema attribute carries. A raw ToSnakeCase
 		// "provider" would not match the schema's "provider_" attribute, making
 		// the synthetic-id check add a duplicate and forcePutAsCreateIdentifiers
-		// fail to force the identifier Required (N-18).
-		info.AttributeName = SanitizeAttributeName(params[0])
+		// fail to force the identifier Required.
+		info.AttributeName = SanitizeAttributeName(params[len(params)-1])
 	}
 	return info
-}
-
-// DetectIDFromPath infers the identifier of a resource from its instance path
-// template (e.g. "/pets/{petId}" → IDSimple with AttributeName "pet_id"). It is
-// the exported entry point to parsePath+detectID so the API layer can populate
-// ResourceCRUD.ID for override-created resources, whose instance path is the
-// read operation's path rather than the deepest grouped path (G8).
-func DetectIDFromPath(path string) IDInfo {
-	return detectID(parsePath(path))
 }
 
 // cloneOp returns an isolated copy of the operation for method so that CRUD
 // inference can mutate Parameters/ResponseHeaders/Extensions without corrupting
 // the caller's pathOps. It reuses cloneOperation (the deep clone datasource.go
-// relies on) rather than aliasing the map value's slices (L-93).
+// relies on) rather than aliasing the map value's slices.
 func cloneOp(ops map[HTTPMethod]Operation, method HTTPMethod) *Operation {
 	if op, ok := ops[method]; ok {
 		return cloneOperation(&op)
 	}
 	return nil
-}
-
-// sesPlurals maps the common "ses" plurals whose singular ends in "s" (so the
-// plural adds "es": status→statuses, bus→buses) rather than "e" (so the plural
-// adds "s": case→cases, house→houses). The two classes are indistinguishable
-// by suffix alone, and the "e"-final class is far more common, so the generic
-// trailing-"s" strip stays the default and only these known "s"-final singulars
-// are special-cased (N-12).
-var sesPlurals = map[string]string{
-	"aliases":  "alias",
-	"atlases":  "atlas",
-	"biases":   "bias",
-	"buses":    "bus",
-	"campuses": "campus",
-	"canvases": "canvas",
-	"choruses": "chorus",
-	"circuses": "circus",
-	"gases":    "gas",
-	"statuses": "status",
-}
-
-func singularize(s string) string {
-	switch s {
-	case "species", "series":
-		return s
-	}
-	if singular, ok := sesPlurals[s]; ok {
-		return singular
-	}
-	if strings.HasSuffix(s, "ies") && len(s) > 3 && !isVowel(s[len(s)-4]) {
-		return s[:len(s)-3] + "y"
-	}
-	// Plurals of words ending in a sibilant (s, x, ch, sh) add "es":
-	// classes→class, addresses→address, processes→process, boxes→box,
-	// churches→church, dishes→dish. Stripping only the trailing "s" would mangle
-	// these into "classe"/"addresse"/"boxe"/... (N-12).
-	if strings.HasSuffix(s, "sses") || strings.HasSuffix(s, "ches") ||
-		strings.HasSuffix(s, "shes") || strings.HasSuffix(s, "xes") {
-		return s[:len(s)-2]
-	}
-	if strings.HasSuffix(s, "s") && !strings.HasSuffix(s, "ss") && len(s) > 1 {
-		return s[:len(s)-1]
-	}
-	return s
-}
-
-func isVowel(b byte) bool {
-	switch b {
-	case 'a', 'e', 'i', 'o', 'u':
-		return true
-	}
-	return false
 }

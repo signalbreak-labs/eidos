@@ -1,0 +1,19 @@
+provider:
+    name: link-example-api
+    display_name: terraform-provider-link-example-api
+    version: 0.1.0
+    description: Demonstrates OpenAPI link definitions.
+    protocol_version: 6
+servers:
+    - url: https://example.com
+datasource_overrides:
+    - operation: listUsers
+      datasource_name: list_users
+      description: List users
+    - operation: getUser
+      datasource_name: get_user
+      description: Get a user
+list_resource_overrides:
+    - resource: ""
+      operation: listUsers
+generate_terraform_tests: false

@@ -150,7 +150,7 @@ func TestSnakeCase(t *testing.T) {
 		want string
 	}{
 		{name: "empty", in: "", want: ""},
-		// H-7 regression: camelCase is deliberately NOT split, so "MyCloud"
+		// regression: camelCase is deliberately NOT split, so "MyCloud"
 		// stays a single word and lowercases whole (fooBar also stays one word).
 		{name: "pascal not split", in: "MyCloud", want: "mycloud"},
 		{name: "camel not split", in: "fooBar", want: "foobar"},

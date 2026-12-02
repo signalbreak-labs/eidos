@@ -1,0 +1,64 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/action"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestDeleteItemAction_Invoke_Happy exercises DeleteItemAction.invokeRemote against an httptest mock: happy path returns the success status with no errors; the response body is not decoded.
+func TestDeleteItemAction_Invoke_Happy(t *testing.T) {
+	r := &DeleteItemAction{client: newMockClient(t, respondTo(t, wantRequest{method: "DELETE", path: "/items/example-id", headers: map[string]string{"X-Request-ID": "example-id"}}, 200, "{}"))}
+	m := DeleteItemActionModel{ItemId: types.StringValue("example-id"), XRequestId: types.StringValue("example-id")}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestDeleteItemAction_Invoke_NilClient exercises DeleteItemAction.invokeRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestDeleteItemAction_Invoke_NilClient(t *testing.T) {
+	r := &DeleteItemAction{}
+	m := DeleteItemActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestDeleteItemAction_Invoke_BuildError exercises DeleteItemAction.invokeRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestDeleteItemAction_Invoke_BuildError(t *testing.T) {
+	r := &DeleteItemAction{client: newMalformedBaseURLClient(t)}
+	m := DeleteItemActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestDeleteItemAction_Invoke_SendError exercises DeleteItemAction.invokeRemote against an httptest mock: transport error surfaces Could not send request.
+func TestDeleteItemAction_Invoke_SendError(t *testing.T) {
+	r := &DeleteItemAction{client: newTransportErrorClient(t)}
+	m := DeleteItemActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestDeleteItemAction_Invoke_APIError exercises DeleteItemAction.invokeRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestDeleteItemAction_Invoke_APIError(t *testing.T) {
+	r := &DeleteItemAction{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := DeleteItemActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error invoking parameter-types-api_delete_item")
+}
+
+// TestDeleteItemAction_Invoke_APIErrorReadBody exercises DeleteItemAction.invokeRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestDeleteItemAction_Invoke_APIErrorReadBody(t *testing.T) {
+	r := &DeleteItemAction{client: newMockClientReadErrorBody(t, 500)}
+	m := DeleteItemActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

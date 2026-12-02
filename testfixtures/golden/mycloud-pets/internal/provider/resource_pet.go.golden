@@ -1,0 +1,312 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+import (
+	path "github.com/hashicorp/terraform-plugin-framework/path"
+	resource "github.com/hashicorp/terraform-plugin-framework/resource"
+	identityschema "github.com/hashicorp/terraform-plugin-framework/resource/identityschema"
+	schema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	int64planmodifier "github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	planmodifier "github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	stringplanmodifier "github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	types "github.com/hashicorp/terraform-plugin-framework/types"
+	client "github.com/mycloud-pets/terraform-provider-mycloud-pets/internal/client"
+)
+
+// Compile-time interface assertions.
+var (
+	_ resource.Resource                = (*PetResource)(nil)
+	_ resource.ResourceWithIdentity    = (*PetResource)(nil)
+	_ resource.ResourceWithImportState = (*PetResource)(nil)
+	_ resource.ResourceWithConfigure   = (*PetResource)(nil)
+)
+
+// PetResource is the generated Terraform managed resource implementation.
+type PetResource struct {
+	client *client.Client
+}
+
+// PetResourceModel describes the Terraform state and plan shape for PetResource.
+type PetResourceModel struct {
+	Id   types.Int64  `tfsdk:"id"`
+	Name types.String `tfsdk:"name"`
+	Tag  types.String `tfsdk:"tag"`
+}
+
+// Metadata returns the resource type name.
+func (r *PetResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = "mycloud-pets_pet"
+}
+
+// Schema returns the Terraform schema for this resource.
+func (r *PetResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{MarkdownDescription: "Create a pet", Attributes: map[string]schema.Attribute{"id": schema.Int64Attribute{MarkdownDescription: "Server-assigned identifier for the pet.", Computed: true, PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()}}, "name": schema.StringAttribute{MarkdownDescription: "Display name of the pet.", Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}}, "tag": schema.StringAttribute{MarkdownDescription: "Free-form tag used to group pets.", Optional: true, Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()}}}}
+}
+
+// IdentitySchema returns the resource identity schema shared with the paired list resource.
+func (r *PetResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = identityschema.Schema{Attributes: map[string]identityschema.Attribute{"pet_id": identityschema.Int64Attribute{RequiredForImport: true, Description: "Server-assigned identifier for the pet."}}}
+}
+
+// Create provisions the remote resource and stores the resulting state.
+func (r *PetResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan PetResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	created := r.createRemote(ctx, &plan, resp)
+	if !created {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.Identity.SetAttribute(ctx, path.Root("pet_id"), plan.Id)...)
+}
+
+// createRemote sends the create request and fills the unknown values of plan from the response. It returns true when the API accepted the request, also when there are errors: the object exists then, and plan is its state.
+func (r *PetResource) createRemote(ctx context.Context, plan *PetResourceModel, resp *resource.CreateResponse) (created bool) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Client Not Configured", "The API client was not set on the resource. The provider Configure method must run before resource operations; this is a bug in the generated provider.")
+		return
+	}
+	body, err := modelToJSONMap(&plan)
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", fmt.Sprintf("Could not build request body: %s", err))
+		return
+	}
+	omitFromBody(body, []string{"id"})
+	payload, err := json.Marshal(body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", fmt.Sprintf("Could not encode request body: %s", err))
+		return
+	}
+	reqPath := "/pets"
+	httpReq, err := r.client.NewRequest(ctx, http.MethodPost, reqPath, bytes.NewReader(payload))
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", fmt.Sprintf("Could not build request: %s", err))
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpResp, err := r.client.Do(httpReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", fmt.Sprintf("Could not send request: %s", err))
+		return
+	}
+	defer httpResp.Body.Close()
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
+		apiErr, err := client.NewAPIError(httpResp)
+		if err != nil {
+			resp.Diagnostics.AddError("Error creating mycloud-pets_pet", fmt.Sprintf("Could not read error response: %s", err))
+			return
+		}
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", apiErr.Error())
+		return
+	}
+	created = true
+	value, err := decodeBody(httpResp.Body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", fmt.Sprintf("The API accepted the request, but its response is not valid. Could not decode response body: %s", err))
+	}
+	data, _, err := selectObject(value, false, "")
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", fmt.Sprintf("The API accepted the request, but its response is not the expected one. Could not decode response body: %s", err))
+	}
+	if err := settleModel(plan, nil, data); err != nil {
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", fmt.Sprintf("The API accepted the request, but parts of its response do not match the schema. Could not map response to state: %s", err))
+	}
+	if missingValue(plan.Id) {
+		if id, err := strconv.ParseInt(locationID(httpResp.Header.Get("Location")), 10, 64); err == nil {
+			plan.Id = types.Int64Value(id)
+		}
+	}
+	if missingValue(plan.Id) {
+		resp.Diagnostics.AddError("Error creating mycloud-pets_pet", "The create response has neither a value nor a usable Location header for the attribute \"id\", which identifies the new object. The object was created, but Terraform cannot manage it. Find it in the API, remove this resource from the state with terraform state rm, and import the object.")
+	}
+	return
+}
+
+// Read refreshes the Terraform state with the latest remote values.
+func (r *PetResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state PetResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	removed := r.readRemote(ctx, &state, resp)
+	if removed {
+		resp.Diagnostics.Append(resp.Identity.SetAttribute(ctx, path.Root("pet_id"), state.Id)...)
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.Identity.SetAttribute(ctx, path.Root("pet_id"), state.Id)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// readRemote sends the read request and updates state from the response. It returns removed=true when the object does not exist anymore.
+func (r *PetResource) readRemote(ctx context.Context, state *PetResourceModel, resp *resource.ReadResponse) (removed bool) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Client Not Configured", "The API client was not set on the resource. The provider Configure method must run before resource operations; this is a bug in the generated provider.")
+		return
+	}
+	if missingValue(state.Id) {
+		resp.Diagnostics.AddError("Error reading mycloud-pets_pet", noAddress("id", "/pets/{petId}"))
+		return
+	}
+	reqPath := "/pets/{petId}"
+	reqPath = strings.ReplaceAll(reqPath, "{petId}", url.PathEscape(strconv.FormatInt(state.Id.ValueInt64(), 10)))
+	httpReq, err := r.client.NewRequest(ctx, http.MethodGet, reqPath, nil)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading mycloud-pets_pet", fmt.Sprintf("Could not build request: %s", err))
+		return
+	}
+	httpResp, err := r.client.Do(httpReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading mycloud-pets_pet", fmt.Sprintf("Could not send request: %s", err))
+		return
+	}
+	defer httpResp.Body.Close()
+	if httpResp.StatusCode == http.StatusNotFound {
+		removed = true
+		return
+	}
+	if !(httpResp.StatusCode == 200) {
+		apiErr, err := client.NewAPIError(httpResp)
+		if err != nil {
+			resp.Diagnostics.AddError("Error reading mycloud-pets_pet", fmt.Sprintf("Could not read error response: %s", err))
+			return
+		}
+		resp.Diagnostics.AddError("Error reading mycloud-pets_pet", apiErr.Error())
+		return
+	}
+	value, err := decodeBody(httpResp.Body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading mycloud-pets_pet", fmt.Sprintf("Could not decode response body: %s", err))
+		return
+	}
+	data, found, err := selectObject(value, false, strconv.FormatInt(state.Id.ValueInt64(), 10), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading mycloud-pets_pet", fmt.Sprintf("Could not decode response body: %s", err))
+		return
+	}
+	if !found {
+		removed = true
+		return
+	}
+	if err := readModel(state, data); err != nil {
+		resp.Diagnostics.AddError("Error reading mycloud-pets_pet", fmt.Sprintf("Could not map response to state: %s", err))
+		return
+	}
+	return
+}
+
+// Update modifies the remote resource to match the desired plan.
+func (r *PetResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan PetResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	var state PetResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := fillModel(&plan, &state); err != nil {
+		resp.Diagnostics.AddError("Error updating mycloud-pets_pet", fmt.Sprintf("Could not update the state: %s", err))
+		return
+	}
+	if !sameModel(&plan, &state) {
+		resp.Diagnostics.AddError("Error updating mycloud-pets_pet", "Update is not wired to a remote API endpoint. Only the timeouts can change without replacing the object.")
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.Identity.SetAttribute(ctx, path.Root("pet_id"), plan.Id)...)
+}
+
+// Delete destroys the remote resource.
+func (r *PetResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state PetResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	r.deleteRemote(ctx, &state, resp)
+}
+
+// deleteRemote sends the delete request. An object that does not exist anymore counts as deleted.
+func (r *PetResource) deleteRemote(ctx context.Context, state *PetResourceModel, resp *resource.DeleteResponse) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Client Not Configured", "The API client was not set on the resource. The provider Configure method must run before resource operations; this is a bug in the generated provider.")
+		return
+	}
+	if missingValue(state.Id) {
+		resp.Diagnostics.AddError("Error deleting mycloud-pets_pet", noAddress("id", "/pets/{petId}"))
+		return
+	}
+	reqPath := "/pets/{petId}"
+	reqPath = strings.ReplaceAll(reqPath, "{petId}", url.PathEscape(strconv.FormatInt(state.Id.ValueInt64(), 10)))
+	httpReq, err := r.client.NewRequest(ctx, http.MethodDelete, reqPath, nil)
+	if err != nil {
+		resp.Diagnostics.AddError("Error deleting mycloud-pets_pet", fmt.Sprintf("Could not build request: %s", err))
+		return
+	}
+	httpResp, err := r.client.Do(httpReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error deleting mycloud-pets_pet", fmt.Sprintf("Could not send request: %s", err))
+		return
+	}
+	defer httpResp.Body.Close()
+	if httpResp.StatusCode == http.StatusNotFound {
+		return
+	}
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
+		apiErr, err := client.NewAPIError(httpResp)
+		if err != nil {
+			resp.Diagnostics.AddError("Error deleting mycloud-pets_pet", fmt.Sprintf("Could not read error response: %s", err))
+			return
+		}
+		resp.Diagnostics.AddError("Error deleting mycloud-pets_pet", apiErr.Error())
+		return
+	}
+}
+
+// Configure stores the API client supplied by the provider.
+func (r *PetResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected Resource Configure Type", fmt.Sprintf("Expected *client.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData))
+		return
+	}
+	r.client = c
+}
+
+// ImportState imports an existing remote resource into Terraform state.
+func (r *PetResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if req.ID == "" && req.Identity != nil {
+		var importIdentityPetId types.Int64
+		resp.Diagnostics.Append(req.Identity.GetAttribute(ctx, path.Root("pet_id"), &importIdentityPetId)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), importIdentityPetId)...)
+		return
+	}
+	importId, err := strconv.ParseInt(req.ID, 10, 64)
+	if err != nil {
+		resp.Diagnostics.AddError("Error importing mycloud-pets_pet", fmt.Sprintf("Could not parse import identifier %q as an integer: %s", req.ID, err))
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), importId)...)
+}

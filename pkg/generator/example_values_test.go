@@ -1,6 +1,9 @@
 package generator
 
 import (
+	"encoding/json"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/signalbreak-labs/eidos/pkg/ir"
@@ -28,8 +31,9 @@ func TestSchemaExampleLiteral_Constraints(t *testing.T) {
 	intPtr := func(v int) *int {
 		return &v
 	}
-	floatPtr := func(v float64) *float64 {
-		return &v
+	floatPtr := func(v float64) *json.Number {
+		n := json.Number(strconv.FormatFloat(v, 'f', -1, 64))
+		return &n
 	}
 	cases := []struct {
 		name   string
@@ -67,8 +71,13 @@ func TestSchemaExampleLiteral_Constraints(t *testing.T) {
 			want:   `"ABC-1"`,
 		},
 		{
-			name:   "string pattern with no matching candidate keeps the default",
+			name:   "string pattern with no listed candidate",
 			schema: ir.SchemaIR{Type: ir.TypeString, Pattern: `^[0-9a-f]{8}-[0-9a-f]{4}$`},
+			want:   `"aaaaaaaa-aaaa"`,
+		},
+		{
+			name:   "string pattern that nothing matches keeps the default",
+			schema: ir.SchemaIR{Type: ir.TypeString, Pattern: `^a\bb$`},
 			want:   `"example"`,
 		},
 		{
@@ -173,6 +182,75 @@ func TestSnapUpToMultiple(t *testing.T) {
 	for _, tc := range cases {
 		if got := snapUpToMultiple(tc.v, tc.m); got != tc.want {
 			t.Errorf("snapUpToMultiple(%d, %d) = %d, want %d", tc.v, tc.m, got, tc.want)
+		}
+	}
+}
+
+// TestExampleValues_FromSpecification checks that examples of the specification
+// are used if the validators accept them.
+func TestExampleValues_FromSpecification(t *testing.T) {
+	number := func(s string) *json.Number { n := json.Number(s); return &n }
+	long := strings.Repeat("x", maxExampleLength+1)
+	for _, tc := range []struct {
+		schema ir.SchemaIR
+		want   string
+	}{
+		{ir.SchemaIR{Type: ir.TypeString, Example: "blue"}, `"blue"`},
+		{ir.SchemaIR{Type: ir.TypeString, Example: int64(3)}, `"example"`},
+		{ir.SchemaIR{Type: ir.TypeString, Example: ""}, `"example"`},
+		{ir.SchemaIR{Type: ir.TypeString, Example: long}, `"example"`},
+		{ir.SchemaIR{Type: ir.TypeString, Example: "blue", Pattern: "^[a-c]+$"}, `"abc"`},
+		{ir.SchemaIR{Type: ir.TypeString, Example: "b", EnumValues: []any{"a", "b"}}, `"b"`},
+		{ir.SchemaIR{Type: ir.TypeString, Example: "c", EnumValues: []any{"a", "b"}}, `"a"`},
+		{ir.SchemaIR{Type: ir.TypeInt, Example: int64(7)}, "7"},
+		{ir.SchemaIR{Type: ir.TypeInt, Example: int64(7), Maximum: number("5")}, "0"},
+		{ir.SchemaIR{Type: ir.TypeInt, Example: int64(2), EnumValues: []any{int64(1), int64(2)}}, "2"},
+		{ir.SchemaIR{Type: ir.TypeFloat, Example: 2.5}, "2.5"},
+		{ir.SchemaIR{Type: ir.TypeFloat, Example: "2.5"}, "1.0"},
+		{ir.SchemaIR{Type: ir.TypeFloat, Example: 2.5, Minimum: number("3")}, "3.0"},
+		{ir.SchemaIR{Type: ir.TypeBool, Example: false}, "false"},
+		{ir.SchemaIR{Type: ir.TypeBool, Example: false, EnumValues: []any{true}}, "true"},
+	} {
+		if got := schemaExampleLiteral(tc.schema); got != tc.want {
+			t.Errorf("schemaExampleLiteral(%+v) = %s, want %s", tc.schema, got, tc.want)
+		}
+	}
+}
+
+// TestExampleValues_SatisfyConstraints checks that values are found, and
+// different ones, where only few are allowed.
+func TestExampleValues_SatisfyConstraints(t *testing.T) {
+	number := func(s string) *json.Number { n := json.Number(s); return &n }
+	size := func(n int) *int { return &n }
+	for _, tc := range []struct {
+		schema ir.SchemaIR
+		n      int
+		want   string
+	}{
+		{ir.SchemaIR{Type: ir.TypeString}, 3, `"example" "example-2" "example-3"`},
+		{ir.SchemaIR{Type: ir.TypeString, MaxLength: size(1)}, 3, `"e" "2" "3"`},
+		{ir.SchemaIR{Type: ir.TypeString, MaxLength: size(0)}, 2, `""`},
+		{ir.SchemaIR{Type: ir.TypeString, Pattern: "^(red|green)$"}, 3, `"red" "green"`},
+		{ir.SchemaIR{Type: ir.TypeString, Pattern: `^[0-9a-f]{8}(-[0-9a-f]{4}){3}$`}, 2, `"aaaaaaaa-aaaa-aaaa-aaaa" "baaaaaaa-aaaa-aaaa-aaaa"`},
+		{ir.SchemaIR{Type: ir.TypeString, Pattern: `^\d+$`, MinLength: size(20)}, 1, `"00000000000000000000"`},
+		{ir.SchemaIR{Type: ir.TypeString, Pattern: "q", MaxLength: size(1)}, 1, `"q"`},
+		{ir.SchemaIR{Type: ir.TypeString, Not: &ir.SchemaIR{EnumValues: []any{"example"}}}, 1, `"example-2"`},
+		{ir.SchemaIR{Type: ir.TypeInt, Minimum: number("-3"), ExclusiveMaximum: number("0"), MultipleOf: number("2")}, 2, "-2"},
+		{ir.SchemaIR{Type: ir.TypeInt, Minimum: number("4"), Maximum: number("6")}, 5, "4 5 6"},
+		{ir.SchemaIR{Type: ir.TypeInt, Maximum: number("-9223372036854775807"), Not: &ir.SchemaIR{EnumValues: []any{int64(-9223372036854775807)}}}, 2, "-9223372036854775808"},
+		{ir.SchemaIR{Type: ir.TypeFloat, ExclusiveMinimum: number("0"), ExclusiveMaximum: number("1")}, 2, "0.5 0.3333333333333333"},
+		{ir.SchemaIR{Type: ir.TypeFloat, MultipleOf: number("0.1"), Minimum: number("0.25"), Maximum: number("0.35")}, 2, "0.3"},
+		{ir.SchemaIR{Type: ir.TypeFloat, MultipleOf: number("5")}, 2, "5.0 0.0"},
+		{ir.SchemaIR{Type: ir.TypeFloat, Maximum: number("-1e300")}, 1, "-1" + strings.Repeat("0", 300)},
+		{ir.SchemaIR{Type: ir.TypeBool, Not: &ir.SchemaIR{EnumValues: []any{true}}}, 2, "false"},
+		{ir.SchemaIR{Type: ir.TypeBool}, 3, "true false"},
+	} {
+		var got []string
+		for _, v := range exampleValues(tc.schema, tc.n) {
+			got = append(got, exampleLiteral(v))
+		}
+		if strings.Join(got, " ") != tc.want {
+			t.Errorf("exampleValues(%+v, %d) = %s, want %s", tc.schema, tc.n, strings.Join(got, " "), tc.want)
 		}
 	}
 }

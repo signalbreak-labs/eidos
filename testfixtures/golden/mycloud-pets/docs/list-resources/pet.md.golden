@@ -1,0 +1,40 @@
+---
+page_title: "mycloud-pets_pet List Resource - mycloud-pets"
+subcategory: ""
+description: |-
+  List all pets
+---
+
+# mycloud-pets_pet List Resource
+
+List all pets
+
+-> **Note:** This list resource requires Terraform 1.14 or later and is used through the `terraform query` command, not in configuration files.
+
+## Example Usage
+
+```terraform
+list "mycloud-pets_pet" "example" {
+  provider = mycloud-pets
+  limit    = 100
+  config {
+    limit = 0
+  }
+}
+```
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `limit` (Number, optional) - How many items to return at one time (max 100)
+
+
+### Identity Attributes
+
+The following identity attributes are exported for each matching result:
+
+* `pet_id` (Number, computed) - Server-assigned identifier for the pet.
+
+

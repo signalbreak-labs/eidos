@@ -92,22 +92,6 @@ func TestSourceLocationHasPosition(t *testing.T) {
 	}
 }
 
-func TestLocPtr(t *testing.T) {
-	loc := SourceLocation{File: "spec.yaml", Line: 10, Column: 5}
-	ptr := LocPtr(loc)
-	if ptr == nil {
-		t.Fatal("LocPtr returned nil")
-	}
-	if *ptr != loc {
-		t.Fatalf("LocPtr returned wrong value: got %+v, want %+v", *ptr, loc)
-	}
-	// Mutating the original must not affect the pointer.
-	loc.Line = 99
-	if ptr.Line != 10 {
-		t.Fatalf("LocPtr copy was affected by original mutation, line=%d", ptr.Line)
-	}
-}
-
 func TestDiagnosticWithSourceLocation(t *testing.T) {
 	loc := SourceLocation{File: "spec.yaml", Line: 10}
 

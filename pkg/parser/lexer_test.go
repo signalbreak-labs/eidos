@@ -66,7 +66,7 @@ func TestLoadJSONArray(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *SequenceNode, got %T", node)
 	}
-	want := []any{nil, true, false, float64(42), 3.14, "hello"}
+	want := []any{nil, true, false, int64(42), 3.14, "hello"}
 	if len(seq.Items) != len(want) {
 		t.Fatalf("expected %d items, got %d", len(want), len(seq.Items))
 	}
@@ -157,7 +157,7 @@ func TestLoadYAMLSequence(t *testing.T) {
 	if len(seq.Items) != 5 {
 		t.Fatalf("expected 5 items, got %d", len(seq.Items))
 	}
-	checks := []any{"alpha", float64(123), true, nil, nil}
+	checks := []any{"alpha", int64(123), true, nil, nil}
 	for i, w := range checks {
 		if i == 4 {
 			m, ok := seq.Items[i].(*MapNode)
@@ -263,8 +263,8 @@ info:
 	}
 }
 
-// TestYAMLHashInsideScalar is a regression test for H-16: stripYAMLComment must
-// only cut at a '#' that begins a YAML comment (preceded by a separation space
+// TestYAMLHashInsideScalar covers this case: a comment
+// only starts at a '#' that begins a YAML comment (preceded by a separation space
 // or at the start of the value). A '#' inside an unquoted scalar — such as
 // "Use C#" or a URL fragment "https://x.com/a#frag" — must be preserved, while a
 // real inline comment following whitespace must still be stripped.
@@ -332,7 +332,7 @@ func TestJSONEscapesAndUnicode(t *testing.T) {
 	}
 }
 
-// TestJSONSurrogatePairEscape locks in the M-34 fix: a UTF-16 surrogate pair
+// TestJSONSurrogatePairEscape checks that a UTF-16 surrogate pair
 // (😀) must combine into the supplementary code point it encodes
 // (U+1F600, 😀) rather than decoding to two U+FFFD replacement characters.
 func TestJSONSurrogatePairEscape(t *testing.T) {
@@ -357,7 +357,7 @@ func TestJSONSurrogatePairEscape(t *testing.T) {
 }
 
 // TestYAMLSurrogatePairEscape is the YAML double-quoted analog of
-// TestJSONSurrogatePairEscape (M-34).
+// TestJSONSurrogatePairEscape.
 func TestYAMLSurrogatePairEscape(t *testing.T) {
 	data := []byte("emoji: \"\\uD83D\\uDE00\"\n")
 	node, err := LoadFile("surrogate.yaml", data)
@@ -404,14 +404,6 @@ func TestYAMLQuotedKeysWithColons(t *testing.T) {
 	}
 }
 
-func TestYAMLUnquotedColonKeyRejected(t *testing.T) {
-	data := []byte("http://schema.org: value\n")
-	_, err := LoadFile("test.yaml", data)
-	if err == nil {
-		t.Fatalf("expected error for unquoted key with colon")
-	}
-}
-
 func TestYAMLEscapesInDoubleQuoted(t *testing.T) {
 	data := []byte("line: \"a\\nb\"\ntab: \"a\\tb\"\nbackslash: \"a\\\\b\"\n")
 	node, err := LoadFile("test.yaml", data)
@@ -448,8 +440,8 @@ func TestJSONInvalidEscapes(t *testing.T) {
 	}
 }
 
-// TestJSONRejectsInvalidLiterals locks in the M-33 fix: the JSON parser must
-// reject malformed literals that inferScalar would otherwise accept as strings
+// TestJSONRejectsInvalidLiterals checks that the JSON parser must
+// reject malformed literals instead of reading them as strings
 // (unquoted words, leading-zero/multi-dot/signed numbers).
 func TestJSONRejectsInvalidLiterals(t *testing.T) {
 	cases := []string{
@@ -469,12 +461,12 @@ func TestJSONRejectsInvalidLiterals(t *testing.T) {
 }
 
 // TestJSONAcceptsValidNumbers confirms strict number validation still accepts
-// the full RFC 8259 number grammar (M-33).
+// the full RFC 8259 number grammar.
 func TestJSONAcceptsValidNumbers(t *testing.T) {
 	cases := map[string]any{
-		`{"a": 0}`:        float64(0),
-		`{"a": -0}`:       float64(0),
-		`{"a": 42}`:       float64(42),
+		`{"a": 0}`:        int64(0),
+		`{"a": -0}`:       int64(0),
+		`{"a": 42}`:       int64(42),
 		`{"a": 3.14}`:     float64(3.14),
 		`{"a": 1e5}`:      float64(100000),
 		`{"a": 1.5e-3}`:   float64(0.0015),
@@ -568,7 +560,7 @@ func TestYAMLDocumentMarkers(t *testing.T) {
 	}
 }
 
-// TestYAMLMultiDocumentStreamRejected locks in the M-35 fix: a multi-document
+// TestYAMLMultiDocumentStreamRejected checks that a multi-document
 // YAML stream (two documents separated by ---) must be rejected rather than
 // having document 2's keys silently merged into document 1's root map.
 func TestYAMLMultiDocumentStreamRejected(t *testing.T) {
@@ -584,7 +576,7 @@ func TestYAMLMultiDocumentStreamRejected(t *testing.T) {
 
 // TestYAMLDocumentEndMarkerTerminates confirms a `...` end marker followed by
 // a second document is rejected, and that a single document with a trailing
-// `...` still parses (M-35).
+// `...` still parses.
 func TestYAMLDocumentEndMarkerTerminates(t *testing.T) {
 	// Single document with trailing end marker must still parse.
 	single := []byte("openapi: \"3.0.3\"\n...\n")
@@ -739,7 +731,7 @@ func TestYAMLInlineFlowCollectionColumns(t *testing.T) {
 // TestYAMLVersionScalarTopLevelOnly asserts the openapi/swagger version-scalar
 // special case fires only at the top level. A nested schema property named
 // "openapi" must have its value parsed normally (here a bare number stays a
-// float64, not string-coerced) (L-75).
+// float64, not string-coerced).
 func TestYAMLVersionScalarTopLevelOnly(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
 info:
@@ -779,7 +771,7 @@ components:
 }
 
 // TestYAMLScalarRejectsNaNInf asserts that NaN/Inf scalars are kept as strings
-// rather than float64, so the AST stays JSON-serializable (L-76).
+// rather than float64, so the AST stays JSON-serializable.
 func TestYAMLScalarRejectsNaNInf(t *testing.T) {
 	for _, tc := range []string{"NaN", "nan", "Inf", "+Inf", "-Inf", "inf"} {
 		t.Run(tc, func(t *testing.T) {
@@ -801,7 +793,7 @@ func TestYAMLScalarRejectsNaNInf(t *testing.T) {
 
 // TestYAMLRootMisindentedKeyRejected asserts that a stray over-indented key
 // following a root key with an inline scalar value is rejected rather than
-// silently absorbed into the root map (L-77).
+// silently absorbed into the root map.
 func TestYAMLRootMisindentedKeyRejected(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
   stray: value

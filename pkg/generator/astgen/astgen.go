@@ -1,6 +1,7 @@
 // Package astgen provides a minimal standard-library-only helper for generating
-// Go source files using go/ast, go/token, and go/format. It is the sole Go-source
-// emission path for the generator after the jennifer-to-AST migration.
+// Go source files using go/ast, go/token, and go/format. Every Go file of a
+// generated provider comes from it: File builds one from scratch, and
+// FormatSource renders one whose source is the same for every provider.
 package astgen
 
 import (
@@ -11,6 +12,7 @@ import (
 	"go/token"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -63,7 +65,7 @@ func (f *File) attachPendingComments(decl ast.Decl) {
 	case *ast.GenDecl:
 		d.Doc = cg
 		// Only consume the pending comments once they are actually attached to a
-		// decl that supports a doc comment (L-58: clearing f.pending for an
+		// decl that supports a doc comment (clearing f.pending for an
 		// unsupported decl type would silently drop the queued comments).
 		f.pending = nil
 	case *ast.FuncDecl:
@@ -91,8 +93,8 @@ func (f *File) AddCommentf(formatStr string, args ...any) {
 //
 // A comment queued via AddComment but never attached to a declaration (because
 // the file ends, or a non-commentable decl intervenes) is a generator-author
-// bug: the comment would be silently dropped, with no signal to the author
-// (N-33). AST panics on leftover pending comments so the omission surfaces as
+// bug: the comment would be silently dropped, with no signal to the author.
+// AST panics on leftover pending comments so the omission surfaces as
 // a render error via the render-recovery wrappers instead of disappearing from
 // the emitted file.
 func (f *File) AST() *ast.File {
@@ -125,9 +127,16 @@ func (f *File) Render() ([]byte, error) {
 // alphabetically within each blank-line-separated group), so re-sorting changes
 // nothing. A failure at either step is returned so malformed output surfaces as
 // a render error via renderFileSafely rather than being dropped silently.
+//
+// The file is refused when one of its identifiers, literals or comments is not
+// the single token it stands for, because the output would then contain code
+// that the AST does not (see verifyTokens).
 func FormatGoFile(file *ast.File) ([]byte, error) {
+	if err := verifyTokens(file); err != nil {
+		return nil, fmt.Errorf("verify ast: %w", err)
+	}
 	var buf bytes.Buffer
-	if err := format.Node(&buf, token.NewFileSet(), file); err != nil {
+	if err := format.Node(&buf, layoutFileSet(file), file); err != nil {
 		return nil, fmt.Errorf("format ast: %w", err)
 	}
 	out, err := format.Source(buf.Bytes())
@@ -149,8 +158,12 @@ func RenderExpr(expr ast.Expr) ([]byte, error) {
 	// wrapper is a single var declaration, so there are no inter-decl blank lines
 	// to restore, and format.Source's strict re-parse rejects some expression
 	// forms that format.Node renders validly inside the var wrapper.
+	file := f.AST()
+	if err := verifyTokens(file); err != nil {
+		return nil, fmt.Errorf("verify expr: %w", err)
+	}
 	var buf bytes.Buffer
-	if err := format.Node(&buf, token.NewFileSet(), f.AST()); err != nil {
+	if err := format.Node(&buf, token.NewFileSet(), file); err != nil {
 		return nil, fmt.Errorf("format expr: %w", err)
 	}
 	s := strings.TrimPrefix(buf.String(), "package x\n\nvar _ = ")
@@ -165,7 +178,7 @@ func RenderExpr(expr ast.Expr) ([]byte, error) {
 // finite, well-known set — rather than the old "no dot anywhere ⇒ stdlib"
 // rule — files a dot-less internal module path such as "providers/foo" into
 // the third-party group, where it belongs, instead of misclassifying it as
-// stdlib (N-36).
+// stdlib.
 var stdlibRoots = map[string]struct{}{
 	"archive": {}, "bufio": {}, "builtin": {}, "bytes": {}, "cmp": {},
 	"compress": {}, "container": {}, "context": {}, "crypto": {}, "database": {},
@@ -196,7 +209,7 @@ func isStdlibImport(path string) bool {
 // separate import blocks so the two groups are visually separated by a blank
 // line, matching the grouping goimports produces. go/format does not insert a
 // blank line between specs inside a single import block, so a single combined
-// block would render the groups concatenated with no separation (L-59).
+// block would render the groups concatenated with no separation.
 func (f *File) renderImportDecls() []ast.Decl {
 	var stdlib, thirdParty []string
 	for path := range f.imports {
@@ -235,11 +248,15 @@ func (f *File) importBlock(paths []string) ast.Decl {
 	return &ast.GenDecl{Tok: token.IMPORT, Specs: specs}
 }
 
+// commentText replaces what a line comment cannot hold: a carriage return would
+// end its line in some tools, and the Go scanner rejects the other two.
+var commentText = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\x00", "\uFFFD", "\uFEFF", "\uFFFD")
+
 func commentGroup(lines []string) *ast.CommentGroup {
 	list := make([]*ast.Comment, 0, len(lines))
 	for _, line := range lines {
-		for _, sub := range strings.Split(line, "\n") {
-			list = append(list, &ast.Comment{Text: "// " + sub})
+		for _, sub := range strings.Split(commentText.Replace(line), "\n") {
+			list = append(list, &ast.Comment{Text: "// " + strings.ToValidUTF8(sub, "\uFFFD")})
 		}
 	}
 	return &ast.CommentGroup{List: list}
@@ -265,7 +282,7 @@ func QualExpr(pkg, name string) ast.Expr {
 //
 // An Ellipsis argument must be the final argument: Go requires the variadic
 // parameter to be last, so f(a..., b) is not parseable. A non-final Ellipsis
-// panics here rather than emitting unparseable code downstream (L-57: the prior
+// panics here rather than emitting unparseable code downstream (the prior
 // implementation silently kept any later arguments, producing f(a..., b)).
 func Call(fn ast.Expr, args ...ast.Expr) *ast.CallExpr {
 	call := &ast.CallExpr{Fun: fn, Args: args}
@@ -355,12 +372,6 @@ func TypeAssertExpr(x, typ ast.Expr) *ast.TypeAssertExpr {
 // IndexExpr returns an index expression x[idx].
 func IndexExpr(x, idx ast.Expr) *ast.IndexExpr {
 	return &ast.IndexExpr{X: x, Index: idx}
-}
-
-// SliceExpr returns a slice expression. All bounds are optional; passing nil
-// produces a full slice x[:].
-func SliceExpr(x, low, high ast.Expr) *ast.SliceExpr {
-	return &ast.SliceExpr{X: x, Low: low, High: high}
 }
 
 // Ellipsis returns a variadic argument expression args..., suitable as a
@@ -495,19 +506,9 @@ func IfElse(cond ast.Expr, then, els *ast.BlockStmt) *ast.IfStmt {
 	return &ast.IfStmt{Cond: cond, Body: then, Else: els}
 }
 
-// IfElseIf returns an if statement whose else branch is another if statement.
-func IfElseIf(cond ast.Expr, then *ast.BlockStmt, els *ast.IfStmt) *ast.IfStmt {
-	return &ast.IfStmt{Cond: cond, Body: then, Else: els}
-}
-
 // Block returns a block statement containing the given statements.
 func Block(stmts ...ast.Stmt) *ast.BlockStmt {
 	return &ast.BlockStmt{List: stmts}
-}
-
-// ForStmt returns a C-style for statement.
-func ForStmt(init ast.Stmt, cond ast.Expr, post ast.Stmt, body *ast.BlockStmt) *ast.ForStmt {
-	return &ast.ForStmt{Init: init, Cond: cond, Post: post, Body: body}
 }
 
 // RangeStmt returns a range statement. Pass nil for key or value when omitted.
@@ -528,19 +529,9 @@ func CaseClause(cases ...ast.Expr) *ast.CaseClause {
 	return &ast.CaseClause{List: cases, Body: []ast.Stmt{}}
 }
 
-// TypeSwitchStmt returns a type switch statement.
-func TypeSwitchStmt(init ast.Stmt, body *ast.BlockStmt) *ast.TypeSwitchStmt {
-	return &ast.TypeSwitchStmt{Init: init, Body: body}
-}
-
 // DeclStmt wraps a declaration in a statement.
 func DeclStmt(decl ast.Decl) *ast.DeclStmt {
 	return &ast.DeclStmt{Decl: decl}
-}
-
-// LabeledStmt returns a labeled statement.
-func LabeledStmt(label string, stmt ast.Stmt) *ast.LabeledStmt {
-	return &ast.LabeledStmt{Label: Ident(label), Stmt: stmt}
 }
 
 // FuncDecl returns a simple function declaration without parameters or results.
@@ -614,9 +605,19 @@ func Field(name string, typ ast.Expr, tag string) *ast.Field {
 		f.Names = []*ast.Ident{Ident(name)}
 	}
 	if tag != "" {
-		f.Tag = &ast.BasicLit{Kind: token.STRING, Value: fmt.Sprintf("`%s`", tag)}
+		f.Tag = tagLit(tag)
 	}
 	return f
+}
+
+// tagLit returns the literal for a struct tag: the conventional raw string, or
+// an interpreted one when the tag holds something that a raw string cannot,
+// such as a backtick from a property name.
+func tagLit(tag string) *ast.BasicLit {
+	if strconv.CanBackquote(tag) {
+		return &ast.BasicLit{Kind: token.STRING, Value: "`" + tag + "`"}
+	}
+	return Lit(tag)
 }
 
 // FieldGroup returns a field list containing the supplied fields.
@@ -634,17 +635,12 @@ func SliceType(elem ast.Expr) *ast.ArrayType {
 	return &ast.ArrayType{Elt: elem}
 }
 
-// ArrayType returns an array type [length]elem.
-func ArrayType(length, elem ast.Expr) *ast.ArrayType {
-	return &ast.ArrayType{Len: length, Elt: elem}
-}
-
 // InterfaceType returns an interface type with the given methods. An empty
 // method set renders as interface{}.
 //
 // Methods is always a non-nil (possibly empty) FieldList: go/printer
 // dereferences x.Methods.List unconditionally when rendering an interface, so a
-// nil Methods panics go/format instead of rendering interface{} (L-60).
+// nil Methods panics go/format instead of rendering interface{}.
 func InterfaceType(methods ...*ast.Field) *ast.InterfaceType {
 	return &ast.InterfaceType{Methods: FieldGroup(methods...)}
 }
@@ -653,6 +649,65 @@ func InterfaceType(methods ...*ast.Field) *ast.InterfaceType {
 // elements.
 func CompositeLit(typ ast.Expr, elems ...ast.Expr) *ast.CompositeLit {
 	return &ast.CompositeLit{Type: typ, Elts: elems}
+}
+
+// multilinePos marks a composite literal that layoutFileSet lays out.
+const multilinePos token.Pos = 1
+
+// MultilineCompositeLit is CompositeLit with each element on its own line.
+// Elements are key:value expressions whose keys are literals, and the literal
+// must be the value of a top-level variable or an element of another one.
+func MultilineCompositeLit(typ ast.Expr, elems ...ast.Expr) *ast.CompositeLit {
+	return &ast.CompositeLit{Type: typ, Lbrace: multilinePos, Elts: elems}
+}
+
+// layoutFileSet returns the file set to print file with. The printer breaks a
+// line where the positions of two nodes are on different lines, and nodes built
+// by this package have no positions. So this gives the parts of every
+// MultilineCompositeLit one, in a file set where each position is a line.
+func layoutFileSet(file *ast.File) *token.FileSet {
+	line := multilinePos
+	var layout func(ast.Node)
+	layout = func(n ast.Node) {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok || lit.Lbrace == token.NoPos {
+			return
+		}
+		lit.Lbrace = line
+		for _, elem := range lit.Elts {
+			line++
+			kv, ok := elem.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			if key, ok := kv.Key.(*ast.BasicLit); ok {
+				key.ValuePos = line
+			}
+			layout(kv.Value)
+		}
+		line++
+		lit.Rbrace = line
+	}
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			if vs, ok := spec.(*ast.ValueSpec); ok {
+				for _, value := range vs.Values {
+					layout(value)
+				}
+			}
+		}
+	}
+	fset := token.NewFileSet()
+	lines := make([]int, line)
+	for i := range lines {
+		lines[i] = i
+	}
+	fset.AddFile("", 1, int(line)).SetLines(lines)
+	return fset
 }
 
 // KeyValue returns a key:value expression with an identifier key.
@@ -693,9 +748,4 @@ func UnaryPtr(x ast.Expr) *ast.UnaryExpr {
 // Inc returns an increment statement x++.
 func Inc(x ast.Expr) *ast.IncDecStmt {
 	return &ast.IncDecStmt{X: x, Tok: token.INC}
-}
-
-// Dec returns a decrement statement x--.
-func Dec(x ast.Expr) *ast.IncDecStmt {
-	return &ast.IncDecStmt{X: x, Tok: token.DEC}
 }

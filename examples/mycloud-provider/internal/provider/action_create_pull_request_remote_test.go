@@ -4,12 +4,15 @@ import (
 	"context"
 	"testing"
 )
-import "github.com/hashicorp/terraform-plugin-framework/action"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/action"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
 
 // TestCreatePullRequestAction_Invoke_Happy exercises CreatePullRequestAction.invokeRemote against an httptest mock: happy path returns the success status with no errors; the response body is not decoded.
 func TestCreatePullRequestAction_Invoke_Happy(t *testing.T) {
-	r := &CreatePullRequestAction{client: newMockClientStatus(t, 201, "{}")}
-	m := CreatePullRequestActionModel{}
+	r := &CreatePullRequestAction{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/organizations/example-id/projects/example-id/pull_requests", body: "{\"body\":\"value of body\",\"html_url\":\"value of html_url\",\"id\":1,\"merged\":true,\"number\":1,\"organization\":\"value of body_organization\",\"project\":\"value of body_project\",\"pull_number\":1,\"state\":\"value of state\",\"title\":\"value of title\"}"}, 200, "{}"))}
+	m := CreatePullRequestActionModel{Body: types.StringValue("value of body"), BodyOrganization: types.StringValue("value of body_organization"), BodyProject: types.StringValue("value of body_project"), HtmlUrl: types.StringValue("value of html_url"), Id: types.Int64Value(1), Merged: types.BoolValue(true), Number: types.Int64Value(1), Organization: types.StringValue("example-id"), Project: types.StringValue("example-id"), PullNumber: types.Int64Value(1), State: types.StringValue("value of state"), Title: types.StringValue("value of title")}
 	resp := &action.InvokeResponse{}
 	r.invokeRemote(context.Background(), &m, resp)
 	requireNoErrors(t, resp.Diagnostics)

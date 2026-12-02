@@ -30,8 +30,8 @@ type CreatePullRequestAction struct {
 // CreatePullRequestActionModel describes the action configuration shape.
 type CreatePullRequestActionModel struct {
 	Body             types.String `tfsdk:"body"`
-	BodyOrganization types.String `tfsdk:"body_organization" json:"organization"`
-	BodyProject      types.String `tfsdk:"body_project" json:"project"`
+	BodyOrganization types.String `tfsdk:"body_organization" jsonname:"organization"`
+	BodyProject      types.String `tfsdk:"body_project" jsonname:"project"`
 	HtmlUrl          types.String `tfsdk:"html_url"`
 	Id               types.Int64  `tfsdk:"id"`
 	Merged           types.Bool   `tfsdk:"merged"`
@@ -77,7 +77,7 @@ func (r *CreatePullRequestAction) invokeRemote(ctx context.Context, config *Crea
 	reqPath := "/organizations/{organization}/projects/{project}/pull_requests"
 	reqPath = strings.ReplaceAll(reqPath, "{organization}", url.PathEscape(config.Organization.ValueString()))
 	reqPath = strings.ReplaceAll(reqPath, "{project}", url.PathEscape(config.Project.ValueString()))
-	body, err := modelToJSONMap(&config)
+	body, err := requestBody(config, "body", "body_organization", "body_project", "html_url", "id", "merged", "number", "pull_number", "state", "title")
 	if err != nil {
 		resp.Diagnostics.AddError("Error invoking mycloud_create_pull_request", fmt.Sprintf("Could not build request body: %s", err))
 		return
@@ -99,7 +99,7 @@ func (r *CreatePullRequestAction) invokeRemote(ctx context.Context, config *Crea
 		return
 	}
 	defer httpResp.Body.Close()
-	if !(httpResp.StatusCode == 201) {
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
 		apiErr, err := client.NewAPIError(httpResp)
 		if err != nil {
 			resp.Diagnostics.AddError("Error invoking mycloud_create_pull_request", fmt.Sprintf("Could not read error response: %s", err))

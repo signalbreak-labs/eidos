@@ -1,0 +1,15 @@
+provider:
+    name: composite-upsert-api
+    display_name: terraform-provider-composite-upsert-api
+    version: 0.1.0
+    description: A reference spec exercising composite-identity PUT-as-create (upsert) inference.
+    protocol_version: 6
+resource_overrides:
+    - operation: upsertNotifMeta
+      resource_name: notif_meta_config
+      id_attribute: id
+      import_format: '{notif_type}:{task_id}'
+      computed_attributes:
+        - id
+      description: Manages the notif meta config resource.
+generate_terraform_tests: false

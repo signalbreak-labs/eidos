@@ -2,9 +2,7 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -89,7 +87,7 @@ func (d *GetMemberDataSource) readRemote(ctx context.Context, config *GetMemberD
 		resp.Diagnostics.AddError("Error reading mycloud_get_member", "The requested resource was not found.")
 		return
 	}
-	if !(httpResp.StatusCode == 200) {
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
 		apiErr, err := client.NewAPIError(httpResp)
 		if err != nil {
 			resp.Diagnostics.AddError("Error reading mycloud_get_member", fmt.Sprintf("Could not read error response: %s", err))
@@ -98,10 +96,8 @@ func (d *GetMemberDataSource) readRemote(ctx context.Context, config *GetMemberD
 		resp.Diagnostics.AddError("Error reading mycloud_get_member", apiErr.Error())
 		return
 	}
-	var data map[string]any
-	decoder := json.NewDecoder(httpResp.Body)
-	decoder.UseNumber()
-	if err := decoder.Decode(&data); err != nil && err != io.EOF {
+	data, err := decodeResponse(httpResp, "")
+	if err != nil {
 		resp.Diagnostics.AddError("Error reading mycloud_get_member", fmt.Sprintf("Could not decode response body: %s", err))
 		return
 	}

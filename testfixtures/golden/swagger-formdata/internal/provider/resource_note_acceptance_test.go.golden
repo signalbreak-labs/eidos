@@ -1,0 +1,42 @@
+package provider
+
+import (
+	"fmt"
+	"testing"
+)
+import (
+	providerserver "github.com/hashicorp/terraform-plugin-framework/providerserver"
+	tfprotov6 "github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	resource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+func testAccNoteResourceConfig(serverURL string, name string) string {
+	return fmt.Sprintf("provider \"form-data-api\" {\n  endpoint = \"%s\"\n}\nresource \"form-data-api_note\" \"example\" {\n  body = \"%s\"\n  pages = 0\n  pinned = true\n  title = \"example\"\n}\n", serverURL, name)
+}
+
+// newNoteResourceMockServer starts an API with the operations of NoteResource.
+func newNoteResourceMockServer() *mockServer {
+	server := newMockServer()
+	server.create = mockOperation{method: "POST", path: "/notes", status: 201}
+	server.read = mockOperation{method: "GET", path: "/notes/{note_id}", status: 200}
+	server.update = mockOperation{method: "PUT", path: "/notes/{note_id}", status: 200}
+	server.remove = mockOperation{method: "DELETE", path: "/notes/{note_id}", status: 204}
+	server.identifier = []string{"noteId"}
+	server.newIdentifier = "example-id"
+	server.properties = map[string][]string{"note_id": []string{"noteId"}}
+	server.kinds = map[string]string{"pages": "number", "pinned": "boolean"}
+	return server
+}
+
+// testAccNoteResourceCase creates, updates, imports and destroys the resource.
+func testAccNoteResourceCase(server *mockServer) resource.TestCase {
+	return resource.TestCase{ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"form-data-api": providerserver.NewProtocol6WithError(New("test")())}, CheckDestroy: server.checkDestroy, Steps: []resource.TestStep{resource.TestStep{Config: testAccNoteResourceConfig(server.URL, "example"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("form-data-api_note.example", "note_id"), resource.TestCheckResourceAttr("form-data-api_note.example", "body", "example"))}, resource.TestStep{Config: testAccNoteResourceConfig(server.URL, "updated"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("form-data-api_note.example", "note_id"), resource.TestCheckResourceAttr("form-data-api_note.example", "body", "updated"))}, resource.TestStep{ResourceName: "form-data-api_note.example", ImportState: true, ImportStateIdFunc: importID("form-data-api_note.example", "", "note_id"), ImportStateVerify: true, ImportStateVerifyIdentifierAttribute: "note_id"}}}
+}
+
+// TestAccNoteResourceLifecycle verifies create, update, delete, and import flows against a mock API.
+// It runs Terraform, so it is skipped unless TF_ACC is set (see make testacc).
+func TestAccNoteResourceLifecycle(t *testing.T) {
+	server := newNoteResourceMockServer()
+	defer server.Close()
+	resource.Test(t, testAccNoteResourceCase(server))
+}

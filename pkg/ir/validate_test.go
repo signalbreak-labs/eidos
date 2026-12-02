@@ -7,7 +7,7 @@ import (
 
 // TestValidateProviderIR_ValidSchema verifies that a well-formed provider IR
 // (the shape the transformer produces) validates clean — the wiring added for
-// N-48 must not false-positive on legitimate IR.
+// Validation must not false-positive on legitimate IR.
 func TestValidateProviderIR_ValidSchema(t *testing.T) {
 	provider := &ProviderIR{
 		Name: "mycloud",
@@ -22,7 +22,8 @@ func TestValidateProviderIR_ValidSchema(t *testing.T) {
 		},
 		Resources: []ResourceIR{
 			{
-				Name: "pet",
+				Name:     "pet",
+				TypeName: "mycloud_pet",
 				Schema: ObjectSchemaIR{
 					Attributes: []AttributeIR{
 						{Name: "id", Computed: true, Schema: SchemaIR{Type: TypeString}},
@@ -60,7 +61,8 @@ func TestValidateProviderIR_ReportsTypeAndCollection(t *testing.T) {
 		Name: "mycloud",
 		DataSources: []DataSourceIR{
 			{
-				Name: "pets",
+				Name:     "pets",
+				TypeName: "mycloud_pets",
 				Schema: ObjectSchemaIR{
 					Attributes: []AttributeIR{
 						{
@@ -136,7 +138,8 @@ func TestValidateProviderIR_RecursesAllNodeKinds(t *testing.T) {
 		Name: "mycloud",
 		Resources: []ResourceIR{
 			{
-				Name: "pet",
+				Name:     "pet",
+				TypeName: "mycloud_pet",
 				Schema: ObjectSchemaIR{
 					Attributes: []AttributeIR{
 						// Collection element type recursion.
@@ -204,7 +207,8 @@ func TestValidateProviderIR_RecursesAllNodeKinds(t *testing.T) {
 							Schema: SchemaIR{
 								Blocks: []BlockIR{
 									{
-										Name: "inner",
+										Name:        "inner",
+										NestingMode: NestingSingle,
 										Schema: ObjectSchemaIR{
 											Attributes: []AttributeIR{
 												{Name: "mode", Optional: true, Schema: SchemaIR{Type: TypeString}},
@@ -218,7 +222,8 @@ func TestValidateProviderIR_RecursesAllNodeKinds(t *testing.T) {
 					// Block recursion (validateObjectSchema → Blocks).
 					Blocks: []BlockIR{
 						{
-							Name: "settings",
+							Name:        "settings",
+							NestingMode: NestingSingle,
 							Schema: ObjectSchemaIR{
 								Attributes: []AttributeIR{
 									{Name: "mode", Optional: true, Schema: SchemaIR{Type: TypeString}},
@@ -238,7 +243,8 @@ func TestValidateProviderIR_RecursesAllNodeKinds(t *testing.T) {
 		// Action config-schema recursion.
 		Actions: []ActionIR{
 			{
-				Name: "reboot",
+				Name:     "reboot",
+				TypeName: "mycloud_reboot",
 				ConfigSchema: ObjectSchemaIR{
 					Attributes: []AttributeIR{
 						{Name: "force", Optional: true, Schema: SchemaIR{Type: TypeBool}},
@@ -250,6 +256,7 @@ func TestValidateProviderIR_RecursesAllNodeKinds(t *testing.T) {
 		EphemeralResources: []EphemeralResourceIR{
 			{
 				Name:         "session",
+				TypeName:     "mycloud_session",
 				ConfigSchema: ObjectSchemaIR{},
 				ResultSchema: ObjectSchemaIR{
 					Attributes: []AttributeIR{
@@ -260,7 +267,8 @@ func TestValidateProviderIR_RecursesAllNodeKinds(t *testing.T) {
 		},
 		ListResources: []ListResourceIR{
 			{
-				Name: "pets",
+				Name:     "pets",
+				TypeName: "mycloud_pets",
 				ConfigSchema: ObjectSchemaIR{
 					Attributes: []AttributeIR{
 						{Name: "limit", Optional: true, Schema: SchemaIR{Type: TypeFloat}},
@@ -294,11 +302,13 @@ func TestValidateProviderIR_ErrorPropagatesFromDeepNode(t *testing.T) {
 		Name: "mycloud",
 		Resources: []ResourceIR{
 			{
-				Name: "pet",
+				Name:     "pet",
+				TypeName: "mycloud_pet",
 				Schema: ObjectSchemaIR{
 					Blocks: []BlockIR{
 						{
-							Name: "settings",
+							Name:        "settings",
+							NestingMode: NestingSingle,
 							Schema: ObjectSchemaIR{
 								Attributes: []AttributeIR{
 									{
@@ -323,5 +333,51 @@ func TestValidateProviderIR_ErrorPropagatesFromDeepNode(t *testing.T) {
 	}
 	if !strings.Contains(errs[0].Error(), "resources[0].schema.blocks[0].schema.attributes[0].schema") {
 		t.Errorf("error path %q does not identify the deep offending node", errs[0])
+	}
+}
+
+// Each of these would otherwise surface as generated code that does not compile
+// or that Terraform rejects.
+func TestValidateProviderIR_ReportsBrokenInvariants(t *testing.T) {
+	str := SchemaIR{Type: TypeString}
+	attributes := func(attrs ...AttributeIR) ObjectSchemaIR { return ObjectSchemaIR{Attributes: attrs} }
+	resource := func(schema ObjectSchemaIR) *ProviderIR {
+		return &ProviderIR{Resources: []ResourceIR{{Name: "pet", TypeName: "x_pet", Schema: schema}}}
+	}
+	nested := func(attrs ...AttributeIR) SchemaIR {
+		return SchemaIR{Collection: &CollectionType{Kind: List, ElementType: SchemaIR{Attributes: attrs}}}
+	}
+	mapping := &OperationMappingIR{Method: "POST", PathTemplate: "/x"}
+	for name, tc := range map[string]struct {
+		provider *ProviderIR
+		want     string
+	}{
+		"resource without name":       {&ProviderIR{Resources: []ResourceIR{{TypeName: "x_pet"}}}, "resources[0] has no name"},
+		"action without type name":    {&ProviderIR{Actions: []ActionIR{{Name: "run"}}}, "actions[0] has no type name"},
+		"function without name":       {&ProviderIR{Functions: []FunctionIR{{ReturnType: str}}}, "functions[0] has no name"},
+		"attribute without name":      {resource(attributes(AttributeIR{Schema: str})), "resources[0].schema.attributes[0] has no name"},
+		"duplicate attribute":         {resource(attributes(AttributeIR{Name: "a", Schema: str}, AttributeIR{Name: "a", Schema: str})), `the name "a" is already used`},
+		"duplicate nested attribute":  {resource(attributes(AttributeIR{Name: "l", Schema: nested(AttributeIR{Name: "a", Schema: str}, AttributeIR{Name: "a", Schema: str})})), "element_type.attributes[1]"},
+		"required and computed":       {resource(attributes(AttributeIR{Name: "a", Required: true, Computed: true, Schema: str})), `attribute "a" is required`},
+		"nested required or optional": {resource(attributes(AttributeIR{Name: "l", Schema: nested(AttributeIR{Name: "a", Required: true, Optional: true, Schema: str})})), `attribute "a" is required`},
+		"block named like attribute": {
+			resource(ObjectSchemaIR{Attributes: []AttributeIR{{Name: "a", Schema: str}}, Blocks: []BlockIR{{Name: "a", NestingMode: NestingList}}}),
+			`the name "a" is already used`,
+		},
+		"unknown nesting mode":       {resource(ObjectSchemaIR{Blocks: []BlockIR{{Name: "b", NestingMode: "bogus"}}}), `unknown nesting mode "bogus"`},
+		"primitive with attributes":  {resource(attributes(AttributeIR{Name: "a", Schema: SchemaIR{Type: TypeString, Attributes: []AttributeIR{{Name: "b", Schema: str}}}})), "attributes or blocks"},
+		"renew flag without mapping": {&ProviderIR{EphemeralResources: []EphemeralResourceIR{{Name: "e", TypeName: "x_e", HasRenew: true}}}, "has_renew"},
+		"close mapping without flag": {&ProviderIR{EphemeralResources: []EphemeralResourceIR{{Name: "e", TypeName: "x_e", CloseMapping: mapping}}}, "has_close"},
+	} {
+		errs := ValidateProviderIR(tc.provider)
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), tc.want) {
+			t.Errorf("%s: errors = %v, want one containing %q", name, errs, tc.want)
+		}
+	}
+
+	// The index alone does not tell a user which construct is affected.
+	errs := ValidateProviderIR(resource(attributes(AttributeIR{Schema: str})))
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "x_pet") {
+		t.Errorf("errors = %v, want the construct's type name", errs)
 	}
 }

@@ -1,0 +1,370 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+)
+import (
+	client "github.com/composite-upsert-api/terraform-provider-composite-upsert-api/internal/client"
+	path "github.com/hashicorp/terraform-plugin-framework/path"
+	resource "github.com/hashicorp/terraform-plugin-framework/resource"
+	schema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	planmodifier "github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	stringplanmodifier "github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	types "github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// Compile-time interface assertions.
+var (
+	_ resource.Resource                = (*NotifMetaConfigResource)(nil)
+	_ resource.ResourceWithImportState = (*NotifMetaConfigResource)(nil)
+	_ resource.ResourceWithConfigure   = (*NotifMetaConfigResource)(nil)
+)
+
+// NotifMetaConfigResource is the generated Terraform managed resource implementation.
+type NotifMetaConfigResource struct {
+	client *client.Client
+}
+
+// NotifMetaConfigResourceModel describes the Terraform state and plan shape for NotifMetaConfigResource.
+type NotifMetaConfigResourceModel struct {
+	Enabled   types.Bool   `tfsdk:"enabled"`
+	Id        types.String `tfsdk:"id"`
+	NotifType types.String `tfsdk:"notif_type" jsonname:"notifType"`
+	TaskId    types.String `tfsdk:"task_id" jsonname:"taskId"`
+}
+
+// Metadata returns the resource type name.
+func (r *NotifMetaConfigResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = "composite-upsert-api_notif_meta_config"
+}
+
+// Schema returns the Terraform schema for this resource.
+func (r *NotifMetaConfigResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{MarkdownDescription: "Manages the notif meta config resource.", Attributes: map[string]schema.Attribute{"enabled": schema.BoolAttribute{Required: true}, "id": schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}}, "notif_type": schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}}, "task_id": schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}}}}
+}
+
+// Create provisions the remote resource and stores the resulting state.
+func (r *NotifMetaConfigResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan NotifMetaConfigResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	created := r.createRemote(ctx, &plan, resp)
+	if !created {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// createRemote sends the create request and fills the unknown values of plan from the response. It returns true when the API accepted the request, also when there are errors: the object exists then, and plan is its state.
+func (r *NotifMetaConfigResource) createRemote(ctx context.Context, plan *NotifMetaConfigResourceModel, resp *resource.CreateResponse) (created bool) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Client Not Configured", "The API client was not set on the resource. The provider Configure method must run before resource operations; this is a bug in the generated provider.")
+		return
+	}
+	if missingValue(plan.NotifType) {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", noPathValue("notif_type", "/notification/event/notifMetaConfig/{notifType}/{taskId}"))
+		return
+	}
+	if missingValue(plan.TaskId) {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", noPathValue("task_id", "/notification/event/notifMetaConfig/{notifType}/{taskId}"))
+		return
+	}
+	body, err := modelToJSONMap(&plan)
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not build request body: %s", err))
+		return
+	}
+	omitFromBody(body, []string{"id"}, []string{"notifType"}, []string{"taskId"})
+	payload, err := json.Marshal(body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not encode request body: %s", err))
+		return
+	}
+	reqPath := "/notification/event/notifMetaConfig/{notifType}/{taskId}"
+	reqPath = strings.ReplaceAll(reqPath, "{notifType}", url.PathEscape(plan.NotifType.ValueString()))
+	reqPath = strings.ReplaceAll(reqPath, "{taskId}", url.PathEscape(plan.TaskId.ValueString()))
+	httpReq, err := r.client.NewRequest(ctx, http.MethodPut, reqPath, bytes.NewReader(payload))
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not build request: %s", err))
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpResp, err := r.client.Do(httpReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not send request: %s", err))
+		return
+	}
+	defer httpResp.Body.Close()
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
+		apiErr, err := client.NewAPIError(httpResp)
+		if err != nil {
+			resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not read error response: %s", err))
+			return
+		}
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", apiErr.Error())
+		return
+	}
+	created = true
+	value, err := decodeBody(httpResp.Body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", fmt.Sprintf("The API accepted the request, but its response is not valid. Could not decode response body: %s", err))
+	}
+	data, _, err := selectObject(value, false, "")
+	if err != nil {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", fmt.Sprintf("The API accepted the request, but its response is not the expected one. Could not decode response body: %s", err))
+	}
+	if err := settleModel(plan, nil, data); err != nil {
+		resp.Diagnostics.AddError("Error creating composite-upsert-api_notif_meta_config", fmt.Sprintf("The API accepted the request, but parts of its response do not match the schema. Could not map response to state: %s", err))
+	}
+	return
+}
+
+// Read refreshes the Terraform state with the latest remote values.
+func (r *NotifMetaConfigResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state NotifMetaConfigResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	removed := r.readRemote(ctx, &state, resp)
+	if removed {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// readRemote sends the read request and updates state from the response. It returns removed=true when the object does not exist anymore.
+func (r *NotifMetaConfigResource) readRemote(ctx context.Context, state *NotifMetaConfigResourceModel, resp *resource.ReadResponse) (removed bool) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Client Not Configured", "The API client was not set on the resource. The provider Configure method must run before resource operations; this is a bug in the generated provider.")
+		return
+	}
+	if missingValue(state.NotifType) {
+		resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", noAddress("notif_type", "/notification/event/notifMetaConfig/{notifType}/{taskId}"))
+		return
+	}
+	if missingValue(state.TaskId) {
+		resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", noAddress("task_id", "/notification/event/notifMetaConfig/{notifType}/{taskId}"))
+		return
+	}
+	reqPath := "/notification/event/notifMetaConfig/{notifType}/{taskId}"
+	reqPath = strings.ReplaceAll(reqPath, "{notifType}", url.PathEscape(state.NotifType.ValueString()))
+	reqPath = strings.ReplaceAll(reqPath, "{taskId}", url.PathEscape(state.TaskId.ValueString()))
+	httpReq, err := r.client.NewRequest(ctx, http.MethodGet, reqPath, nil)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not build request: %s", err))
+		return
+	}
+	httpResp, err := r.client.Do(httpReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not send request: %s", err))
+		return
+	}
+	defer httpResp.Body.Close()
+	if httpResp.StatusCode == http.StatusNotFound {
+		removed = true
+		return
+	}
+	if !(httpResp.StatusCode == 200) {
+		apiErr, err := client.NewAPIError(httpResp)
+		if err != nil {
+			resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not read error response: %s", err))
+			return
+		}
+		resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", apiErr.Error())
+		return
+	}
+	value, err := decodeBody(httpResp.Body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not decode response body: %s", err))
+		return
+	}
+	data, found, err := selectObject(value, false, state.Id.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not decode response body: %s", err))
+		return
+	}
+	if !found {
+		removed = true
+		return
+	}
+	if err := readModel(state, data); err != nil {
+		resp.Diagnostics.AddError("Error reading composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not map response to state: %s", err))
+		return
+	}
+	return
+}
+
+// Update modifies the remote resource to match the desired plan.
+func (r *NotifMetaConfigResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan NotifMetaConfigResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	var state NotifMetaConfigResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	updated := r.updateRemote(ctx, &plan, &state, resp)
+	if !updated {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// updateRemote sends the update request for the object in state, and fills the unknown values of plan from the response and state. It returns true when the API accepted the request, also when there are errors: plan is the new state then.
+func (r *NotifMetaConfigResource) updateRemote(ctx context.Context, plan *NotifMetaConfigResourceModel, state *NotifMetaConfigResourceModel, resp *resource.UpdateResponse) (updated bool) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Client Not Configured", "The API client was not set on the resource. The provider Configure method must run before resource operations; this is a bug in the generated provider.")
+		return
+	}
+	input := *plan
+	if err := fillModel(&input, state); err != nil {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not build request body: %s", err))
+		return
+	}
+	if missingValue(state.NotifType) {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", noAddress("notif_type", "/notification/event/notifMetaConfig/{notifType}/{taskId}"))
+		return
+	}
+	if missingValue(state.TaskId) {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", noAddress("task_id", "/notification/event/notifMetaConfig/{notifType}/{taskId}"))
+		return
+	}
+	body, err := modelToJSONMap(&input)
+	if err != nil {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not build request body: %s", err))
+		return
+	}
+	omitFromBody(body, []string{"id"}, []string{"notifType"}, []string{"taskId"})
+	payload, err := json.Marshal(body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not encode request body: %s", err))
+		return
+	}
+	reqPath := "/notification/event/notifMetaConfig/{notifType}/{taskId}"
+	reqPath = strings.ReplaceAll(reqPath, "{notifType}", url.PathEscape(state.NotifType.ValueString()))
+	reqPath = strings.ReplaceAll(reqPath, "{taskId}", url.PathEscape(state.TaskId.ValueString()))
+	httpReq, err := r.client.NewRequest(ctx, http.MethodPut, reqPath, bytes.NewReader(payload))
+	if err != nil {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not build request: %s", err))
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpResp, err := r.client.Do(httpReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not send request: %s", err))
+		return
+	}
+	defer httpResp.Body.Close()
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
+		apiErr, err := client.NewAPIError(httpResp)
+		if err != nil {
+			resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not read error response: %s", err))
+			return
+		}
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", apiErr.Error())
+		return
+	}
+	updated = true
+	value, err := decodeBody(httpResp.Body)
+	if err != nil {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("The API accepted the request, but its response is not valid. Could not decode response body: %s", err))
+	}
+	data, _, err := selectObject(value, false, "")
+	if err != nil {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("The API accepted the request, but its response is not the expected one. Could not decode response body: %s", err))
+	}
+	if err := settleModel(plan, state, data); err != nil {
+		resp.Diagnostics.AddError("Error updating composite-upsert-api_notif_meta_config", fmt.Sprintf("The API accepted the request, but parts of its response do not match the schema. Could not map response to state: %s", err))
+	}
+	return
+}
+
+// Delete destroys the remote resource.
+func (r *NotifMetaConfigResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state NotifMetaConfigResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	r.deleteRemote(ctx, &state, resp)
+}
+
+// deleteRemote sends the delete request. An object that does not exist anymore counts as deleted.
+func (r *NotifMetaConfigResource) deleteRemote(ctx context.Context, state *NotifMetaConfigResourceModel, resp *resource.DeleteResponse) {
+	if r.client == nil {
+		resp.Diagnostics.AddError("Client Not Configured", "The API client was not set on the resource. The provider Configure method must run before resource operations; this is a bug in the generated provider.")
+		return
+	}
+	if missingValue(state.NotifType) {
+		resp.Diagnostics.AddError("Error deleting composite-upsert-api_notif_meta_config", noAddress("notif_type", "/notification/event/notifMetaConfig/{notifType}/{taskId}"))
+		return
+	}
+	if missingValue(state.TaskId) {
+		resp.Diagnostics.AddError("Error deleting composite-upsert-api_notif_meta_config", noAddress("task_id", "/notification/event/notifMetaConfig/{notifType}/{taskId}"))
+		return
+	}
+	reqPath := "/notification/event/notifMetaConfig/{notifType}/{taskId}"
+	reqPath = strings.ReplaceAll(reqPath, "{notifType}", url.PathEscape(state.NotifType.ValueString()))
+	reqPath = strings.ReplaceAll(reqPath, "{taskId}", url.PathEscape(state.TaskId.ValueString()))
+	httpReq, err := r.client.NewRequest(ctx, http.MethodDelete, reqPath, nil)
+	if err != nil {
+		resp.Diagnostics.AddError("Error deleting composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not build request: %s", err))
+		return
+	}
+	httpResp, err := r.client.Do(httpReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error deleting composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not send request: %s", err))
+		return
+	}
+	defer httpResp.Body.Close()
+	if httpResp.StatusCode == http.StatusNotFound {
+		return
+	}
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
+		apiErr, err := client.NewAPIError(httpResp)
+		if err != nil {
+			resp.Diagnostics.AddError("Error deleting composite-upsert-api_notif_meta_config", fmt.Sprintf("Could not read error response: %s", err))
+			return
+		}
+		resp.Diagnostics.AddError("Error deleting composite-upsert-api_notif_meta_config", apiErr.Error())
+		return
+	}
+}
+
+// Configure stores the API client supplied by the provider.
+func (r *NotifMetaConfigResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected Resource Configure Type", fmt.Sprintf("Expected *client.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData))
+		return
+	}
+	r.client = c
+}
+
+// ImportState imports an existing remote resource into Terraform state.
+func (r *NotifMetaConfigResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	notifMetaConfigImportIDParts := strings.Split(req.ID, ":")
+	if len(notifMetaConfigImportIDParts) != 2 || slices.Contains(notifMetaConfigImportIDParts, "") {
+		resp.Diagnostics.AddError("Unexpected Import Identifier", fmt.Sprintf("Expected import identifier with format \"{notif_type}:{task_id}\". Got %q.", req.ID))
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("notif_type"), notifMetaConfigImportIDParts[0])...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("task_id"), notifMetaConfigImportIDParts[1])...)
+}

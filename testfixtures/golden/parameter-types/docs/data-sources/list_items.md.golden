@@ -1,0 +1,32 @@
+---
+page_title: "parameter-types-api_list_items Data Source - parameter-types-api"
+subcategory: ""
+description: |-
+  List items
+---
+
+# parameter-types-api_list_items Data Source
+
+List items
+
+~> **Note:** This data source is not yet wired to a remote API endpoint. Invoking it fails with an explicit "not wired" diagnostic instead of calling the API. The OpenAPI operations it was inferred from could not be resolved into a complete mapping; consult the eidos generation warnings for the exact cause.
+
+## Example Usage
+
+```terraform
+data "parameter-types-api_list_items" "example" {
+  page     = 0
+  per_page = 0
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `page` (Number, optional)
+* `per_page` (Number, optional)
+
+

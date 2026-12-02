@@ -13,8 +13,8 @@ var pathParamRegex = regexp.MustCompile(`\{[^}]*\}`)
 // camelCase, PascalCase, kebab-case, space-separated phrases, and mixed inputs.
 // Identifiers that would begin with a digit (e.g. "2fa" -> "2_fa") are prefixed
 // with "x", since neither Go identifiers nor Terraform/HCL identifiers may start
-// with a digit; the prefix is idempotent (ToSnakeCase("x2_fa") == "x2_fa")
-// (L-99). DeriveOperationID and NormalizeOperationID inherit this guard because
+// with a digit; the prefix is idempotent (ToSnakeCase("x2_fa") == "x2_fa").
+// DeriveOperationID and NormalizeOperationID inherit this guard because
 // they delegate to ToSnakeCase.
 //
 // A leading sign immediately followed by a digit ("+1", "-1") is preserved as a
@@ -22,14 +22,19 @@ var pathParamRegex = regexp.MustCompile(`\{[^}]*\}`)
 // reaction-rollup "+1" and "-1" sanitize to distinct attributes ("plus_1" and
 // "minus_1") instead of both collapsing to "x1" and colliding in the generated
 // schema map.
+//
+// The result is ASCII, because Terraform accepts nothing else in the name of an
+// attribute: "größe" becomes "grosse", and letters without an ASCII spelling
+// are written as their code points ("名前" becomes "u21517_u21069"). It is empty
+// when s has no letter and no digit.
 func ToSnakeCase(s string) string {
-	s = replaceLeadingSign(s)
+	s = replaceLeadingSign(asciiLetters(s))
 	words := splitWords(s)
 	if len(words) == 0 {
 		return ""
 	}
 	for i, w := range words {
-		words[i] = strings.ToLower(w)
+		words[i] = asciiWord(w)
 	}
 	result := strings.Join(words, "_")
 	if result != "" {
@@ -65,7 +70,7 @@ func replaceLeadingSign(s string) string {
 // reservedRootNames are Terraform root attribute/block names that a schema
 // attribute may not use (the framework rejects them as reserved). A spec
 // property that normalizes to one of these (e.g. SSO provider settings'
-// "provider") is suffixed with "_" so the generated schema stays valid (G14).
+// "provider") is suffixed with "_" so the generated schema stays valid.
 var reservedRootNames = map[string]bool{
 	"provider": true, "provisioner": true, "connection": true,
 	"count": true, "depends_on": true, "for_each": true, "lifecycle": true,
@@ -73,9 +78,14 @@ var reservedRootNames = map[string]bool{
 
 // SanitizeAttributeName returns a Terraform-valid attribute name for a spec
 // property name: snake_case, digit-guarded (via ToSnakeCase), and suffixed with
-// "_" when the result is a reserved root name.
+// "_" when the result is a reserved root name. A name without any letter or
+// digit is spelled out as code points ("$" becomes "u36"), so the result is
+// never empty.
 func SanitizeAttributeName(name string) string {
 	snake := ToSnakeCase(name)
+	if snake == "" {
+		return symbolName(name)
+	}
 	if reservedRootNames[snake] {
 		return snake + "_"
 	}
@@ -90,12 +100,12 @@ func SanitizeAttributeName(name string) string {
 // name for multi-word titles (e.g. "Example Cloud API" -> "example_cloud_api"). A
 // leading digit is prefixed with "x" (idempotent), mirroring ToSnakeCase.
 func ToProviderTypeName(s string) string {
-	words := splitWords(s)
+	words := splitWords(asciiLetters(s))
 	if len(words) == 0 {
 		return ""
 	}
 	for i, w := range words {
-		words[i] = strings.ToLower(w)
+		words[i] = strings.ReplaceAll(asciiWord(w), "_", "-")
 	}
 	result := strings.Join(words, "-")
 	if result != "" {
@@ -106,22 +116,10 @@ func ToProviderTypeName(s string) string {
 	return result
 }
 
-// ToPascalCase sanitizes an identifier into PascalCase. It handles camelCase,
-// snake_case, kebab-case, space-separated phrases, and mixed inputs.
-func ToPascalCase(s string) string {
-	words := splitWords(s)
-	if len(words) == 0 {
-		return ""
-	}
-	for i, w := range words {
-		words[i] = capitalize(w)
-	}
-	return strings.Join(words, "")
-}
-
 // DeriveOperationID generates a snake_case operationId from the HTTP method and
-// path when the spec does not provide one. Path parameters are stripped so the
-// derived name is stable across placeholder naming differences.
+// path when the spec does not provide one. Path parameters are left out, except
+// at the end of the path, where they distinguish an instance from its
+// collection: GET /pets is get_pets, and GET /pets/{id} is get_pets_by_id.
 func DeriveOperationID(method, path string) string {
 	method = strings.ToLower(strings.TrimSpace(method))
 	path = strings.TrimSpace(path)
@@ -133,6 +131,7 @@ func DeriveOperationID(method, path string) string {
 
 	if path != "" {
 		path = strings.Trim(path, "/")
+		own := DetectIDFromPath(path).OwnParameters
 		path = pathParamRegex.ReplaceAllString(path, "")
 		path = collapseSlashes(path)
 		for _, seg := range strings.Split(path, "/") {
@@ -140,6 +139,10 @@ func DeriveOperationID(method, path string) string {
 			if seg != "" {
 				parts = append(parts, seg)
 			}
+		}
+		if len(own) > 0 {
+			parts = append(parts, "by")
+			parts = append(parts, own...)
 		}
 	}
 
@@ -166,8 +169,10 @@ func NormalizeOperationID(operationID, method, path string) string {
 // non-alphanumeric separators. Digits are kept attached to the preceding word
 // (e.g. "v2" stays "v2") unless they appear at the start of a word. A letter
 // that immediately follows a digit starts a new word segment (e.g. "v2alpha"
-// splits into "v2" and "alpha").
+// splits into "v2" and "alpha"). An acronym keeps a plural "s" ("userIDs" is
+// "user" and "IDs") and a version ("IPv4Address" is "IPv4" and "Address").
 func splitWords(s string) []string {
+	s = strings.NewReplacer("OAuth", "Oauth", "oAuth", "oauth").Replace(s)
 	runes := []rune(s)
 	var words []string
 	var current []rune
@@ -196,7 +201,7 @@ func splitWords(s string) []string {
 			newWord = true
 		case !isWordRune(prev):
 			newWord = true
-		case unicode.IsUpper(r) && (unicode.IsLower(prev) || (unicode.IsUpper(prev) && unicode.IsLower(next))):
+		case unicode.IsUpper(r) && (unicode.IsLower(prev) || (unicode.IsUpper(prev) && unicode.IsLower(next) && !isAcronymSuffix(runes[i+1:]))):
 			newWord = true
 		case unicode.IsLetter(r) && unicode.IsDigit(prev):
 			newWord = true
@@ -216,23 +221,24 @@ func splitWords(s string) []string {
 	return words
 }
 
+// isAcronymSuffix reports whether the runes after a capital letter still belong
+// to the acronym it ends: a plural "s", or "v" and a version number.
+func isAcronymSuffix(rest []rune) bool {
+	if len(rest) == 1 {
+		return rest[0] == 's'
+	}
+	switch rest[0] {
+	case 's':
+		return !unicode.IsLower(rest[1]) && !unicode.IsDigit(rest[1])
+	case 'v':
+		return unicode.IsDigit(rest[1])
+	}
+	return false
+}
+
 // isWordRune reports whether a rune is a letter or digit.
 func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
-}
-
-// capitalize returns the word with its first rune upper-cased and the
-// remaining runes lower-cased.
-func capitalize(s string) string {
-	if s == "" {
-		return ""
-	}
-	runes := []rune(s)
-	runes[0] = unicode.ToUpper(runes[0])
-	for i := 1; i < len(runes); i++ {
-		runes[i] = unicode.ToLower(runes[i])
-	}
-	return string(runes)
 }
 
 // collapseSlashes removes leading and trailing slashes and collapses multiple

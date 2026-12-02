@@ -1,0 +1,14 @@
+package provider
+
+// fieldRules says, for each resource model, how the attributes at the given paths (the same paths as in wireNames) are treated when a response is turned into state. See the constants in json_state.go.
+var fieldRules = map[string]map[string]string{
+	"GroupResourceModel": {
+		"items":                 fieldOmitted,
+		"items.*.items":         fieldOmitted,
+		"items.*.items.*.match": fieldOmitted,
+		"items.*.items.*.name":  fieldOmitted,
+		"items.*.match":         fieldOmitted,
+		"items.*.name":          fieldOmitted,
+		"name":                  fieldAlways,
+	},
+}

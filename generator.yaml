@@ -1,140 +1,128 @@
 provider:
-    name: generated
-    display_name: terraform-provider-generated
+    name: mycloud
+    display_name: terraform-provider-mycloud
     version: 0.1.0
-    description: Trimmed MyCloud API reference spec for golden file regression tests. The schemas expose the path parameters (name, workspace) as top-level properties rather than nested under a metadata wrapper (a single-level metadata flattening is a documented follow-up in PROJECT_DESIGN §23) so the generator's path-parameter wiring is exercised end to end. The compute family (workspaces, instances, networks, stacks, configs, secrets) exercises workspace-scoped CRUD and list resources; the projects family (organizations, projects, tasks, pull requests, members, branches, commits) exercises organization-scoped data sources and list resources.
+    description: Trimmed MyCloud API reference spec for golden file regression tests. The compute schemas keep path parameters (name, workspace) at the top level as a stable baseline; focused transformer and generated-lifecycle tests cover one-level nested identity promotion. The compute family (workspaces, instances, networks, stacks, configs, secrets) exercises workspace-scoped CRUD and list resources; the projects family (organizations, projects, tasks, pull requests, members, branches, commits) exercises organization-scoped data sources and list resources.
     protocol_version: 6
 servers:
     - url: https://api.mycloud.example/v1
 resource_overrides:
-    - schema: config
-      operation: createConfig
+    - operation: createConfig
       resource_name: config
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
-      computed_attributes:
-        - api_version
-        - data
-        - id
-        - kind
-    - schema: instance
-      operation: createInstance
+      force_new:
+        - workspace
+      description: Create a Config
+    - operation: createInstance
       resource_name: instance
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
+      force_new:
+        - workspace
       computed_attributes:
-        - api_version
-        - id
-        - kind
-        - labels
-        - spec
         - containers
         - image
         - image_pull_policy
-        - status
         - phase
-    - schema: network
-      operation: createNetwork
+      description: Create an Instance
+    - operation: createNetwork
       resource_name: network
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
+      force_new:
+        - workspace
       computed_attributes:
-        - api_version
-        - id
-        - kind
-        - spec
         - ip_address
         - ports
         - port
         - protocol
         - selector
-        - status
         - load_balancer
-    - schema: project
-      operation: createProjectForOrganization
+      description: Create a Network
+    - operation: createProjectForOrganization
       resource_name: project
       import_format: '{organization}:{project}'
-      computed_attributes:
-        - default_branch
-        - description
-        - full_name
-        - html_url
-        - id
-        - name
+      force_new:
         - organization
-        - private
-        - project
-    - schema: secret
-      operation: createSecret
+      description: Create an organization project
+    - operation: createSecret
       resource_name: secret
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
-      computed_attributes:
-        - api_version
-        - data
-        - id
-        - kind
-        - type
-    - schema: stack
-      operation: createStack
+      force_new:
+        - workspace
+      description: Create a Secret
+    - operation: createStack
       resource_name: stack
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
+      force_new:
+        - workspace
       computed_attributes:
-        - api_version
-        - id
-        - kind
-        - spec
         - replicas
         - selector
-        - status
         - ready_replicas
-    - schema: workspace
-      operation: createWorkspace
+      description: Create a Stack
+    - operation: createWorkspace
       resource_name: workspace
       id_attribute: name
       import_format: '{name}'
       computed_attributes:
-        - api_version
-        - kind
-        - labels
-        - status
         - phase
+      description: Create a Workspace
 datasource_overrides:
     - operation: listMembers
       datasource_name: list_members
+      description: List members
     - operation: getMember
       datasource_name: get_member
+      description: Get a member
     - operation: listProjectsForOrganization
       datasource_name: list_projects_for_organization
+      description: List organization projects
     - operation: listBranches
       datasource_name: list_branches
+      description: List branches
     - operation: getBranch
       datasource_name: get_branch
+      description: Get a branch
     - operation: listCommits
       datasource_name: list_commits
+      description: List commits
     - operation: getCommit
       datasource_name: get_commit
+      description: Get a commit
     - operation: listPullRequests
       datasource_name: list_pull_requests
+      description: List pull requests
     - operation: getPullRequest
       datasource_name: get_pull_request
+      description: Get a pull request
     - operation: listTasks
       datasource_name: list_tasks
+      description: List project tasks
     - operation: getTask
       datasource_name: get_task
+      description: Get an task
     - operation: listWorkspaces
       datasource_name: list_workspaces
+      description: List Workspaces
     - operation: listConfigs
       datasource_name: list_configs
+      description: List Configs
     - operation: listInstances
       datasource_name: list_instances
+      description: List Instances
     - operation: listNetworks
       datasource_name: list_networks
+      description: List Networks
     - operation: listSecrets
       datasource_name: list_secrets
+      description: List Secrets
     - operation: listStacks
       datasource_name: list_stacks
+      description: List Stacks
 action_overrides:
     - operation: createPullRequest
       name: create_pull_request
@@ -149,84 +137,88 @@ action_overrides:
       name: update_task
       description: Update an task
 list_resource_overrides:
-    - resource: list_members
+    - resource: ""
       operation: listMembers
-    - resource: list_projects_for_organization
+    - resource: ""
       operation: listProjectsForOrganization
       config_schema:
         - name: organization
           type: string
-    - resource: list_branches
+          optional: false
+    - resource: ""
       operation: listBranches
       config_schema:
         - name: organization
           type: string
+          optional: false
         - name: project
           type: string
-    - resource: list_commits
+          optional: false
+    - resource: ""
       operation: listCommits
       config_schema:
         - name: organization
           type: string
+          optional: false
         - name: project
           type: string
-    - resource: list_pull_requests
+          optional: false
+    - resource: ""
       operation: listPullRequests
       config_schema:
         - name: organization
           type: string
+          optional: false
         - name: project
           type: string
-    - resource: list_tasks
+          optional: false
+    - resource: ""
       operation: listTasks
       config_schema:
         - name: organization
           type: string
+          optional: false
         - name: project
           type: string
-    - resource: list_workspaces
+          optional: false
+    - resource: ""
       operation: listWorkspaces
-    - resource: list_configs
+    - resource: ""
       operation: listConfigs
       config_schema:
         - name: workspace
           type: string
-    - resource: list_instances
+          optional: false
+    - resource: ""
       operation: listInstances
       config_schema:
         - name: workspace
           type: string
-    - resource: list_networks
+          optional: false
+    - resource: ""
       operation: listNetworks
       config_schema:
         - name: workspace
           type: string
-    - resource: list_secrets
+          optional: false
+    - resource: ""
       operation: listSecrets
       config_schema:
         - name: workspace
           type: string
-    - resource: list_stacks
+          optional: false
+    - resource: ""
       operation: listStacks
       config_schema:
         - name: workspace
           type: string
-logging:
-    max_body_bytes: 4096
-    redact_headers:
-        - Authorization
-        - X-API-Key
-        - Cookie
+          optional: false
 auth:
-    - scheme: bearer
-      env_var: GENERATED_BEARERAUTH
-global_timeouts:
-    create: 20m
-    read: 10m
-    update: 20m
-    delete: 10m
+    - name: bearerAuth
+      scheme: bearer
 generate_terraform_tests: false
 use_put_as_create: true
+sign_release: true
 spec:
-    path: /Users/monica/GitHub/signalbreak-labs/eidos/test/specs/mycloud.yaml
+    path: test/specs/mycloud.yaml
     format: openapi3

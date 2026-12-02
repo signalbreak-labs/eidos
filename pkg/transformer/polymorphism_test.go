@@ -289,154 +289,6 @@ func TestApplyDynamicUnionConflictingAttributeError(t *testing.T) {
 	}
 }
 
-func TestSplitResources(t *testing.T) {
-	schema := &ir.SchemaIR{
-		Name: "Pet",
-		Union: &ir.UnionType{
-			Kind: ir.OneOf,
-			Variants: []ir.SchemaIR{
-				{
-					Name: "Cat",
-					Attributes: []ir.AttributeIR{
-						{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}},
-						// Snake_cased by the schema conversion, as in the live
-						// pipeline.
-						{Name: "pet_type", Schema: ir.SchemaIR{Type: ir.TypeString}},
-					},
-				},
-				{
-					Name: "Dog",
-					Attributes: []ir.AttributeIR{
-						{Name: "breed", Schema: ir.SchemaIR{Type: ir.TypeString}},
-						{Name: "pet_type", Schema: ir.SchemaIR{Type: ir.TypeString}},
-					},
-				},
-			},
-			Discriminator: &ir.DiscriminatorIR{PropertyName: "petType"},
-		},
-	}
-
-	resources, err := SplitResources("Pet", schema, PolymorphismConfig{})
-	if err != nil {
-		t.Fatalf("SplitResources() unexpected error: %v", err)
-	}
-
-	if len(resources) != 2 {
-		t.Fatalf("expected 2 resources, got %d", len(resources))
-	}
-
-	if resources[0].Name != "Cat" || resources[0].TypeName != "cat" {
-		t.Errorf("first resource = %q/%q, want Cat/cat", resources[0].Name, resources[0].TypeName)
-	}
-	if resources[1].Name != "Dog" || resources[1].TypeName != "dog" {
-		t.Errorf("second resource = %q/%q, want Dog/dog", resources[1].Name, resources[1].TypeName)
-	}
-
-	for _, r := range resources {
-		for _, a := range r.Schema.Attributes {
-			if a.Name == "pet_type" {
-				t.Errorf("resource %q should omit discriminator attribute", r.Name)
-			}
-		}
-	}
-}
-
-// TestSplitResourcesRemovesSnakeCasedDiscriminator locks in the M-6 fix: the
-// discriminator property is removed from each variant even when its raw
-// PropertyName is camelCase (petType) and the variant attributes were
-// snake_cased during schema conversion (pet_type). Before the fix the exact
-// case-sensitive compare silently no-oped and pet_type stayed in every
-// variant, contradicting the documented split_resources behavior.
-func TestSplitResourcesRemovesSnakeCasedDiscriminator(t *testing.T) {
-	schema := &ir.SchemaIR{
-		Name: "Pet",
-		Union: &ir.UnionType{
-			Kind: ir.OneOf,
-			Variants: []ir.SchemaIR{
-				{
-					Name: "Cat",
-					Attributes: []ir.AttributeIR{
-						{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}},
-						// Snake_cased by the schema conversion, as in the live
-						// pipeline.
-						{Name: "pet_type", Schema: ir.SchemaIR{Type: ir.TypeString}},
-					},
-				},
-				{
-					Name: "Dog",
-					Attributes: []ir.AttributeIR{
-						{Name: "breed", Schema: ir.SchemaIR{Type: ir.TypeString}},
-						{Name: "pet_type", Schema: ir.SchemaIR{Type: ir.TypeString}},
-					},
-				},
-			},
-			// Raw camelCase PropertyName, as declared in the OpenAPI spec.
-			Discriminator: &ir.DiscriminatorIR{PropertyName: "petType"},
-		},
-	}
-
-	resources, err := SplitResources("Pet", schema, PolymorphismConfig{})
-	if err != nil {
-		t.Fatalf("SplitResources() unexpected error: %v", err)
-	}
-	if len(resources) != 2 {
-		t.Fatalf("expected 2 resources, got %d", len(resources))
-	}
-	for _, r := range resources {
-		for _, a := range r.Schema.Attributes {
-			if a.Name == "pet_type" {
-				t.Errorf("resource %q should omit the snake_cased discriminator attribute pet_type (M-6)", r.Name)
-			}
-		}
-	}
-}
-
-func TestSplitResourcesVariantNameOverride(t *testing.T) {
-	schema := &ir.SchemaIR{
-		Name: "Pet",
-		Union: &ir.UnionType{
-			Kind: ir.OneOf,
-			Variants: []ir.SchemaIR{
-				{Name: "Cat", Attributes: []ir.AttributeIR{{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}}}},
-			},
-		},
-	}
-
-	cfg := PolymorphismConfig{
-		OneOf: []PolymorphismOneOfConfig{{
-			Schema: "Pet",
-			Variants: []PolymorphismVariantConfig{{
-				Schema:       "Cat",
-				ResourceName: "feline",
-			}},
-		}},
-	}
-
-	resources, err := SplitResources("Pet", schema, cfg)
-	if err != nil {
-		t.Fatalf("SplitResources() unexpected error: %v", err)
-	}
-
-	if len(resources) != 1 || resources[0].TypeName != "feline" {
-		t.Errorf("expected resource type name feline, got %v", resources)
-	}
-}
-
-func TestSplitResourcesUnnamedVariantError(t *testing.T) {
-	schema := &ir.SchemaIR{
-		Name: "Pet",
-		Union: &ir.UnionType{
-			Kind:     ir.OneOf,
-			Variants: []ir.SchemaIR{{Attributes: []ir.AttributeIR{{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}}}}},
-		},
-	}
-
-	_, err := SplitResources("Pet", schema, PolymorphismConfig{})
-	if err == nil {
-		t.Fatalf("expected error for unnamed variant")
-	}
-}
-
 func TestIsObjectLike(t *testing.T) {
 	tests := []struct {
 		name string
@@ -468,7 +320,7 @@ func TestStringKeysToAny(t *testing.T) {
 	}
 }
 
-// TestApplyDynamicUnionEmptyDiscriminatorPropertyName locks in the L-103 fix: a
+// TestApplyDynamicUnionEmptyDiscriminatorPropertyName checks that a
 // discriminator with an empty property name is rejected with an error rather
 // than producing an attribute named "" and validator args containing "".
 func TestApplyDynamicUnionEmptyDiscriminatorPropertyName(t *testing.T) {
@@ -492,7 +344,7 @@ func TestApplyDynamicUnionEmptyDiscriminatorPropertyName(t *testing.T) {
 	}
 }
 
-// TestSelectStrategyInvalidPerSchemaOverride locks in the L-104 fix: an invalid
+// TestSelectStrategyInvalidPerSchemaOverride checks that an invalid
 // per-schema strategy is rejected rather than silently accepted.
 func TestSelectStrategyInvalidPerSchemaOverride(t *testing.T) {
 	schema := &ir.SchemaIR{
@@ -517,76 +369,5 @@ func TestSelectStrategyInvalidPerSchemaOverride(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid polymorphism strategy") {
 		t.Fatalf("unexpected error message: %v", err)
-	}
-}
-
-// TestSplitResourcesVariantNameOverrideCaseInsensitive locks in the L-105 fix:
-// variant name overrides match case-insensitively, consistent with the rest of
-// the transformer.
-func TestSplitResourcesVariantNameOverrideCaseInsensitive(t *testing.T) {
-	schema := &ir.SchemaIR{
-		Name: "Pet",
-		Union: &ir.UnionType{
-			Kind: ir.OneOf,
-			Variants: []ir.SchemaIR{
-				{Name: "Cat", Attributes: []ir.AttributeIR{{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}}}},
-			},
-		},
-	}
-
-	cfg := PolymorphismConfig{
-		OneOf: []PolymorphismOneOfConfig{{
-			Schema: "Pet",
-			Variants: []PolymorphismVariantConfig{{
-				Schema:       "cat", // lowercase, variant is "Cat"
-				ResourceName: "feline",
-			}},
-		}},
-	}
-
-	resources, err := SplitResources("Pet", schema, cfg)
-	if err != nil {
-		t.Fatalf("SplitResources() unexpected error: %v", err)
-	}
-
-	if len(resources) != 1 || resources[0].TypeName != "feline" {
-		t.Errorf("expected case-insensitive match to apply override (type name feline), got %v", resources)
-	}
-}
-
-// TestSplitResourcesVariantOverrideAcrossOneOfEntries locks in the L-105 fix:
-// SplitResources consults all matching OneOf config entries for a variant
-// override, not just the first.
-func TestSplitResourcesVariantOverrideAcrossOneOfEntries(t *testing.T) {
-	schema := &ir.SchemaIR{
-		Name: "Pet",
-		Union: &ir.UnionType{
-			Kind: ir.OneOf,
-			Variants: []ir.SchemaIR{
-				{Name: "Cat", Attributes: []ir.AttributeIR{{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}}}},
-			},
-		},
-	}
-
-	cfg := PolymorphismConfig{
-		OneOf: []PolymorphismOneOfConfig{
-			{Schema: "Pet"}, // first matching entry has no variant override
-			{
-				Schema: "Pet",
-				Variants: []PolymorphismVariantConfig{{
-					Schema:       "Cat",
-					ResourceName: "feline",
-				}},
-			},
-		},
-	}
-
-	resources, err := SplitResources("Pet", schema, cfg)
-	if err != nil {
-		t.Fatalf("SplitResources() unexpected error: %v", err)
-	}
-
-	if len(resources) != 1 || resources[0].TypeName != "feline" {
-		t.Errorf("expected override from second OneOf entry to apply (type name feline), got %v", resources)
 	}
 }

@@ -1,0 +1,82 @@
+openapi: 3.0.3
+info: {title: Paging, version: "1"}
+servers: [{url: https://api.example.com/v1}]
+security: [{key: []}]
+paths:
+  # Item offset, settings in x-pagination.
+  /gadgets:
+    get:
+      operationId: listGadgets
+      x-pagination: {style: offset, per_page_param: limit, page_size: 2, total_count_header: X-Total}
+      parameters:
+        - {name: limit, in: query, schema: {type: integer}}
+        - {name: offset, in: query, schema: {type: integer}}
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Thing'}}}}}
+  # Cursor next to the items, style in x-pagination.
+  /events:
+    get:
+      operationId: listEvents
+      x-pagination: cursor
+      parameters:
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events: {type: array, items: {$ref: '#/components/schemas/Thing'}}
+                  next_cursor: {type: string}
+  # Only the Link response header says that this is paginated.
+  /zones:
+    get:
+      operationId: listZones
+      parameters:
+        - {name: X-Region, in: header, schema: {type: string}}
+      responses:
+        "200":
+          description: ok
+          headers: {Link: {schema: {type: string}}}
+          content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Thing'}}}}
+  # The parameter name only hints at pagination.
+  /hints:
+    get:
+      operationId: listHints
+      parameters:
+        - {name: page, in: query, schema: {type: integer}}
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Thing'}}}}}
+  # A resource with a list resource, configured in generator.yaml.
+  /widgets:
+    get:
+      operationId: listWidgets
+      parameters:
+        - {name: pageNumber, in: query, schema: {type: integer, default: 0}}
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Thing'}}}}}
+    post:
+      operationId: createWidget
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Thing'}}}}
+      responses:
+        "201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Thing'}}}}
+  /widgets/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get:
+      operationId: getWidget
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Thing'}}}}
+    delete:
+      operationId: deleteWidget
+      responses: {"204": {description: ok}}
+components:
+  securitySchemes:
+    key: {type: apiKey, in: query, name: api_key}
+  schemas:
+    Thing:
+      type: object
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}

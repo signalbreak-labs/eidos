@@ -2,6 +2,8 @@ package transformer
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,8 +34,7 @@ func ApplyOverrides(provider *ir.ProviderIR, cfg *config.Config) error {
 // generated CRUD body sends with a required value (e.g. a required query
 // parameter like clusterId): making it Computed-only would leave the request
 // sending a value the practitioner can never supply, so the override is
-// skipped for that attribute and the attribute keeps its Required semantics
-// (G39).
+// skipped for that attribute and the attribute keeps its Required semantics.
 func ApplyOverridesWithDiagnostics(provider *ir.ProviderIR, cfg *config.Config, diags *diagnostics.Diagnostics) error {
 	if provider == nil || cfg == nil {
 		return nil
@@ -41,24 +42,24 @@ func ApplyOverridesWithDiagnostics(provider *ir.ProviderIR, cfg *config.Config, 
 
 	// Apply naming conventions first so that prefix/suffix transforms are
 	// applied to inferred names; explicit per-entity overrides may then rename
-	// them further.
-	applyNamingOverrides(provider, cfg.Naming)
+	// them further. They still find their entity by its inferred name.
+	inferred := applyNamingOverrides(provider, cfg.Naming)
 
 	// Per-entity overrides.
-	if err := applyResourceOverrides(provider, cfg.ResourceOverrides, diags); err != nil {
+	if err := applyResourceOverrides(provider, cfg.ResourceOverrides, inferred, diags); err != nil {
 		return err
 	}
-	applyDatasourceOverrides(provider, cfg.DatasourceOverrides)
-	applyActionOverrides(provider, cfg.ActionOverrides)
-	applyEphemeralOverrides(provider, cfg.EphemeralOverrides)
+	applyDatasourceOverrides(provider, cfg.DatasourceOverrides, inferred, diags)
+	applyActionOverrides(provider, cfg.ActionOverrides, diags)
+	applyEphemeralOverrides(provider, cfg.EphemeralOverrides, diags)
 	applyListResourceOverrides(provider, cfg.ListResourceOverrides)
-	applyFunctionOverrides(provider, cfg.FunctionOverrides)
+	applyFunctionOverrides(provider, cfg.FunctionOverrides, diags)
 
 	// Global fallback overrides.
 	applyGlobalTimeouts(provider, cfg.GlobalTimeouts)
 
 	// Polymorphism overrides.
-	applyPolymorphismOverrides(provider, cfg.Polymorphism)
+	applyPolymorphismOverrides(provider, cfg.Polymorphism, diags)
 
 	return nil
 }
@@ -68,38 +69,70 @@ func ApplyOverridesWithDiagnostics(provider *ir.ProviderIR, cfg *config.Config, 
 // a no-op here because inferred Terraform names are already normalized to
 // snake_case during inference; applying a different convention would require a
 // full re-normalization pass that is out of scope for override application.
-func applyNamingOverrides(provider *ir.ProviderIR, naming *config.NamingConfig) {
+//
+// It returns the names that the changed resources and data sources had before,
+// by their type name.
+func applyNamingOverrides(provider *ir.ProviderIR, naming *config.NamingConfig) map[string]string {
+	inferred := make(map[string]string)
 	if naming == nil {
-		return
+		return inferred
 	}
-
 	for i := range provider.Resources {
 		r := &provider.Resources[i]
-		r.Name = withPrefixSuffix(r.Name, naming.ResourcePrefix, naming.ResourceSuffix)
-		if r.TypeName != "" {
-			r.TypeName = withPrefixSuffix(r.TypeName, naming.ResourcePrefix, naming.ResourceSuffix)
-		}
-		if r.FullName != "" {
-			r.FullName = withPrefixSuffix(r.FullName, naming.ResourcePrefix, naming.ResourceSuffix)
-		}
+		old := r.Name
+		affixName(&r.Name, &r.TypeName, &r.FullName, naming.ResourcePrefix, naming.ResourceSuffix)
+		inferred["resource "+r.Name] = old
 	}
-
 	for i := range provider.DataSources {
-		ds := &provider.DataSources[i]
 		// NOTE: data source naming currently only supports a prefix. Adding a
 		// DatasourceSuffix field to NamingConfig would require updating this loop.
-		ds.Name = withPrefixSuffix(ds.Name, naming.DatasourcePrefix, "")
-		if ds.TypeName != "" {
-			ds.TypeName = withPrefixSuffix(ds.TypeName, naming.DatasourcePrefix, "")
-		}
-		if ds.FullName != "" {
-			ds.FullName = withPrefixSuffix(ds.FullName, naming.DatasourcePrefix, "")
-		}
+		ds := &provider.DataSources[i]
+		old := ds.Name
+		affixName(&ds.Name, &ds.TypeName, &ds.FullName, naming.DatasourcePrefix, "")
+		inferred["data source "+ds.Name] = old
 	}
+	return inferred
 }
 
-func withPrefixSuffix(name, prefix, suffix string) string {
-	return prefix + name + suffix
+// affixName adds a prefix and a suffix to the name of a construct. In its type
+// name, they go after the provider's name, which Terraform uses to find the
+// provider of a type.
+func affixName(name, typeName, fullName *string, prefix, suffix string) {
+	affixed := prefix + *name + suffix
+	for _, s := range []*string{typeName, fullName} {
+		if provider, ok := strings.CutSuffix(*s, *name); ok && *s != "" {
+			*s = provider + affixed
+		} else if *s != "" {
+			*s = prefix + *s + suffix
+		}
+	}
+	*name = affixed
+}
+
+// renameConstruct gives a construct the name that an override sets, in the
+// form that Terraform accepts. The type name keeps the prefix it has: without
+// the name of the provider, Terraform could not find the provider of the type.
+func renameConstruct(name, typeName, fullName *string, newName, setting string, diags *diagnostics.Diagnostics) {
+	if strings.TrimSpace(newName) == "" {
+		return
+	}
+	valid := ToSnakeCase(newName)
+	switch {
+	case valid == "":
+		warnOverride(diags, fmt.Sprintf("%s %q is ignored", setting, newName), "It has no letter or digit.")
+		return
+	case valid == *name:
+		return // the display name is for the same name
+	case valid != newName && diags != nil:
+		*diags = append(*diags, diagnostics.Diagnostic{
+			Severity: diagnostics.Info,
+			Summary:  fmt.Sprintf("%s %q is written as %q", setting, newName, valid),
+			Detail:   "Terraform only accepts names of lower-case letters, digits and underscores here.",
+		})
+	}
+	*typeName = strings.TrimSuffix(*typeName, *name) + valid
+	*name = valid
+	*fullName = toHumanName(valid)
 }
 
 // applyResourceOverrides applies resource_overrides entries to matching
@@ -109,7 +142,7 @@ func withPrefixSuffix(name, prefix, suffix string) string {
 // overrides, each matching override is applied sequentially. A skip override
 // removes the resource regardless of any prior mutations applied by earlier
 // matching overrides, and subsequent overrides for that resource are ignored.
-func applyResourceOverrides(provider *ir.ProviderIR, overrides []config.ResourceOverride, diags *diagnostics.Diagnostics) error {
+func applyResourceOverrides(provider *ir.ProviderIR, overrides []config.ResourceOverride, inferred map[string]string, diags *diagnostics.Diagnostics) error {
 	if len(overrides) == 0 {
 		return nil
 	}
@@ -118,9 +151,11 @@ func applyResourceOverrides(provider *ir.ProviderIR, overrides []config.Resource
 	for i := range provider.Resources {
 		r := &provider.Resources[i]
 		skip := false
+		original := inferred["resource "+r.Name]
 
 		for _, override := range overrides {
-			if !resourceMatchesOverride(*r, override) {
+			named := strings.TrimSpace(override.Operation) == "" && nameMatchesIdentity(override.Schema, original)
+			if !named && !resourceMatchesOverride(*r, override) {
 				continue
 			}
 
@@ -129,7 +164,15 @@ func applyResourceOverrides(provider *ir.ProviderIR, overrides []config.Resource
 				break
 			}
 
-			applyResourceNameOverride(r, override)
+			if r.VariantOf != "" && strings.TrimSpace(override.ResourceName) != "" && !nameMatchesIdentity(override.Schema, r.Name, r.TypeName, r.FullName, original) {
+				warnOverride(diags, fmt.Sprintf("resource_name %q does not rename resource %q", override.ResourceName, r.Name),
+					fmt.Sprintf("It is one of the variants that %q is split into, and they cannot have the same name. Set resource_name for each variant in polymorphism.oneOf, or use polymorphism.strategy: dynamic_union for one resource.", r.VariantOf))
+			} else {
+				renameConstruct(&r.Name, &r.TypeName, &r.FullName, override.ResourceName, "resource_name", diags)
+			}
+			if override.AllowComputedImport != nil {
+				r.AllowComputedImport = override.AllowComputedImport
+			}
 			applyResourceIDOverride(r, override, diags)
 			applyResourceImportFormatOverride(r, override, diags)
 			applyResourceTimeoutOverride(r, override)
@@ -158,9 +201,9 @@ func resourceMatchesOverride(r ir.ResourceIR, override config.ResourceOverride) 
 		return operationMatches(r.SourceOperation, r.CRUDMapping.Create, override.Operation)
 	}
 	if strings.TrimSpace(override.Schema) != "" {
-		return nameMatchesIdentity(override.Schema, r.Name, r.TypeName, r.FullName)
+		return nameMatchesIdentity(override.Schema, r.Name, r.TypeName, r.FullName, r.VariantOf)
 	}
-	return false
+	return operationMatches(r.SourceOperation, r.CRUDMapping.Create, override.CreateOperation)
 }
 
 // ResourceOverrideMatches reports whether a resource override targets a
@@ -247,60 +290,94 @@ func OverrideMatchesEntity(sourceOp string, m ir.OperationMappingIR, overrideOp 
 	return entityOperationMatches(sourceOp, m, overrideOp, names...)
 }
 
-// applyResourceNameOverride overwrites the resource's Name, TypeName, and FullName
-// with the override's ResourceName whenever ResourceName is non-empty. This
-// unconditionally replaces any name produced by inference or prior overrides.
-//
-// The Terraform type name is reconstructed as <provider>_<ResourceName> from the
-// provider prefix the entity's TypeName already carries (inferred TypeNames are
-// always prefixed), so a rename never strips the provider prefix that Terraform
-// requires to resolve the resource type (e.g. renaming "purchase_ship" to
-// "buy_ship" under provider "space-traders-api" yields "space-traders-api_buy_ship",
-// not the unresolvable "buy_ship").
-func applyResourceNameOverride(r *ir.ResourceIR, override config.ResourceOverride) {
-	if strings.TrimSpace(override.ResourceName) == "" {
+func applyResourceIDOverride(r *ir.ResourceIR, override config.ResourceOverride, diags *diagnostics.Diagnostics) {
+	if strings.TrimSpace(override.IDAttribute) == "" {
 		return
 	}
-	prefix := strings.TrimSuffix(r.TypeName, r.Name)
-	r.Name = override.ResourceName
-	r.TypeName = prefix + override.ResourceName
-	r.FullName = toHumanName(override.ResourceName)
-}
-
-func applyResourceIDOverride(r *ir.ResourceIR, override config.ResourceOverride, diags *diagnostics.Diagnostics) {
-	if strings.TrimSpace(override.IDAttribute) != "" {
-		old := r.IDAttribute
-		r.IDAttribute = override.IDAttribute
-		warnComputedOnlyImportTarget(r, "{"+r.IDAttribute+"}", diags)
-		dropSupersededIDAttribute(r, old, override.IDAttribute, diags)
-		// An explicit id_attribute override wires the import to the named
-		// attribute, mirroring applyResourceImportFormatOverride's "explicit
-		// configuration wins" policy: the practitioner chose the identifier, so
-		// the resource is importable by it even when the attribute is
-		// Computed-only (the value is learned out of band, e.g. spacetraders'
-		// ship symbol). Without this, an id_attribute override on a resource
-		// whose inferred identifier was Computed-only leaves the resource
-		// non-importable despite the explicit choice. Only when the resource is
-		// not already importable — an existing inferred format is preserved —
-		// and the named attribute exists in the schema (a missing attribute
-		// would emit an ImportState that references a nonexistent model field).
-		if !r.Importable && (r.CRUDMapping.Read.Method != "" || r.CRUDMapping.Read.PathTemplate != "") && schemaHasAttribute(r, r.IDAttribute) {
-			r.ImportIDFormat = "{" + r.IDAttribute + "}"
-			extendImportFormatWithRequiredReadParams(r, diags)
-			r.Importable = true
+	newID, reason := identifyingAttribute(r, override.IDAttribute)
+	if reason != "" {
+		warnOverride(diags, fmt.Sprintf("id_attribute %q on resource %q is ignored", override.IDAttribute, r.Name), reason)
+		return
+	}
+	old := r.IDAttribute
+	r.IDAttribute = newID
+	// An explicit import_format supersedes the "{id_attribute}" format and
+	// is checked by applyResourceImportFormatOverride, so warning here too
+	// would report the same target twice.
+	if strings.TrimSpace(override.ImportFormat) == "" {
+		warnComputedOnlyImportTarget(r, override, "{"+newID+"}", diags)
+	}
+	dropSupersededIDAttribute(r, old, newID, diags)
+	if old == "" {
+		old = "id"
+	}
+	for _, m := range crudMappings(r) {
+		for placeholder, attr := range m.PathBindings {
+			if attr == old {
+				m.PathBindings[placeholder] = newID
+			}
 		}
+	}
+	// An explicit id_attribute override wires the import to the named
+	// attribute, mirroring applyResourceImportFormatOverride's "explicit
+	// configuration wins" policy: the practitioner chose the identifier. An
+	// existing inferred format is preserved, except that it names the new
+	// identifier instead of the old one.
+	switch {
+	case r.Importable:
+		r.ImportIDFormat = strings.ReplaceAll(r.ImportIDFormat, "{"+old+"}", "{"+newID+"}")
+	case r.CRUDMapping.Read.Method != "" || r.CRUDMapping.Read.PathTemplate != "":
+		r.ImportIDFormat = "{" + newID + "}"
+		extendImportFormatWithRequiredReadParams(r, diags)
+		r.Importable = true
 	}
 }
 
-// schemaHasAttribute reports whether the resource schema carries an attribute
-// with the given (sanitized) name.
-func schemaHasAttribute(r *ir.ResourceIR, name string) bool {
-	for _, a := range r.Schema.Attributes {
-		if a.Name == name {
-			return true
-		}
+// crudMappings returns the mappings of a resource's operations.
+func crudMappings(r *ir.ResourceIR) []*ir.OperationMappingIR {
+	mappings := []*ir.OperationMappingIR{&r.CRUDMapping.Create, &r.CRUDMapping.Read, &r.CRUDMapping.Delete}
+	if r.CRUDMapping.Update != nil {
+		mappings = append(mappings, r.CRUDMapping.Update)
 	}
-	return false
+	return mappings
+}
+
+// identifyingAttribute returns the name of the top-level attribute that an
+// override means by name. The reason says why the attribute cannot be part of
+// an identifier, if it cannot.
+func identifyingAttribute(r *ir.ResourceIR, name string) (attribute, reason string) {
+	name = strings.TrimSpace(name)
+	i := matchAttributeIndex(r.Schema.Attributes, name)
+	if i < 0 {
+		return "", fmt.Sprintf("The resource has no attribute %q.%s", name, DidYouMean(name, siblingNames(r.Schema.Attributes)))
+	}
+	attr := r.Schema.Attributes[i]
+	switch attr.Schema.Type {
+	case ir.TypeString, ir.TypeInt, ir.TypeFloat, ir.TypeBool:
+		return attr.Name, ""
+	}
+	return "", fmt.Sprintf("The attribute %q is not a string, number or bool.", attr.Name)
+}
+
+func siblingNames(attrs []ir.AttributeIR) []string {
+	names := make([]string, 0, len(attrs))
+	for _, a := range attrs {
+		names = append(names, a.Name)
+	}
+	return names
+}
+
+// warnOverride reports a setting of generator.yaml that is not applied.
+func warnOverride(diags *diagnostics.Diagnostics, summary, detail string) {
+	if diags != nil {
+		*diags = append(*diags, diagnostics.Diagnostic{Severity: diagnostics.Warning, Summary: summary, Detail: detail})
+	}
+}
+
+// HasAttribute reports whether an override that names an attribute matches a
+// top-level one.
+func HasAttribute(obj ir.ObjectSchemaIR, name string) bool {
+	return matchAttributeIndex(obj.Attributes, name) >= 0
 }
 
 // dropSupersededIDAttribute removes the previous identifier attribute when an
@@ -401,14 +478,16 @@ func applyResourcePathParamOverride(r *ir.ResourceIR, override config.ResourceOv
 		attrs[a.Name] = true
 	}
 	out := make(map[string]map[string]string, len(override.PathParams))
-	for op, m := range override.PathParams {
+	for _, op := range sortedKeys(override.PathParams) {
+		m := override.PathParams[op]
 		mapping, ok := ops[op]
 		if !ok {
 			warnPathParamOverride(r, op, "", "", "operation is not part of the resource's CRUD mapping", diags)
 			continue
 		}
 		resolved := make(map[string]string, len(m))
-		for placeholder, attr := range m {
+		for _, placeholder := range sortedKeys(m) {
+			attr := m[placeholder]
 			ph := strings.Trim(strings.TrimSpace(placeholder), "{}")
 			if !strings.Contains(mapping.PathTemplate, "{"+ph+"}") {
 				warnPathParamOverride(r, op, placeholder, attr, fmt.Sprintf("placeholder %q does not appear in the %s path %q", ph, op, mapping.PathTemplate), diags)
@@ -451,7 +530,8 @@ func applyResourcePathParamTransforms(r *ir.ResourceIR, override config.Resource
 		templates[strings.TrimSpace(r.CRUDMapping.Update.PathTemplate)] = true
 	}
 	out := make(map[string]string, len(override.PathParamTransforms))
-	for placeholder, transform := range override.PathParamTransforms {
+	for _, placeholder := range sortedKeys(override.PathParamTransforms) {
+		transform := override.PathParamTransforms[placeholder]
 		ph := strings.Trim(strings.TrimSpace(placeholder), "{}")
 		if transform != "slash_to_underscore" {
 			warnPathParamTransform(r, placeholder, fmt.Sprintf("unknown transform %q (want slash_to_underscore)", transform), diags)
@@ -553,7 +633,7 @@ func warnPathParamOverride(r *ir.ResourceIR, op, placeholder, attr, detail strin
 // response (after the envelope unwrap) nests the collection under a path (e.g.
 // a port filter rule read via GET /portFilters/{portId}, whose response unwraps
 // to {port, rules: {passRules, dropRules}} with the rules at "rules.*"); the
-// generated read then selects the element whose identifier matches state (G39)
+// generated read then selects the element whose identifier matches state
 // instead of applying the whole parent. The read is a collection read by
 // construction, so ResponseIsCollection is set alongside the path. A malformed
 // path (empty segments, a wildcard in a non-final position) is surfaced
@@ -627,23 +707,60 @@ func validCollectionPath(path string) bool {
 	return true
 }
 
-// applyResourceImportFormatOverride stores the configured import format on the
-// resource whenever ImportFormat is non-empty. Importable is gated by the
-// presence of a Read operation, but ImportIDFormat is always recorded so the
-// configured value is preserved even when the resource cannot be imported.
+// applyResourceImportFormatOverride makes the resource importable with the
+// configured format, if the resource can be read and each name in the format is
+// an attribute that can hold a part of the import ID. Otherwise the import
+// would always fail, so the format is ignored and reported.
 func applyResourceImportFormatOverride(r *ir.ResourceIR, override config.ResourceOverride, diags *diagnostics.Diagnostics) {
-	if strings.TrimSpace(override.ImportFormat) != "" {
-		r.ImportIDFormat = override.ImportFormat
-		warnComputedOnlyImportTarget(r, r.ImportIDFormat, diags)
-		extendImportFormatWithRequiredReadParams(r, diags)
-		// warnMissingRequiredReadParams runs inside the extension pass: after it,
-		// only parameters that could not be auto-extended still warn.
-		// Only mark the resource as importable when a Read operation is present;
-		// otherwise there is no GET-by-ID path to support import.
-		if r.CRUDMapping.Read.Method != "" || r.CRUDMapping.Read.PathTemplate != "" {
-			r.Importable = true
-		}
+	format := strings.TrimSpace(override.ImportFormat)
+	if format == "" {
+		return
 	}
+	resolved, reason := resolveImportFormat(r, format)
+	if reason != "" {
+		warnOverride(diags, fmt.Sprintf("import_format %q on resource %q is ignored", format, r.Name), reason)
+		return
+	}
+	if attrs := importFormatAttrs(resolved); len(attrs) == 1 && r.IDAttribute != "" && attrs[0] != r.IDAttribute {
+		warnOverride(diags, fmt.Sprintf("import_format %q on resource %q is replaced by id_attribute", format, r.Name),
+			fmt.Sprintf("An import ID with one part is stored in the identifier, which is %q, not in %q. Change id_attribute or import_format so that they agree.", r.IDAttribute, attrs[0]))
+		resolved = "{" + r.IDAttribute + "}"
+	}
+	r.ImportIDFormat = resolved
+	warnComputedOnlyImportTarget(r, override, resolved, diags)
+	// Afterwards, only parameters that could not be added still warn.
+	extendImportFormatWithRequiredReadParams(r, diags)
+	// Without a read there is no GET-by-ID path to support import.
+	if r.CRUDMapping.Read.Method != "" || r.CRUDMapping.Read.PathTemplate != "" {
+		r.Importable = true
+	}
+}
+
+// resolveImportFormat replaces the names in an import format by those of the
+// attributes they mean. A name can also be that of a path parameter of the
+// read, as in a format copied from the path.
+func resolveImportFormat(r *ir.ResourceIR, format string) (resolved, reason string) {
+	if !strings.Contains(format, "{") {
+		format = "{" + strings.Trim(format, "/") + "}"
+	}
+	for _, name := range importFormatAttrs(format) {
+		attr, why := identifyingAttribute(r, name)
+		if why != "" && slices.Contains(PathPlaceholders(r.CRUDMapping.Read.PathTemplate), name) {
+			target := r.CRUDMapping.Read.PathBindings[name]
+			if target == "" {
+				target = r.IDAttribute
+			}
+			if target == "" {
+				target = "id"
+			}
+			attr, why = identifyingAttribute(r, target)
+		}
+		if why != "" {
+			return "", why
+		}
+		format = strings.Replace(format, "{"+name+"}", "{"+attr+"}", 1)
+	}
+	return format, ""
 }
 
 // extendImportFormatWithRequiredReadParams appends the read operation's
@@ -716,17 +833,11 @@ func hasUserSettableAttribute(r *ir.ResourceIR, name string) bool {
 	return false
 }
 
-// warnComputedOnlyImportTarget surfaces a fail-loud warning when an explicit
-// id_attribute or import_format references a Computed-only attribute: its
-// value is not part of the practitioner's configuration, so the import
-// relies on the practitioner supplying an externally-assigned value. That is
-// legitimate when the API assigns the identifier server-side and the
-// practitioner can learn it out of band (the FM UI, a collection read), but
-// when the spec also offers a user-settable identifier, that one makes the
-// import frictionless — hence the warning rather than silence (G39). The
-// override still applies: explicit configuration wins.
-func warnComputedOnlyImportTarget(r *ir.ResourceIR, format string, diags *diagnostics.Diagnostics) {
-	if diags == nil || r == nil {
+// warnComputedOnlyImportTarget reports an explicit id_attribute or import_format
+// that targets a Computed-only attribute although allow_computed_import is
+// false. The two contradict each other, and the more specific one applies.
+func warnComputedOnlyImportTarget(r *ir.ResourceIR, override config.ResourceOverride, format string, diags *diagnostics.Diagnostics) {
+	if diags == nil || r == nil || override.AllowComputedImport == nil || *override.AllowComputedImport {
 		return
 	}
 	// A singleton resource (parameterless read) accepts any import ID — the
@@ -743,7 +854,7 @@ func warnComputedOnlyImportTarget(r *ir.ResourceIR, format string, diags *diagno
 					Severity: diagnostics.Warning,
 					Summary:  "import target is computed-only",
 					Detail: fmt.Sprintf(
-						"The import format %q on resource %q targets attribute %q, which is Computed-only, so importing requires the practitioner to supply its externally-assigned value (from the API or its UI). If the spec offers a user-settable identifier (required or optional in the request), importing by that instead avoids the out-of-band lookup.",
+						"The import format %q on resource %q targets the attribute %q, which only the server assigns, although allow_computed_import is false. The format is used.",
 						format, r.Name, attr,
 					),
 				})
@@ -780,7 +891,7 @@ func singletonResourceRead(r *ir.ResourceIR) bool {
 // import format does not populate every required query/header parameter of the
 // read operation: the refresh that follows import sends those parameters from
 // state, and an unpopulated one leaves the request sending an empty value the
-// API rejects (e.g. GigaVUE-FM's required clusterId query parameter) (G39).
+// API rejects (e.g. GigaVUE-FM's required clusterId query parameter).
 func warnMissingRequiredReadParams(r *ir.ResourceIR, format string, diags *diagnostics.Diagnostics) {
 	if diags == nil || r == nil {
 		return
@@ -877,37 +988,385 @@ func applyResourceStateUpgradeOverride(r *ir.ResourceIR, override config.Resourc
 
 func applyResourceAttributeOverrides(r *ir.ResourceIR, override config.ResourceOverride, diags *diagnostics.Diagnostics) error {
 	if len(override.ForceNew) > 0 {
-		if err := setAttributeFlag(&r.Schema, override.ForceNew, "force_new"); err != nil {
-			return err
-		}
+		applyForceNewOverride(&r.Schema, override.ForceNew, r.Name, diags)
 	}
-	if len(override.ComputedAttributes) > 0 {
-		if err := setAttributeFlagWithDiagnostics(&r.Schema, override.ComputedAttributes, "computed", r.Name, diags); err != nil {
-			return err
-		}
+	if err := applyFlagOverride(r, override.ComputedAttributes, "computed", diags); err != nil {
+		return err
 	}
-	if len(override.SensitiveAttributes) > 0 {
-		if err := setAttributeFlag(&r.Schema, override.SensitiveAttributes, "sensitive"); err != nil {
-			return err
-		}
+	// After computed_attributes so an attribute that override makes Computed
+	// can also be listed here.
+	if len(override.UseStateForUnknown) > 0 {
+		applyUseStateForUnknownOverride(&r.Schema, override.UseStateForUnknown, r.Name, diags)
+	}
+	if err := applyFlagOverride(r, override.SensitiveAttributes, "sensitive", diags); err != nil {
+		return err
 	}
 	if len(override.WriteOnlyAttributes) > 0 {
-		addWriteOnlyAttributes(&r.Schema, override.WriteOnlyAttributes)
+		addWriteOnlyAttributes(&r.Schema, override.WriteOnlyAttributes, r.Name, diags)
 	}
-	if len(override.ExcludeAttributes) > 0 {
-		excludeAttributesAtPath(&r.Schema, override.ExcludeAttributes)
+	applyExcludeOverride(r, override.ExcludeAttributes, diags)
+	return nil
+}
+
+// isAttributePath reports whether an entry addresses one attribute by its path
+// ("owner.email") rather than every attribute of a name.
+func isAttributePath(entry string) bool {
+	return strings.ContainsAny(entry, ".[")
+}
+
+// applyFlagOverride applies a computed_attributes or sensitive_attributes
+// override. A bare name matches at every depth, a path one attribute. An entry
+// that matches nothing is reported: the practitioner would believe, for
+// example, that a secret is redacted.
+func applyFlagOverride(r *ir.ResourceIR, entries []string, flag string, diags *diagnostics.Diagnostics) error {
+	ctx := &computedOverrideContext{resourceName: r.Name, diags: diags}
+	var names []string
+	for _, entry := range entries {
+		if isAttributePath(entry) {
+			attr, reason := resolveAttributePath(&r.Schema, entry)
+			if attr == nil {
+				warnOverride(diags, flag+"_attributes entry matched no attribute",
+					fmt.Sprintf("The %s_attributes entry %q on resource %q %s.", flag, entry, r.Name, reason))
+				continue
+			}
+			if err := mutateAttributeFlag(attr, flag, splitAttributePath(entry), ctx); err != nil {
+				return err
+			}
+			continue
+		}
+		if known := allNames(&r.Schema); !slices.ContainsFunc(known, func(n string) bool { return attributeNameMatches(n, entry) }) {
+			warnOverride(diags, flag+"_attributes entry matched no attribute",
+				fmt.Sprintf("The %s_attributes entry %q on resource %q matches no attribute at any depth.%s", flag, entry, r.Name, DidYouMean(entry, known)))
+			continue
+		}
+		names = append(names, entry)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return setAttributeFlagAtPath(&r.Schema, names, flag, nil, ctx)
+}
+
+// allNames returns the names of the attributes and blocks of a schema at every
+// depth, each one once.
+func allNames(obj *ir.ObjectSchemaIR) []string {
+	var names []string
+	seen := make(map[string]bool)
+	add := func(name string) {
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	var visitObject func(attrs []ir.AttributeIR, blocks []ir.BlockIR)
+	var visit func(schema *ir.SchemaIR)
+	visit = func(schema *ir.SchemaIR) {
+		visitObject(schema.Attributes, schema.Blocks)
+		if schema.Collection != nil {
+			visit(&schema.Collection.ElementType)
+		}
+		if schema.Union != nil {
+			for i := range schema.Union.Variants {
+				visit(&schema.Union.Variants[i])
+			}
+		}
+	}
+	visitObject = func(attrs []ir.AttributeIR, blocks []ir.BlockIR) {
+		for i := range attrs {
+			add(attrs[i].Name)
+			visit(&attrs[i].Schema)
+		}
+		for i := range blocks {
+			add(blocks[i].Name)
+			visitObject(blocks[i].Schema.Attributes, blocks[i].Schema.Blocks)
+		}
+	}
+	visitObject(obj.Attributes, obj.Blocks)
+	return names
+}
+
+// applyExcludeOverride removes attributes from a resource. A bare name matches
+// at every depth, a path one attribute. An attribute that the requests need for
+// their URL cannot be removed, because the resource would not work without it.
+func applyExcludeOverride(r *ir.ResourceIR, entries []string, diags *diagnostics.Diagnostics) {
+	needed := requestAttributes(r)
+	var names, applied []string
+	for _, entry := range entries {
+		warn := func(detail string) {
+			warnOverride(diags, fmt.Sprintf("exclude_attributes entry %q on resource %q is ignored", entry, r.Name), detail)
+		}
+		path := splitAttributePath(entry)
+		if len(path) == 0 {
+			continue
+		}
+		if i := matchAttributeIndex(r.Schema.Attributes, path[0]); len(path) == 1 && i >= 0 {
+			attr := r.Schema.Attributes[i]
+			if needed[attr.Name] {
+				warn(fmt.Sprintf("The URLs of the resource's requests contain the value of %q. To exclude a nested attribute of that name, use its path.", attr.Name))
+				continue
+			}
+			if attr.Required && !attr.PathParam {
+				warnOverride(diags, fmt.Sprintf("exclude_attributes removes %q from resource %q, which the API requires", attr.Name, r.Name),
+					"Requests are sent without it. Unless the API has a default that the spec does not mention, it will reject them.")
+			}
+		}
+		if isAttributePath(entry) {
+			if !removeAttributePath(&r.Schema, path) {
+				_, reason := resolveAttributePath(&r.Schema, entry)
+				warn("It " + reason + ".")
+				continue
+			}
+		} else {
+			if known := allNames(&r.Schema); !slices.ContainsFunc(known, func(n string) bool { return attributeNameMatches(n, entry) }) {
+				warn("It matches no attribute at any depth." + DidYouMean(entry, known))
+				continue
+			}
+			names = append(names, entry)
+		}
+		applied = append(applied, entry)
+	}
+	if len(names) > 0 {
+		excludeAttributesAtPath(&r.Schema, names)
+	}
+	if len(applied) > 0 {
 		// Record the exclusion so the config generator can re-emit the override
 		// on round-trip; the attributes themselves are gone from Schema.
-		r.ExcludedAttributes = append([]string(nil), override.ExcludeAttributes...)
+		r.ExcludedAttributes = applied
 	}
-	return nil
+}
+
+// removeAttributePath removes the attribute or block at path and reports
+// whether there was one.
+func removeAttributePath(obj *ir.ObjectSchemaIR, path []string) bool {
+	attrs, blocks := &obj.Attributes, &obj.Blocks
+	for len(path) > 1 {
+		if i := matchAttributeIndex(*attrs, path[0]); i >= 0 {
+			nested := &(*attrs)[i].Schema
+			for nested.Collection != nil {
+				nested = &nested.Collection.ElementType
+			}
+			attrs, blocks = &nested.Attributes, &nested.Blocks
+		} else if i := matchBlockIndex(*blocks, path[0]); i >= 0 {
+			nested := &(*blocks)[i].Schema
+			attrs, blocks = &nested.Attributes, &nested.Blocks
+		} else {
+			return false
+		}
+		path = path[1:]
+	}
+	if i := matchAttributeIndex(*attrs, path[0]); i >= 0 {
+		*attrs = slices.Delete(*attrs, i, i+1)
+		return true
+	}
+	if i := matchBlockIndex(*blocks, path[0]); i >= 0 {
+		*blocks = slices.Delete(*blocks, i, i+1)
+		return true
+	}
+	return false
+}
+
+// requestAttributes returns the names of the attributes whose values the URLs
+// and the required parameters of the resource's requests are made of.
+func requestAttributes(r *ir.ResourceIR) map[string]bool {
+	needed := make(map[string]bool)
+	identifier := r.IDAttribute
+	if identifier == "" {
+		identifier = "id"
+	}
+	for _, m := range crudMappings(r) {
+		for _, placeholder := range PathPlaceholders(m.PathTemplate) {
+			name := m.PathBindings[placeholder]
+			for _, a := range r.Schema.Attributes {
+				if name == "" && (a.PathPlaceholder == placeholder || a.Name == placeholder || a.WireName == placeholder) {
+					name = a.Name
+				}
+			}
+			if name == "" {
+				name = identifier
+			}
+			needed[name] = true
+		}
+		for _, params := range [][]ir.ParamIR{m.QueryParams, m.HeaderParams, m.CookieParams} {
+			for _, p := range params {
+				if p.Required {
+					needed[SanitizeAttributeName(p.Name)] = true
+				}
+			}
+		}
+	}
+	for _, bound := range r.PathParamOverrides {
+		for _, name := range bound {
+			needed[name] = true
+		}
+	}
+	return needed
+}
+
+// applyForceNewOverride marks the attributes named by a force_new override as
+// requiring replacement. Unlike the computed/sensitive overrides, force_new is
+// scoped: a bare name ("name") matches a top-level attribute only, and a nested
+// attribute is addressed with a path ("items[].name" or "items.name"). Matching
+// a bare name at every depth made a nested, optional `items[].name` force the
+// whole resource to be replaced whenever a list item was added, renamed or
+// reordered. An entry that resolves to no attribute is surfaced as a Warning
+// rather than silently ignored.
+func applyForceNewOverride(obj *ir.ObjectSchemaIR, entries []string, resourceName string, diags *diagnostics.Diagnostics) {
+	for _, entry := range entries {
+		attr, reason := resolveAttributePath(obj, entry)
+		if attr != nil {
+			attr.ForceNew = true
+			continue
+		}
+		if diags != nil {
+			*diags = append(*diags, diagnostics.Diagnostic{
+				Severity: diagnostics.Warning,
+				Summary:  "force_new entry matched no attribute",
+				Detail: fmt.Sprintf(
+					"The force_new entry %q on resource %q %s. A bare name matches a top-level attribute only; address a nested attribute with a path such as \"items[].name\".",
+					entry, resourceName, reason,
+				),
+			})
+		}
+	}
+}
+
+// applyUseStateForUnknownOverride adds a UseStateForUnknown plan modifier to
+// each attribute a use_state_for_unknown override names (scoped like
+// force_new). The modifier only affects Computed attributes — it copies the
+// prior state value into the plan when the value would otherwise be unknown —
+// so an entry naming a non-Computed attribute, or matching nothing, is
+// surfaced as a Warning instead of silently doing nothing.
+func applyUseStateForUnknownOverride(obj *ir.ObjectSchemaIR, entries []string, resourceName string, diags *diagnostics.Diagnostics) {
+	warn := func(summary, detail string) {
+		if diags != nil {
+			*diags = append(*diags, diagnostics.Diagnostic{Severity: diagnostics.Warning, Summary: summary, Detail: detail})
+		}
+	}
+	for _, entry := range entries {
+		attr, reason := resolveAttributePath(obj, entry)
+		if attr == nil {
+			warn("use_state_for_unknown entry matched no attribute", fmt.Sprintf(
+				"The use_state_for_unknown entry %q on resource %q %s. A bare name matches a top-level attribute only; address a nested attribute with a path such as \"items[].id\".",
+				entry, resourceName, reason))
+			continue
+		}
+		if !attr.Computed {
+			warn("use_state_for_unknown entry names a non-computed attribute", fmt.Sprintf(
+				"The use_state_for_unknown entry %q on resource %q names an attribute that is not Computed; UseStateForUnknown only affects values the provider computes, so the entry is ignored.",
+				entry, resourceName))
+			continue
+		}
+		if !hasPlanModifier(attr.PlanModifiers, ir.PlanModifierTypeUseStateForUnknown) {
+			attr.PlanModifiers = append(attr.PlanModifiers, ir.PlanModifierIR{Type: ir.PlanModifierTypeUseStateForUnknown})
+		}
+	}
+}
+
+// hasPlanModifier reports whether pms already carries a modifier of type typ.
+func hasPlanModifier(pms []ir.PlanModifierIR, typ string) bool {
+	for _, pm := range pms {
+		if pm.Type == typ {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveAttributePath returns the attribute a scoped override entry addresses.
+// The entry is a dot-separated path of attribute (or block) names; a segment
+// may carry a "[]" suffix to mark that it steps into a list/set/map element,
+// which is accepted for readability but not required ("items[].name" and
+// "items.name" are equivalent). Each segment is matched like the other
+// attribute overrides (case- and underscore-insensitive, an exact name winning
+// over a fuzzy one) against the current nesting level only. When no attribute
+// matches, the returned reason explains why for the diagnostic.
+func resolveAttributePath(obj *ir.ObjectSchemaIR, entry string) (*ir.AttributeIR, string) {
+	segments := splitAttributePath(entry)
+	if obj == nil || len(segments) == 0 {
+		return nil, "is empty"
+	}
+	attrs, blocks := &obj.Attributes, &obj.Blocks
+	for i, seg := range segments {
+		last := i == len(segments)-1
+		if idx := matchAttributeIndex(*attrs, seg); idx >= 0 {
+			attr := &(*attrs)[idx]
+			if last {
+				return attr, ""
+			}
+			nested := &attr.Schema
+			for nested.Collection != nil {
+				nested = &nested.Collection.ElementType
+			}
+			attrs, blocks = &nested.Attributes, &nested.Blocks
+			continue
+		}
+		if idx := matchBlockIndex(*blocks, seg); idx >= 0 {
+			if last {
+				return nil, fmt.Sprintf("names the block %q, not an attribute", seg)
+			}
+			block := &(*blocks)[idx]
+			attrs, blocks = &block.Schema.Attributes, &block.Schema.Blocks
+			continue
+		}
+		if i == 0 {
+			return nil, fmt.Sprintf("has no top-level attribute %q", seg)
+		}
+		return nil, fmt.Sprintf("has no attribute %q under %q", seg, strings.Join(segments[:i], "."))
+	}
+	return nil, "is empty"
+}
+
+// splitAttributePath splits a scoped override entry into its segments,
+// dropping "[]" element markers and empty segments.
+func splitAttributePath(entry string) []string {
+	parts := strings.Split(strings.TrimSpace(entry), ".")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(p), "[]"))
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// matchAttributeIndex returns the index of the attribute at this level that
+// name addresses: an exact (case-insensitive) match first, then the first
+// underscore-insensitive match. It returns -1 when none matches.
+func matchAttributeIndex(attrs []ir.AttributeIR, name string) int {
+	for i := range attrs {
+		if exactAttributeName(attrs[i].Name, name) {
+			return i
+		}
+	}
+	for i := range attrs {
+		if attributeNameMatches(attrs[i].Name, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// matchBlockIndex is matchAttributeIndex for blocks.
+func matchBlockIndex(blocks []ir.BlockIR, name string) int {
+	for i := range blocks {
+		if exactAttributeName(blocks[i].Name, name) {
+			return i
+		}
+	}
+	for i := range blocks {
+		if attributeNameMatches(blocks[i].Name, name) {
+			return i
+		}
+	}
+	return -1
 }
 
 // excludeAttributesAtPath removes every attribute whose name matches one of the
 // supplied target names, at any nesting depth. Matching mirrors
 // setAttributeFlagAtPath: case-insensitive and underscore-insensitive, with an
 // exact-name match winning over the fuzzy match so an entry for "user_name"
-// does not also claim a distinct "username" attribute (G39). Removing an
+// does not also claim a distinct "username" attribute. Removing an
 // attribute drops it from the generated model, so the create/update body omits
 // it and the read ignores it — the mechanism a child resource uses to stop the
 // parent from exposing a nested collection it manages separately (e.g.
@@ -973,7 +1432,7 @@ func excludeAttributesAtPath(obj *ir.ObjectSchemaIR, names []string) {
 // excludeAttributesRecursiveSchema applies excludeAttributesAtPath to every
 // nested schema node reachable from schema, mirroring
 // setAttributeFlagRecursiveSchema's traversal so an exclusion reaches the same
-// nodes a computed/sensitive/force_new override does (N-20).
+// nodes a computed/sensitive/force_new override does.
 func excludeAttributesRecursiveSchema(schema *ir.SchemaIR, names []string) {
 	if schema == nil {
 		return
@@ -1018,21 +1477,6 @@ func excludeAttributesRecursiveSchema(schema *ir.SchemaIR, names []string) {
 	recurse(children...)
 }
 
-// setAttributeFlag recursively sets a boolean flag on attributes whose name
-// matches one of the supplied target names. Names are compared case-
-// insensitively and ignoring underscores so that OpenAPI camelCase names and
-// Terraform snake_case names both match.
-func setAttributeFlag(obj *ir.ObjectSchemaIR, names []string, flag string) error {
-	return setAttributeFlagAtPath(obj, names, flag, nil, nil)
-}
-
-// setAttributeFlagWithDiagnostics is setAttributeFlag that warns (via diags,
-// nil-safe) when the "computed" flag is refused for an attribute the generated
-// CRUD body sends with a required value (G39).
-func setAttributeFlagWithDiagnostics(obj *ir.ObjectSchemaIR, names []string, flag, resourceName string, diags *diagnostics.Diagnostics) error {
-	return setAttributeFlagAtPath(obj, names, flag, nil, &computedOverrideContext{resourceName: resourceName, diags: diags})
-}
-
 // computedOverrideContext carries the warning channel for a computed_attributes
 // override: a request-input attribute that is Required keeps its Required
 // semantics (the request needs a practitioner-supplied value), so applying the
@@ -1048,7 +1492,7 @@ type computedOverrideContext struct {
 // an attribute (nested object/list/set attributes, union variants, conditional
 // and dependent schemas). Without the nested-attribute recursion an override
 // like computed_attributes: ["nested_field"] for a field nested under an object
-// attribute matched nothing and returned nil silently (N-20).
+// attribute matched nothing and returned nil silently.
 func setAttributeFlagAtPath(obj *ir.ObjectSchemaIR, names []string, flag string, path []string, computed *computedOverrideContext) error {
 	if obj == nil {
 		return nil
@@ -1084,7 +1528,7 @@ func setAttributeFlagAtPath(obj *ir.ObjectSchemaIR, names []string, flag string,
 // whose name is an exact (case-insensitive, underscores intact) match. An
 // exact-name match wins over the underscore-insensitive fuzzy match: when
 // "user_name" and "username" both exist as distinct attributes, an override
-// entry for "user_name" must not also claim "username" (G39 gigavuecore
+// entry for "user_name" must not also claim "username" (gigavuecore
 // v3_user — the computed_attributes entry for the synthetic user_name id
 // attribute also demoted the distinct create-required username, making the
 // resource uncreatable). Fuzzy matching stays for entries whose spelling
@@ -1125,6 +1569,53 @@ func exactBlockNameIndex(blocks []ir.BlockIR, names []string) map[string]int {
 	return exactIndex
 }
 
+// UnchangedByFlag returns the names in names that, as entries of
+// computed_attributes or sensitive_attributes, would only be for attributes of
+// obj that has accepts, in the same order. Such entries are for attributes at
+// any depth, so a name can also be the one of attributes that are not meant.
+func UnchangedByFlag(obj ir.ObjectSchemaIR, names []string, has func(ir.AttributeIR) bool) []string {
+	byKey := make(map[string][]string, len(names))
+	for _, name := range names {
+		key := normalizeAttributeName(name)
+		byKey[key] = append(byKey[key], name)
+	}
+	changed := make(map[string]bool)
+	checkLevel := func(attrs []ir.AttributeIR) {
+		for i, attr := range attrs {
+			candidates := byKey[normalizeAttributeName(attr.Name)]
+			if len(candidates) == 0 || has(attr) {
+				continue
+			}
+			exact := exactNameIndex(attrs, candidates)
+			for _, name := range candidates {
+				if j, ok := exact[name]; !ok || j == i {
+					changed[name] = true
+				}
+			}
+		}
+	}
+	var checkSchema func(s ir.SchemaIR)
+	checkSchema = func(s ir.SchemaIR) {
+		checkLevel(s.Attributes)
+		for _, attr := range s.Attributes {
+			checkSchema(attr.Schema)
+		}
+		for _, block := range s.Blocks {
+			checkSchema(ir.SchemaIR{Attributes: block.Schema.Attributes, Blocks: block.Schema.Blocks})
+		}
+		if s.Collection != nil {
+			checkSchema(s.Collection.ElementType)
+		}
+		if s.Union != nil {
+			for _, variant := range s.Union.Variants {
+				checkSchema(variant)
+			}
+		}
+	}
+	checkSchema(ir.SchemaIR{Attributes: obj.Attributes, Blocks: obj.Blocks})
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool { return changed[name] })
+}
+
 // applyAttributeFlag applies the flag to attr for the first names entry it
 // matches (fuzzy), unless a distinct attribute holds that entry's exact match
 // (exactIndex). The matched entry wins and the remaining entries are skipped,
@@ -1157,7 +1648,7 @@ func mutateAttributeFlag(attr *ir.AttributeIR, flag string, path []string, compu
 		// preserved: Optional+Computed is valid (the practitioner may
 		// set the value and the server may also populate it).
 		//
-		// A request-input attribute that is Required is exempt (G39):
+		// A request-input attribute that is Required is exempt:
 		// the generated CRUD body sends its value (e.g. a required
 		// query parameter like clusterId, or a required create-body
 		// field), so making it Computed-only would leave the request
@@ -1203,7 +1694,7 @@ func mutateAttributeFlag(attr *ir.AttributeIR, flag string, path []string, compu
 // collection element types, union variants, and the conditional/dependent/
 // pattern/property-name/unevaluated nodes. It mirrors applyWriteOnlyRecursive so
 // computed/sensitive/force_new overrides reach the same nodes write-only
-// processing does (N-20).
+// processing does.
 func setAttributeFlagRecursiveSchema(schema *ir.SchemaIR, names []string, flag string, path []string, computed *computedOverrideContext) error {
 	if schema == nil {
 		return nil
@@ -1226,7 +1717,7 @@ func setAttributeFlagRecursiveSchema(schema *ir.SchemaIR, names []string, flag s
 	// returning the first error. Collecting the reachable children into a slice
 	// keeps the per-node nil checks flat (one loop) instead of a chain of ifs, so
 	// the function stays under the cognitive-complexity budget while covering the
-	// same node set as applyWriteOnlyRecursive (N-20).
+	// same node set as applyWriteOnlyRecursive.
 	recurse := func(children ...*ir.SchemaIR) error {
 		for _, c := range children {
 			if c == nil {
@@ -1279,35 +1770,50 @@ func normalizeAttributeName(s string) string {
 // updated in place rather than duplicated. Existing Required, Computed,
 // Validators, and PlanModifiers are preserved; only the write-only behavior,
 // description, and sensitivity are overridden.
-func addWriteOnlyAttributes(obj *ir.ObjectSchemaIR, additions []config.WriteOnlyAttribute) {
+//
+// An entry whose path is not just its name addresses a nested attribute, which
+// has to exist.
+func addWriteOnlyAttributes(obj *ir.ObjectSchemaIR, additions []config.WriteOnlyAttribute, resourceName string, diags *diagnostics.Diagnostics) {
 	if obj == nil {
 		return
 	}
 
 	for _, add := range additions {
+		if path := splitAttributePath(add.Path); len(path) > 1 {
+			attr, reason := resolveAttributePath(obj, add.Path)
+			if attr == nil {
+				warnOverride(diags, "write_only_attributes entry matched no attribute",
+					fmt.Sprintf("The path %q of a write_only_attributes entry on resource %q %s.", add.Path, resourceName, reason))
+				continue
+			}
+			if reason := allowWriteOnlyInside(obj, path[:len(path)-1], resourceName, diags); reason != "" {
+				warnOverride(diags, "write_only_attributes entry is ignored",
+					fmt.Sprintf("%q on resource %q cannot be write-only: %s.", add.Path, resourceName, reason))
+				continue
+			}
+			makeWriteOnly(attr, add)
+			continue
+		}
 		name := ToSnakeCase(strings.TrimSpace(add.Name))
+		if name == "" {
+			name = ToSnakeCase(strings.TrimSpace(add.Path))
+		}
 		if name == "" {
 			continue
 		}
 
-		existing := findAttributeIndex(obj.Attributes, name)
-		if existing >= 0 {
-			// `description` is omitempty in generator.yaml: an override that only
-			// sets e.g. `sensitive: true` must not erase the description the spec
-			// supplied. Matches applyActionOverrides/applyEphemeralOverrides.
-			if strings.TrimSpace(add.Description) != "" {
-				obj.Attributes[existing].Description = add.Description
-			}
-			obj.Attributes[existing].WriteOnly = true
-			obj.Attributes[existing].Sensitive = add.Sensitive
-			// The framework forbids WriteOnly together with Computed. An attribute
-			// inferred as Computed (read-only from the API) cannot also be
-			// user-supplied, so clear Computed when forcing write-only (M-46).
-			obj.Attributes[existing].Computed = false
-			// Preserve Required/Validators/PlanModifiers from inference.
+		if existing := findAttributeIndex(obj.Attributes, name); existing >= 0 {
+			makeWriteOnly(&obj.Attributes[existing], add)
 			continue
 		}
 
+		if diags != nil {
+			*diags = append(*diags, diagnostics.Diagnostic{
+				Severity: diagnostics.Info,
+				Summary:  fmt.Sprintf("write_only_attributes adds the attribute %q to resource %q", name, resourceName),
+				Detail:   "The spec has no such attribute." + DidYouMean(name, siblingNames(obj.Attributes)),
+			})
+		}
 		obj.Attributes = append(obj.Attributes, ir.AttributeIR{
 			Name:        name,
 			Description: add.Description,
@@ -1319,11 +1825,59 @@ func addWriteOnlyAttributes(obj *ir.ObjectSchemaIR, additions []config.WriteOnly
 	}
 }
 
+// allowWriteOnlyInside makes the objects on a path able to contain a write-only
+// attribute, or returns why they cannot. The framework allows none inside a
+// Computed object or a set.
+func allowWriteOnlyInside(obj *ir.ObjectSchemaIR, parents []string, resourceName string, diags *diagnostics.Diagnostics) string {
+	var computed []*ir.AttributeIR
+	for i := range parents {
+		path := strings.Join(parents[:i+1], ".")
+		parent, _ := resolveAttributePath(obj, path)
+		switch {
+		case parent == nil: // a block, which cannot be Computed
+			continue
+		case parent.Schema.Collection != nil && parent.Schema.Collection.Kind == ir.Set:
+			return fmt.Sprintf("%q is a set", path)
+		case parent.Computed && !parent.Optional:
+			return fmt.Sprintf("%q cannot be configured", path)
+		case parent.Computed:
+			computed = append(computed, parent)
+		}
+	}
+	for _, parent := range computed {
+		parent.Computed = false
+		if diags != nil {
+			*diags = append(*diags, diagnostics.Diagnostic{
+				Severity: diagnostics.Info,
+				Summary:  fmt.Sprintf("%q on resource %q is no longer computed", parent.Name, resourceName),
+				Detail:   "Terraform allows a write-only attribute only in an object that is not computed. When the configuration leaves the object out, the provider no longer fills it from the response.",
+			})
+		}
+	}
+	return ""
+}
+
+// makeWriteOnly turns an attribute into a write-only one. Its validators and
+// plan modifiers are kept, and so is its description if the override has none.
+func makeWriteOnly(attr *ir.AttributeIR, override config.WriteOnlyAttribute) {
+	if strings.TrimSpace(override.Description) != "" {
+		attr.Description = override.Description
+	}
+	attr.WriteOnly = true
+	attr.Sensitive = override.Sensitive
+	// The framework forbids WriteOnly together with Computed: an attribute that
+	// the practitioner supplies cannot be read-only.
+	attr.Computed = false
+	if !attr.Required {
+		attr.Optional = true
+	}
+}
+
 func findAttributeIndex(attrs []ir.AttributeIR, name string) int {
 	// An exact-name match (case-insensitive, underscores intact) wins over the
 	// underscore-insensitive fuzzy match, for the same reason as in
 	// setAttributeFlagAtPath: "user_name" and "username" are distinct
-	// attributes, and an override entry must resolve to the one it names (G39).
+	// attributes, and an override entry must resolve to the one it names.
 	for i, a := range attrs {
 		if exactAttributeName(a.Name, name) {
 			return i
@@ -1371,24 +1925,24 @@ func timeoutConfigFromOverride(override *config.TimeoutConfig) *ir.TimeoutConfig
 
 // applyDatasourceOverrides applies datasource_overrides entries to matching data
 // sources by source operation ID, falling back to name/type name matching.
-func applyDatasourceOverrides(provider *ir.ProviderIR, overrides []config.DatasourceOverride) {
+func applyDatasourceOverrides(provider *ir.ProviderIR, overrides []config.DatasourceOverride, inferred map[string]string, diags *diagnostics.Diagnostics) {
 	for _, override := range overrides {
 		for i := range provider.DataSources {
 			ds := &provider.DataSources[i]
-			if !datasourceMatchesOverride(*ds, override) {
+			named := strings.TrimSpace(override.Operation) == "" && nameMatchesIdentity(override.Name, inferred["data source "+ds.Name])
+			if !named && !DatasourceOverrideMatches(*ds, override) {
 				continue
 			}
-			if strings.TrimSpace(override.DatasourceName) != "" {
-				prefix := strings.TrimSuffix(ds.TypeName, ds.Name)
-				ds.Name = override.DatasourceName
-				ds.TypeName = prefix + override.DatasourceName
-				ds.FullName = toHumanName(override.DatasourceName)
+			renameConstruct(&ds.Name, &ds.TypeName, &ds.FullName, override.DatasourceName, "datasource_name", diags)
+			if strings.TrimSpace(override.Description) != "" {
+				ds.Description = override.Description
 			}
 		}
 	}
 }
 
-func datasourceMatchesOverride(ds ir.DataSourceIR, override config.DatasourceOverride) bool {
+// DatasourceOverrideMatches reports whether a data source override targets ds.
+func DatasourceOverrideMatches(ds ir.DataSourceIR, override config.DatasourceOverride) bool {
 	if strings.TrimSpace(override.Operation) != "" {
 		return operationMatches(ds.SourceOperation, ds.ReadMapping, override.Operation)
 	}
@@ -1400,19 +1954,14 @@ func datasourceMatchesOverride(ds ir.DataSourceIR, override config.DatasourceOve
 
 // applyActionOverrides applies action_overrides entries to matching actions by
 // source operation ID, falling back to name/type name matching.
-func applyActionOverrides(provider *ir.ProviderIR, overrides []config.ActionOverride) {
+func applyActionOverrides(provider *ir.ProviderIR, overrides []config.ActionOverride, diags *diagnostics.Diagnostics) {
 	for _, override := range overrides {
 		for i := range provider.Actions {
 			a := &provider.Actions[i]
 			if !entityOperationMatches(a.SourceOperation, a.InvokeMapping, override.Operation, a.Name, a.TypeName, a.FullName) {
 				continue
 			}
-			if strings.TrimSpace(override.Name) != "" {
-				prefix := strings.TrimSuffix(a.TypeName, a.Name)
-				a.Name = override.Name
-				a.TypeName = prefix + override.Name
-				a.FullName = toHumanName(override.Name)
-			}
+			renameConstruct(&a.Name, &a.TypeName, &a.FullName, override.Name, "action name", diags)
 			if strings.TrimSpace(override.Description) != "" {
 				a.Description = override.Description
 			}
@@ -1429,22 +1978,18 @@ func applyActionOverrides(provider *ir.ProviderIR, overrides []config.ActionOver
 // applyEphemeralOverrides applies ephemeral_resource_overrides entries to
 // matching ephemeral resources by source operation ID, falling back to name/type
 // name matching.
-func applyEphemeralOverrides(provider *ir.ProviderIR, overrides []config.EphemeralOverride) {
+func applyEphemeralOverrides(provider *ir.ProviderIR, overrides []config.EphemeralOverride, diags *diagnostics.Diagnostics) {
 	for _, override := range overrides {
 		for i := range provider.EphemeralResources {
 			e := &provider.EphemeralResources[i]
 			if !entityOperationMatches(e.SourceOperation, e.OpenMapping, override.Operation, e.Name, e.TypeName, e.FullName) {
 				continue
 			}
-			if strings.TrimSpace(override.Name) != "" {
-				prefix := strings.TrimSuffix(e.TypeName, e.Name)
-				e.Name = override.Name
-				e.TypeName = prefix + override.Name
-				e.FullName = toHumanName(override.Name)
-			}
+			renameConstruct(&e.Name, &e.TypeName, &e.FullName, override.Name, "ephemeral resource name", diags)
 			if strings.TrimSpace(override.Description) != "" {
 				e.Description = override.Description
 			}
+			applyResultFields(e, override.ResultFields)
 		}
 	}
 }
@@ -1457,11 +2002,11 @@ func applyListResourceOverrides(provider *ir.ProviderIR, overrides []config.List
 	for _, override := range overrides {
 		for i := range provider.ListResources {
 			lr := &provider.ListResources[i]
-			if !listResourceMatchesOverride(*lr, override) {
+			if !ListResourceOverrideMatches(*lr, override) {
 				continue
 			}
-			if override.Pagination != nil && override.Pagination.Style != "" {
-				lr.PaginationStyle = override.Pagination.Style
+			if override.Pagination != nil {
+				lr.PaginationOverride = PaginationFromConfig(override.Pagination)
 			}
 			if len(override.ConfigSchema) > 0 {
 				applyListResourceConfigSchema(lr, override.ConfigSchema)
@@ -1470,7 +2015,9 @@ func applyListResourceOverrides(provider *ir.ProviderIR, overrides []config.List
 	}
 }
 
-func listResourceMatchesOverride(lr ir.ListResourceIR, override config.ListResourceOverride) bool {
+// ListResourceOverrideMatches reports whether a list resource override targets
+// lr.
+func ListResourceOverrideMatches(lr ir.ListResourceIR, override config.ListResourceOverride) bool {
 	if strings.TrimSpace(override.Operation) != "" {
 		return entityOperationMatches(lr.SourceOperation, lr.ListMapping, override.Operation, lr.Name, lr.TypeName, lr.FullName)
 	}
@@ -1487,17 +2034,25 @@ func applyListResourceConfigSchema(lr *ir.ListResourceIR, overrides []config.Lis
 			continue
 		}
 
-		schema := ir.SchemaIR{Type: primitiveTypeFromConfig(override.Type)}
+		schema, typed := typeFromConfig(override.Type)
+		if !typed {
+			schema = ir.SchemaIR{Type: primitiveTypeFromConfig(override.Type)}
+		}
 
 		existing := findAttributeIndex(lr.ConfigSchema.Attributes, name)
 		if existing >= 0 {
-			lr.ConfigSchema.Attributes[existing].Schema = schema
+			// A type that the attribute already has must not remove the rest of
+			// its schema, such as its allowed values, and neither must a type
+			// that is omitted or that says too little.
+			if attr := &lr.ConfigSchema.Attributes[existing]; typed && !hasType(attr.Schema, schema) {
+				attr.Schema = schema
+			}
 			// See addWriteOnlyAttributes: an omitted `description` must not erase
 			// the one the spec's parameter supplied.
 			if strings.TrimSpace(override.Description) != "" {
 				lr.ConfigSchema.Attributes[existing].Description = override.Description
 			}
-			// M-7: Optional is a *bool, so an omitted `optional:` key (nil) must
+			// Optional is a *bool, so an omitted `optional:` key (nil) must
 			// not overwrite the existing attribute's Required/Optional — a
 			// description-only override would otherwise flip a spec-optional
 			// filter to Required. Only an explicit `optional:` value changes it.
@@ -1527,6 +2082,69 @@ func applyListResourceConfigSchema(lr *ir.ListResourceIR, overrides []config.Lis
 	}
 }
 
+// applyResultFields applies result_fields to the result of an ephemeral
+// resource: it changes the fields that exist and adds the others.
+func applyResultFields(e *ir.EphemeralResourceIR, fields []config.ResultField) {
+	for _, field := range fields {
+		name := strings.TrimSpace(field.Name)
+		if name == "" {
+			continue
+		}
+		schema, typed := typeFromConfig(field.Type)
+		if i := findAttributeIndex(e.ResultSchema.Attributes, name); i >= 0 {
+			attr := &e.ResultSchema.Attributes[i]
+			if typed && schema.Collection == nil && attr.Schema.Type != "" && attr.Schema.Type != schema.Type {
+				attr.Schema.Type = schema.Type
+			}
+			attr.Sensitive = attr.Sensitive || field.Sensitive
+			continue
+		}
+		if !typed {
+			schema = ir.SchemaIR{Type: ir.TypeString}
+		}
+		e.ResultSchema.Attributes = append(e.ResultSchema.Attributes, ir.AttributeIR{
+			Name:      SanitizeAttributeName(name),
+			WireName:  name,
+			Schema:    schema,
+			Computed:  true,
+			Sensitive: field.Sensitive,
+		})
+	}
+	slices.SortStableFunc(e.ResultSchema.Attributes, func(a, b ir.AttributeIR) int { return strings.Compare(a.Name, b.Name) })
+}
+
+// hasType reports whether s has the type of typ, which typeFromConfig returned.
+func hasType(s, typ ir.SchemaIR) bool {
+	if typ.Collection == nil {
+		return s.Collection == nil && s.Type == typ.Type
+	}
+	return s.Collection != nil && s.Collection.Kind == typ.Collection.Kind &&
+		hasType(s.Collection.ElementType, typ.Collection.ElementType)
+}
+
+// typeFromConfig returns the schema that a type name in generator.yaml stands
+// for: a primitive type, or a list, set or map of one ("list(string)"). ok is
+// false for any other name, such as "object", which says too little.
+func typeFromConfig(name string) (schema ir.SchemaIR, ok bool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for prefix, kind := range map[string]ir.CollectionKind{"list(": ir.List, "set(": ir.Set, "map(": ir.Map} {
+		element, isKind := strings.CutPrefix(name, prefix)
+		if !isKind {
+			continue
+		}
+		inner, ok := typeFromConfig(strings.TrimSuffix(element, ")"))
+		if !ok || inner.Collection != nil {
+			return ir.SchemaIR{}, false
+		}
+		return ir.SchemaIR{Collection: &ir.CollectionType{Kind: kind, ElementType: inner}}, true
+	}
+	switch t := primitiveTypeFromConfig(name); t {
+	case ir.TypeString, ir.TypeInt, ir.TypeFloat, ir.TypeBool:
+		return ir.SchemaIR{Type: t}, true
+	}
+	return ir.SchemaIR{}, false
+}
+
 func primitiveTypeFromConfig(t string) ir.PrimitiveType {
 	switch strings.ToLower(strings.TrimSpace(t)) {
 	case "string":
@@ -1548,7 +2166,7 @@ func primitiveTypeFromConfig(t string) ir.PrimitiveType {
 
 // applyFunctionOverrides applies function_overrides entries to matching
 // functions by source operation ID, falling back to name/type name matching.
-func applyFunctionOverrides(provider *ir.ProviderIR, overrides []config.FunctionOverride) {
+func applyFunctionOverrides(provider *ir.ProviderIR, overrides []config.FunctionOverride, diags *diagnostics.Diagnostics) {
 	for _, override := range overrides {
 		for i := range provider.Functions {
 			f := &provider.Functions[i]
@@ -1557,11 +2175,12 @@ func applyFunctionOverrides(provider *ir.ProviderIR, overrides []config.Function
 			if !entityOperationMatches(f.SourceOperation, ir.OperationMappingIR{}, override.Operation, f.Name, f.TypeName, f.FullName) {
 				continue
 			}
-			if strings.TrimSpace(override.Name) != "" {
-				prefix := strings.TrimSuffix(f.TypeName, f.Name)
-				f.Name = override.Name
-				f.TypeName = prefix + override.Name
-				f.FullName = toHumanName(override.Name)
+			renameConstruct(&f.Name, &f.TypeName, &f.FullName, override.Name, "function name", diags)
+			if schema, ok := typeFromConfig(override.ReturnType); ok {
+				// Keep the shape of a return type that the name only summarizes.
+				if f.ReturnType.Type != schema.Type || schema.Collection != nil {
+					f.ReturnType = schema
+				}
 			}
 		}
 	}
@@ -1599,143 +2218,37 @@ func applyGlobalTimeouts(provider *ir.ProviderIR, global *config.TimeoutConfig) 
 	}
 }
 
-// applyPolymorphismOverrides converts generator.yaml polymorphism settings into
-// the transformer polymorphism configuration, splits top-level polymorphic
-// resources into one resource per variant when the split_resources strategy is
-// selected (explicitly via per-oneOf/global strategy, or by the
-// named-object-variants heuristic, D3), and applies per-schema variant name
-// overrides to any matching resources and data sources.
-func applyPolymorphismOverrides(provider *ir.ProviderIR, cfg *config.PolymorphismConfig) {
-	if cfg == nil {
-		return
-	}
-
-	polyCfg := toPolymorphismConfig(cfg)
-	provider.Resources = splitPolymorphicResources(provider.Resources, polyCfg)
+// applyPolymorphismOverrides gives the data sources of variants the names that
+// the configuration has for them. The resources were split and named when they
+// were built (SplitCRUD). The names only apply to schemas that are split, so
+// that a data source which shares the name of a variant is not renamed.
+func applyPolymorphismOverrides(provider *ir.ProviderIR, cfg *config.PolymorphismConfig, diags *diagnostics.Diagnostics) {
+	polyCfg := NewPolymorphismConfig(cfg)
 	for _, oneOf := range polyCfg.OneOf {
-		// Variant name overrides describe the concrete resources/data sources
-		// emitted by the split_resources strategy; apply them only when that
-		// strategy is selected for this oneOf, so an entity that merely shares a
-		// name with a variant schema is not renamed when split_resources is not
-		// in effect (L-102). Per-oneOf strategy is rarely set (config.OneOfOverride
-		// has no Strategy field), so fall back to the global strategy — mirroring
-		// SelectStrategy's per-schema → global → heuristic precedence.
 		strategy := strings.TrimSpace(oneOf.Strategy)
 		if strategy == "" {
 			strategy = strings.TrimSpace(polyCfg.Strategy)
 		}
-		if !strings.EqualFold(strategy, string(StrategySplitResources)) {
-			continue
-		}
-		renameResourcesByVariants(provider.Resources, oneOf.Variants)
-		renameDataSourcesByVariants(provider.DataSources, oneOf.Variants)
-	}
-}
-
-// splitPolymorphicResources replaces each resource whose schema is a top-level
-// polymorphic union (a single Computed wrapper attribute synthesized by
-// ManagedResourceSchema) with one resource per variant when SelectStrategy
-// resolves to split_resources. Each variant resource shares the original
-// CRUD mapping, import wiring, timeouts, and source operation — it is a view
-// of the same endpoints, distinguished by its schema (the discriminator
-// attribute is removed by SplitResources). Resources without a top-level
-// union, or whose strategy resolves to dynamic_union, are kept unchanged.
-func splitPolymorphicResources(resources []ir.ResourceIR, cfg PolymorphismConfig) []ir.ResourceIR {
-	var out []ir.ResourceIR
-	for _, r := range resources {
-		unionAttr, ok := topLevelUnionAttribute(r)
-		if !ok {
-			out = append(out, r)
-			continue
-		}
-		strategy, err := SelectStrategy(&unionAttr.Schema, ContextTopLevelResource, cfg)
-		if err != nil || strategy != StrategySplitResources {
-			out = append(out, r)
-			continue
-		}
-		baseName := unionAttr.Schema.Name
-		if baseName == "" {
-			baseName = r.Name
-		}
-		variants, err := SplitResources(baseName, &unionAttr.Schema, cfg)
-		if err != nil || len(variants) == 0 {
-			out = append(out, r)
-			continue
-		}
-		// Derive the provider/name affixes from the original resource so the
-		// variants keep the same TypeName/FullName conventions; variant names
-		// are snake_cased so they are valid Terraform resource names.
-		prefix := strings.TrimSuffix(r.TypeName, r.Name)
-		for _, v := range variants {
-			v.Name = ToSnakeCase(v.Name)
-			v.TypeName = prefix + v.TypeName
-			v.FullName = v.TypeName
-			v.CRUDMapping = r.CRUDMapping
-			v.Importable = r.Importable
-			v.ImportIDFormat = r.ImportIDFormat
-			v.Timeouts = r.Timeouts
-			v.SourceOperation = r.SourceOperation
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
-// topLevelUnionAttribute returns the union wrapper attribute of a resource
-// whose entire schema is a top-level polymorphic union (exactly one
-// attribute, Computed, carrying a Union), as synthesized by
-// ManagedResourceSchema.
-func topLevelUnionAttribute(r ir.ResourceIR) (ir.AttributeIR, bool) {
-	if len(r.Schema.Attributes) != 1 || len(r.Schema.Blocks) > 0 {
-		return ir.AttributeIR{}, false
-	}
-	attr := r.Schema.Attributes[0]
-	if !attr.Computed || attr.Schema.Union == nil {
-		return ir.AttributeIR{}, false
-	}
-	return attr, true
-}
-
-func renameResourcesByVariants(resources []ir.ResourceIR, variants []PolymorphismVariantConfig) {
-	for i := range resources {
-		r := &resources[i]
-		for _, variant := range variants {
-			if !strings.EqualFold(r.Name, variant.Schema) && !strings.EqualFold(r.TypeName, variant.Schema) {
-				continue
-			}
-			if strings.TrimSpace(variant.ResourceName) == "" {
-				continue
-			}
-			prefix := strings.TrimSuffix(r.TypeName, r.Name)
-			r.Name = variant.ResourceName
-			r.TypeName = prefix + variant.ResourceName
-			r.FullName = toHumanName(variant.ResourceName)
+		if strings.EqualFold(strategy, string(StrategySplitResources)) {
+			renameDataSourcesByVariants(provider.DataSources, oneOf.Variants, diags)
 		}
 	}
 }
 
-func renameDataSourcesByVariants(dataSources []ir.DataSourceIR, variants []PolymorphismVariantConfig) {
+func renameDataSourcesByVariants(dataSources []ir.DataSourceIR, variants []PolymorphismVariantConfig, diags *diagnostics.Diagnostics) {
 	for i := range dataSources {
 		ds := &dataSources[i]
 		for _, variant := range variants {
 			if !strings.EqualFold(ds.Name, variant.Schema) && !strings.EqualFold(ds.TypeName, variant.Schema) {
 				continue
 			}
-			if strings.TrimSpace(variant.DataSourceName) == "" {
-				continue
-			}
-			prefix := strings.TrimSuffix(ds.TypeName, ds.Name)
-			ds.Name = variant.DataSourceName
-			ds.TypeName = prefix + variant.DataSourceName
-			ds.FullName = toHumanName(variant.DataSourceName)
+			renameConstruct(&ds.Name, &ds.TypeName, &ds.FullName, variant.DataSourceName, "datasource_name", diags)
 		}
 	}
 }
 
-// toPolymorphismConfig converts the config-package polymorphism configuration
-// into the transformer-package representation used by SelectStrategy and
-// SplitResources.
-func toPolymorphismConfig(cfg *config.PolymorphismConfig) PolymorphismConfig {
+// NewPolymorphismConfig converts the polymorphism section of generator.yaml.
+func NewPolymorphismConfig(cfg *config.PolymorphismConfig) PolymorphismConfig {
 	if cfg == nil {
 		return PolymorphismConfig{}
 	}
@@ -1745,14 +2258,36 @@ func toPolymorphismConfig(cfg *config.PolymorphismConfig) PolymorphismConfig {
 	}
 	for _, oneOf := range cfg.OneOf {
 		entry := PolymorphismOneOfConfig{
-			Schema: oneOf.Schema,
+			Schema:   strings.TrimSpace(oneOf.Schema),
+			Strategy: oneOf.Strategy,
+		}
+		discriminator := DiscriminatorSpec{Mapping: map[string]string{}}
+		if oneOf.Discriminator != nil {
+			discriminator.PropertyName = oneOf.Discriminator.PropertyName
+			maps.Copy(discriminator.Mapping, oneOf.Discriminator.Mapping)
 		}
 		for _, v := range oneOf.Variants {
 			entry.Variants = append(entry.Variants, PolymorphismVariantConfig{
-				Schema:         v.Schema,
+				Schema:         strings.TrimSpace(v.Schema),
 				ResourceName:   v.ResourceName,
 				DataSourceName: v.DatasourceName,
 			})
+			if v.Discriminator == nil {
+				continue
+			}
+			if discriminator.PropertyName == "" {
+				discriminator.PropertyName = v.Discriminator.PropertyName
+			}
+			for value := range v.Discriminator.Mapping {
+				// Older generated configurations have a reference here.
+				_, set := discriminator.Mapping[value]
+				if !set && !strings.HasPrefix(value, "#/") {
+					discriminator.Mapping[value] = strings.TrimSpace(v.Schema)
+				}
+			}
+		}
+		if discriminator.PropertyName != "" || len(discriminator.Mapping) > 0 {
+			entry.Discriminator = &discriminator
 		}
 		out.OneOf = append(out.OneOf, entry)
 	}

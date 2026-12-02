@@ -1,8 +1,12 @@
 package transformer
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,17 +30,30 @@ func OperationsFromSpec(spec *parser.Spec) map[string]map[HTTPMethod]Operation {
 // returns the diagnostics collected while converting schemas, so callers can
 // surface warnings about spec constructs the Terraform schema model cannot
 // represent (such as boolean `items`/`additionalProperties` schemas) instead
-// of dropping them silently (L-97).
+// of dropping them silently.
 func OperationsFromSpecWithDiagnostics(spec *parser.Spec) (map[string]map[HTTPMethod]Operation, diagnostics.Diagnostics) {
+	ops, diags, _ := OperationsFromSpecWithOptions(context.Background(), spec, SchemaOptions{}) //nolint:errcheck // the only error is cancellation, and this context is never canceled
+	return ops, diags
+}
+
+// OperationsFromSpecWithOptions is OperationsFromSpecWithDiagnostics with
+// schema-conversion options (e.g. the recursion bound from generator.yaml
+// max_recursion_depth). It stops with an error when ctx is canceled.
+func OperationsFromSpecWithOptions(ctx context.Context, spec *parser.Spec, opts SchemaOptions) (map[string]map[HTTPMethod]Operation, diagnostics.Diagnostics, error) {
 	if spec == nil || len(spec.Paths) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var diags diagnostics.Diagnostics
+	opts.report = newSchemaReport()
+	budget := newSchemaBudget(opts)
 	out := make(map[string]map[HTTPMethod]Operation, len(spec.Paths))
 	// Iterate paths in sorted order so diagnostics are appended deterministically
-	// regardless of map iteration seed (L-3).
+	// regardless of map iteration seed.
 	for _, path := range sortedKeys(spec.Paths) {
+		if err := ctx.Err(); err != nil {
+			return nil, diags, err
+		}
 		pi := spec.Paths[path]
 		var refDiags diagnostics.Diagnostics
 		pi, refDiags = spec.ResolvePathItemReference(pi)
@@ -50,7 +67,7 @@ func OperationsFromSpecWithDiagnostics(spec *parser.Spec) (map[string]map[HTTPMe
 			if op == nil {
 				return
 			}
-			ops[method] = operationFromParser(spec, path, method, op, pi, &diags)
+			ops[method] = operationFromParser(spec, path, method, op, pi, budget, &diags)
 		}
 		add(MethodGet, pi.Get)
 		add(MethodPut, pi.Put)
@@ -61,21 +78,24 @@ func OperationsFromSpecWithDiagnostics(spec *parser.Spec) (map[string]map[HTTPMe
 			out[path] = ops
 		}
 	}
-	return out, diags
+	opts.report.flush(&diags)
+	return out, spec.LocateDiagnostics(diags), nil
 }
 
-func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *parser.Operation, pi *parser.PathItem, diags *diagnostics.Diagnostics) Operation {
+func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *parser.Operation, pi *parser.PathItem, budget *schemaBudget, diags *diagnostics.Diagnostics) Operation {
 	out := Operation{
 		Method:      method,
 		Path:        path,
 		OperationID: op.OperationID,
-		Parameters:  parametersFromParser(spec, pi, op, diags),
+		Summary:     op.Summary,
+		Description: op.Description,
+		Parameters:  parametersFromParser(spec, pi, op, budget, diags),
 		Extensions:  shallowCopyExtensions(op.Extensions),
 	}
 	// formData parameters (OpenAPI 2.0 form-encoded request bodies) cannot be
 	// wired: the generated request body only encodes JSON. Surface them as a
 	// fail-loud warning so the construct is never silently dropped; the
-	// generator keeps the operation honestly scaffolded (REMAINING_GAPS §2).
+	// generator keeps the operation honestly scaffolded.
 	warnFormDataParameters(diags, op, pi)
 
 	if op.RequestBody != nil {
@@ -83,14 +103,9 @@ func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *
 		out.RequestBody = rb != nil && len(rb.Content) > 0
 		out.RequestMediaType = selectMediaType(rb.Content)
 		if s := firstContentSchema(rb.Content); s != nil {
-			out.RequestSchema = schemaSpecFromParser(spec, resolveSchemaRef(spec, s, diags), diags)
-			// resolveSchemaRef drops the $ref, so restore the referenced schema
-			// name for union wrapper naming (D1).
-			if out.RequestSchema != nil && out.RequestSchema.RefName == "" {
-				out.RequestSchema.RefName = refBaseName(s.Ref)
-			}
+			out.RequestSchema = budget.convert(spec, s, fmt.Sprintf("request body of %s %s", method, path), diags)
 		}
-		// Fail-loud for an unsupported request body media type (A2). The generator
+		// Fail-loud for an unsupported request body media type. The generator
 		// encodes JSON, form-urlencoded, multipart, and XML request bodies; any
 		// other media type (e.g. application/octet-stream) leaves the operation
 		// honestly scaffolded. Surface the limitation as a Warning so the construct
@@ -114,32 +129,30 @@ func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *
 	if resp := successfulResponse(spec, op.OperationID, op.Responses, diags); resp != nil {
 		out.ResponseBody = len(resp.Content) > 0
 		if s := firstContentSchema(resp.Content); s != nil {
-			out.ResponseSchema = schemaSpecFromParser(spec, resolveSchemaRef(spec, s, diags), diags)
-			// resolveSchemaRef drops the $ref, so restore the referenced schema
-			// name for union wrapper naming (D1).
-			if out.ResponseSchema != nil && out.ResponseSchema.RefName == "" {
-				out.ResponseSchema.RefName = refBaseName(s.Ref)
-			}
+			out.ResponseSchema = budget.convert(spec, s, fmt.Sprintf("response of %s %s", method, path), diags)
 			// Flatten a single-property response envelope (a common API
 			// convention, e.g. SpaceTraders {data: <payload>} or DigitalOcean
 			// {agent: <payload>}) so the Terraform schema exposes the payload
 			// attributes directly instead of nesting them under a wrapper
 			// attribute. The envelope key is recorded so the generator unwraps the
-			// decoded response body to match (E1).
-			out.ResponseSchema, out.ResponseEnvelope = UnwrapResponseEnvelope(out.ResponseSchema, out.RequestSchema)
+			// decoded response body to match.
+			full := out.ResponseSchema
+			out.ResponseSchema, out.ResponseEnvelope = UnwrapResponseEnvelope(full, out.RequestSchema)
+			if out.ResponseEnvelope != "" {
+				out.EnvelopedResponseSchema = full
+			}
 		}
 		out.ResponseHeaders = headerNames(resp.Headers)
 	}
 
 	// Path-item and operation-level servers are parsed but the generated client
 	// uses a single base URL derived from the spec-level servers, so an override
-	// cannot be honored. Surface it fail-loud instead of dropping it silently
-	// (M-15).
+	// cannot be honored. Surface it fail-loud instead of dropping it silently.
 	warnOperationServerOverride(diags, spec, pi, op, out.OperationID)
 
 	// OpenAPI callbacks and response links are parsed into the spec model but
 	// have no Terraform construct to map to. Surface them fail-loud instead of
-	// dropping them silently (L-9).
+	// dropping them silently.
 	warnUnmappedCallbacks(diags, op)
 	warnUnmappedLinks(diags, spec, op)
 
@@ -150,7 +163,7 @@ func operationFromParser(spec *parser.Spec, path string, method HTTPMethod, op *
 // OpenAPI callbacks. Callbacks describe out-of-band requests the server may
 // make to a client-supplied URL; eidos parses them into the spec model but has
 // no Terraform construct to map them to, so they are dropped. The warning makes
-// that visible instead of silent (L-9).
+// that visible instead of silent.
 func warnUnmappedCallbacks(diags *diagnostics.Diagnostics, op *parser.Operation) {
 	if len(op.Callbacks) == 0 {
 		return
@@ -172,7 +185,7 @@ func warnUnmappedCallbacks(diags *diagnostics.Diagnostics, op *parser.Operation)
 // declare OpenAPI links. Links describe follow-up requests derived from a
 // response; eidos parses them into the spec model but has no Terraform
 // construct to map them to, so they are dropped. The warning makes that visible
-// instead of silent (L-9).
+// instead of silent.
 func warnUnmappedLinks(diags *diagnostics.Diagnostics, spec *parser.Spec, op *parser.Operation) {
 	if len(op.Responses) == 0 {
 		return
@@ -207,7 +220,7 @@ func warnUnmappedLinks(diags *diagnostics.Diagnostics, spec *parser.Spec, op *pa
 // OpenAPI override semantics) differ from the spec-level servers. The generated
 // client derives its single base URL from the spec-level servers, so any
 // per-operation or per-path override is dropped; the warning makes that visible
-// instead of silent (M-15).
+// instead of silent.
 func warnOperationServerOverride(diags *diagnostics.Diagnostics, spec *parser.Spec, pi *parser.PathItem, op *parser.Operation, operationID string) {
 	global := parserServersToTransformer(spec.Servers)
 	effective := NormalizeOperationServers(global, parserServersToTransformer(piServers(pi)), parserServersToTransformer(op.Servers))
@@ -236,31 +249,57 @@ func piServers(pi *parser.PathItem) []parser.Server {
 	return pi.Servers
 }
 
-func parametersFromParser(spec *parser.Spec, pi *parser.PathItem, op *parser.Operation, diags *diagnostics.Diagnostics) []Parameter {
+func parametersFromParser(spec *parser.Spec, pi *parser.PathItem, op *parser.Operation, budget *schemaBudget, diags *diagnostics.Diagnostics) []Parameter {
 	type key struct{ name, in string }
 	seen := make(map[key]bool)
 	var params []Parameter
 	add := func(p parser.Parameter) {
 		resolved := resolveParameter(spec, p, diags)
+		if resolved.Name == "" {
+			// Already reported as an error: the name is missing, or the
+			// reference could not be resolved.
+			return
+		}
 		k := key{resolved.Name, resolved.In}
 		if seen[k] {
 			return
 		}
 		seen[k] = true
+		var schema *SchemaSpec
 		paramType := ""
 		itemsType := ""
+		var defaultValue any
 		if resolved.Schema != nil {
-			paramType = schemaTypeString(resolved.Schema.Type)
-			// An array parameter's element type comes from its `items` schema.
-			// The parser resolves Schema.Items to *parser.Schema (see
-			// circular.go); surface it so an array query parameter can be modeled
-			// as a List of the element primitive instead of being flattened to a
-			// single string.
-			if strings.EqualFold(paramType, "array") {
-				if itemSchema, ok := resolved.Schema.Items.(*parser.Schema); ok && itemSchema != nil {
-					itemsType = schemaTypeString(itemSchema.Type)
-				}
+			defaultValue = resolved.Schema.Default
+			schema = budget.convert(spec, resolved.Schema, fmt.Sprintf("%s parameter %q", resolved.In, resolved.Name), diags)
+		}
+		if example := scalarExample([]any{resolved.Example}, resolved.Examples); schema != nil && example != nil {
+			// Several parameters can share the schema.
+			withExample := *schema
+			withExample.Example = example
+			schema = &withExample
+		}
+		if schema != nil {
+			paramType = schema.Type
+			// An array parameter's element type comes from its `items` schema, so
+			// that an array query parameter can be modeled as a List of the
+			// element primitive instead of being flattened to a single string.
+			if strings.EqualFold(paramType, "array") && schema.Items != nil {
+				itemsType = schema.Items.Type
 			}
+		}
+		if schema == nil && len(resolved.Content) > 0 {
+			budget.opts.report.add(diags, diagnostics.Warning, resolved.SourceLocation, "Parameter has a media type",
+				fmt.Sprintf("The %s parameter %q is serialized as %s. Its attribute is a string with the serialized value, "+
+					"for example the result of jsonencode.", resolved.In, resolved.Name, strings.Join(sortedKeys(resolved.Content), " or ")))
+		}
+		if strings.EqualFold(resolved.In, "header") && !IsHeaderName(resolved.Name) {
+			budget.opts.report.add(diags, diagnostics.Warning, resolved.SourceLocation, "Header name is not valid",
+				fmt.Sprintf("%q cannot be the name of an HTTP header, so every request that sets this parameter fails before it is sent. Correct the name in the spec.", resolved.Name))
+		}
+		style := resolved.Style
+		if paramType == "object" && strings.EqualFold(resolved.In, "query") {
+			style = parser.QueryObjectStyle(resolved.Style, resolved.Explode)
 		}
 		params = append(params, Parameter{
 			Name:        resolved.Name,
@@ -268,9 +307,12 @@ func parametersFromParser(spec *parser.Spec, pi *parser.PathItem, op *parser.Ope
 			Description: resolved.Description,
 			Required:    resolved.Required,
 			Deprecated:  resolved.Deprecated,
+			Schema:      schema,
 			Type:        paramType,
 			ItemsType:   itemsType,
-			Style:       resolved.Style,
+			Default:     defaultValue,
+			Style:       style,
+			Fixed:       resolved.Schema != nil && (resolved.Schema.Const != nil || resolved.Schema.Default != nil || len(resolved.Schema.Enum) > 0),
 		})
 	}
 	// Operation-level parameters take precedence over path-item parameters per
@@ -289,11 +331,11 @@ func parametersFromParser(spec *parser.Spec, pi *parser.PathItem, op *parser.Ope
 // successfulResponse selects the operation's success response. It prefers an
 // explicit 2xx (or 2XX wildcard) that actually carries a content schema: an
 // empty 2xx (no content) must not shadow a content-bearing 2xx just because its
-// status code sorts first (N-16). When no 2xx response exists it returns nil —
+// status code sorts first. When no 2xx response exists it returns nil —
 // the OpenAPI `default` response is the catch-all and frequently describes
 // errors, so deriving the whole response shape from it would model a resource
 // on an error schema; instead the operation stays honestly bodiless and a
-// fail-loud warning is emitted (N-16).
+// fail-loud warning is emitted.
 func successfulResponse(spec *parser.Spec, operationID string, responses map[string]*parser.Response, diags *diagnostics.Diagnostics) *parser.Response {
 	if len(responses) == 0 {
 		return nil
@@ -301,7 +343,7 @@ func successfulResponse(spec *parser.Spec, operationID string, responses map[str
 
 	// Collect success response keys: explicit 2xx codes plus OpenAPI 3 range
 	// wildcards such as "2XX". A specific code is preferred over a wildcard at
-	// the same hundred, so (sortKey, wildcard) sorts "200" before "2XX" (L-96).
+	// the same hundred, so (sortKey, wildcard) sorts "200" before "2XX".
 	type successKey struct {
 		sortKey  int
 		wildcard bool
@@ -406,22 +448,42 @@ func resolveRequestBody(spec *parser.Spec, rb *parser.RequestBody, diags *diagno
 	return resolved
 }
 
-// resolveSchemaRef follows a content schema's $ref to the component schema it
-// names, so a request/response body declared as {"$ref": "#/components/schemas/Pet"}
-// contributes its real properties to the Operation's RequestSchema/ResponseSchema
-// instead of an empty, unresolved-ref schema. It follows chained refs and stops
-// on a cycle (the parser marks cyclic component schemas Opaque, which
-// schemaSpecFromParser honors as an opaque boundary) or an unresolvable ref.
-func resolveSchemaRef(spec *parser.Spec, s *parser.Schema, diags *diagnostics.Diagnostics) *parser.Schema {
-	if s == nil || s.Ref == "" || spec == nil {
-		return s
+// contentSchemaSpec converts the schema of a request or response body. A body
+// declared as {"$ref": "#/components/schemas/Pet"} contributes Pet's real
+// properties, and keeps its name for union wrapper naming.
+func contentSchemaSpec(spec *parser.Spec, s *parser.Schema, opts SchemaOptions, diags *diagnostics.Diagnostics) (*SchemaSpec, int) {
+	memo := newSchemaMemo(opts)
+	target, refs := resolveSchemaRef(spec, s, diags)
+	out := schemaSpecFromParserDepth(spec, target, 0, 0, nil, memo, diags)
+	if out == nil {
+		return nil, 0
+	}
+	for _, ref := range refs {
+		applyRefSiblings(out, spec, ref, 0, 0, nil, memo, diags)
+	}
+	if out.RefName == "" {
+		out.RefName = parser.ReferenceName(s.Ref)
+	}
+	finishSchema(out, opts.report, diags)
+	return out, *memo.nodes
+}
+
+// resolveSchemaRef follows a schema's chain of references. It returns the
+// schema the chain ends at and the references it passed through, innermost
+// first, whose sibling keywords may still have to be applied. It stops on a
+// cycle (the parser marks cyclic references Opaque, which the schema conversion
+// honors as a boundary) or an unresolvable reference; the returned schema is
+// then that reference itself.
+func resolveSchemaRef(spec *parser.Spec, s *parser.Schema, diags *diagnostics.Diagnostics) (target *parser.Schema, refs []*parser.Schema) {
+	if s == nil || spec == nil {
+		return s, nil
 	}
 	visited := map[string]bool{}
 	cur := s
 	for cur.Ref != "" {
 		key := spec.ReferenceKey(cur.Ref, cur.SourceLocation)
 		if visited[key] {
-			return cur // cycle: stop at the boundary rather than looping forever
+			break
 		}
 		visited[key] = true
 		resolved, refDiags := spec.ResolveSchemaReference(cur)
@@ -429,25 +491,13 @@ func resolveSchemaRef(spec *parser.Spec, s *parser.Schema, diags *diagnostics.Di
 			*diags = append(*diags, refDiags...)
 		}
 		if resolved == nil || resolved == cur {
-			return cur // unresolvable: return the ref schema as-is
+			break
 		}
+		refs = append(refs, cur)
 		cur = resolved
 	}
-	return cur
-}
-
-// mergeSiblingDescription carries a description written next to a $ref (the
-// "sibling description" idiom, common in Swagger 2.0 and hand-maintained specs
-// even though OpenAPI 3.x formally ignores $ref siblings) onto the resolved
-// schema. Without this, the ref resolution drops the description silently and
-// the generated provider documents the field with no text (G39: 1,331 dropped
-// descriptions in the gigavuecore audit). The target schema's own description
-// wins; the sibling only fills an empty one.
-func mergeSiblingDescription(out *SchemaSpec, s *parser.Schema) {
-	if out == nil || s == nil || s.Description == "" || out.Description != "" {
-		return
-	}
-	out.Description = s.Description
+	slices.Reverse(refs)
+	return cur, refs
 }
 
 func resolveParameter(spec *parser.Spec, p parser.Parameter, diags *diagnostics.Diagnostics) *parser.Parameter {
@@ -483,17 +533,19 @@ func firstContentSchema(content map[string]*parser.MediaType) *parser.Schema {
 // the same key). When the request body is absent or a flat multi-field object,
 // the wrapper is treated as an envelope. This prevents flattening a genuinely
 // single-field resource whose request and response are both {<wrapper>: {...}},
-// where the request body must carry the wrapper key.
+// where the request body must carry the wrapper key. An operation without a
+// request, such as a read, has no such evidence: ResourceCRUD.KeepRequestFields
+// compares it with the other operations of its resource.
 //
-// The payload must be an object with properties, an unresolved $ref to one, or
-// an array; a scalar or map (additionalProperties) wrapper value is a legitimate
+// The payload must be an object with properties, an unresolved $ref to one, a
+// union, or an array; a scalar or map (additionalProperties) wrapper value is a legitimate
 // field, not an envelope. Only "meta" and "links" are permitted as always-on
 // companion properties. A collection envelope of the form {<items>: [...],
 // context: {...}} is also unwrapped to the item array: "context" is
 // pagination/request metadata, not a second payload. {object, context} is left
 // wrapped — that is a real two-field resource. The generator reads the
 // returned key to unwrap the decoded response body before applying it to the
-// model, keeping the schema and the response consistent (E1).
+// model, keeping the schema and the response consistent.
 func UnwrapResponseEnvelope(spec, requestSpec *SchemaSpec) (*SchemaSpec, string) {
 	if spec == nil || !strings.EqualFold(spec.Type, "object") || len(spec.Properties) == 0 {
 		return spec, ""
@@ -508,7 +560,8 @@ func UnwrapResponseEnvelope(spec, requestSpec *SchemaSpec) (*SchemaSpec, string)
 		if isEnvelopeCompanion(name) {
 			continue
 		}
-		isPayload := p.RefName != "" ||
+		isPayload := (p.RefName != "" && p.Type == "") ||
+			len(p.unionMembers()) > 0 ||
 			(strings.EqualFold(p.Type, "object") && len(p.Properties) > 0) ||
 			strings.EqualFold(p.Type, "array")
 		if !isPayload {
@@ -584,11 +637,11 @@ func collectionArrayEnvelope(payloads []envelopePayload) (string, *SchemaSpec, b
 // schema, otherwise the first schema-bearing media type in lexicographic order
 // (not map iteration order, which is random per run) so RequestSchema /
 // ResponseSchema are deterministic for specs that use e.g.
-// application/hal+json alongside application/problem+json (M-40). It returns ""
+// application/hal+json alongside application/problem+json. It returns ""
 // when no media type carries a schema, so the request body media type is empty
 // (the generator defaults to application/json) for bodiless or schema-less
 // operations. The name is carried onto OperationMappingIR.MediaType so the
-// generator emits the matching body encoding (A2).
+// generator emits the matching body encoding.
 func selectMediaType(content map[string]*parser.MediaType) string {
 	if len(content) == 0 {
 		return ""
@@ -614,7 +667,7 @@ func selectMediaType(content map[string]*parser.MediaType) string {
 // "form", "multipart", and "xml" map to the matching body builder. Any other
 // media type is "unsupported": the operation stays honestly scaffolded and the
 // transformer emits a fail-loud Warning so the construct is not silently
-// dropped to a JSON body (A2). The comparison is case-insensitive and ignores an
+// dropped to a JSON body. The comparison is case-insensitive and ignores an
 // optional ";charset=..." suffix. Shared by the transformer warning and the
 // generator dispatch so the two agree on what each media type means.
 func RequestBodyKind(mt string) string {
@@ -624,7 +677,7 @@ func RequestBodyKind(mt string) string {
 	// MediaType empty, and wiring a JSON body preserves the pre-A2 behavior and
 	// the documented "JSON is the default for empty media types" contract. The
 	// transformer's fail-loud warning is guarded on RequestMediaType != "" so an
-	// absent media type never falsely reports an unsupported type (A2).
+	// absent media type never falsely reports an unsupported type.
 	if m == "" {
 		return "json"
 	}
@@ -684,8 +737,8 @@ func headerNames(headers map[string]*parser.Header) []string {
 
 // maxSchemaDepth caps how deeply schemaSpecFromParser will recurse into nested
 // schemas. It is a backstop against unbounded recursion on a deeply-nested or
-// cyclic spec that escapes the parser's own depth limits after $ref expansion
-// (M-41). The parser marks $ref cycles as Opaque, which schemaSpecFromParser
+// cyclic spec that escapes the parser's own depth limits after $ref expansion.
+// The parser marks $ref cycles as Opaque, which schemaSpecFromParser
 // honors as an opaque boundary; this depth cap guards the remaining (non-cyclic)
 // deep-nesting path.
 const maxSchemaDepth = 1000
@@ -721,17 +774,140 @@ type schemaMemoKey struct {
 	schema     *parser.Schema
 	cycleDepth int
 }
-type schemaMemo map[schemaMemoKey]*SchemaSpec
+
+// schemaMemo carries the per-conversion memo plus the conversion options
+// (the recursion bound), so both reach every recursive step without widening
+// each signature.
+type schemaMemo struct {
+	entries        map[schemaMemoKey]schemaMemoEntry
+	maxCyclicDepth int
+	report         *schemaReport
+	// maxNodes is the size limit of one converted schema; see schemaBudget.
+	maxNodes int
+	// nodes counts the fully expanded size of everything converted so far, so
+	// the difference across a conversion is the size of its result. A memo hit
+	// adds the size of the cached schema: the conversion shares it, but every
+	// later stage copies it.
+	nodes *int
+}
+
+// schemaMemoEntry is a converted schema and its fully expanded size.
+type schemaMemoEntry struct {
+	schema *SchemaSpec
+	nodes  int
+}
+
+func newSchemaMemo(opts SchemaOptions) schemaMemo {
+	depth := opts.MaxRecursionDepth
+	if depth <= 0 {
+		depth = maxCyclicDepth
+	}
+	maxNodes := opts.MaxSchemaNodes
+	if maxNodes <= 0 {
+		maxNodes = DefaultMaxSchemaNodes
+	}
+	return schemaMemo{
+		entries:        make(map[schemaMemoKey]schemaMemoEntry),
+		maxCyclicDepth: depth,
+		maxNodes:       maxNodes,
+		nodes:          new(int),
+		report:         opts.report,
+	}
+}
+
+// DefaultMaxSchemaNodes is the default for SchemaOptions.MaxSchemaNodes. The
+// largest published specs need this much (Stripe's has 2.3 million nodes, for
+// about 1.4 GB of memory), although a provider that size is too large for
+// Terraform unless parts of it are skipped. Most large specs stay below 400,000.
+const DefaultMaxSchemaNodes = 3_000_000
+
+// SchemaOptions tunes the OpenAPI-schema → SchemaSpec conversion.
+type SchemaOptions struct {
+	// MaxRecursionDepth is how many times a recursive ($ref cycle) schema is
+	// expanded before the recursion is cut (generator.yaml
+	// max_recursion_depth). Zero uses the default (maxCyclicDepth). The
+	// property that would recurse past the bound is left out of the schema.
+	MaxRecursionDepth int
+	// MaxSchemaNodes bounds the total size of all request and response
+	// schemas, counted after every $ref is replaced by its target (a schema
+	// used twice counts twice). Terraform schemas have no references, so a
+	// small spec whose schemas refer to each other several times per level
+	// expands exponentially. Zero uses DefaultMaxSchemaNodes.
+	MaxSchemaNodes int
+
+	// report is shared by all conversions of one specification.
+	report *schemaReport
+}
+
+// schemaBudget enforces SchemaOptions.MaxSchemaNodes across the operations of a
+// spec. Each schema is measured while it is converted, when shared parts are
+// still stored once, so an oversized schema is cut before anything expands it.
+type schemaBudget struct {
+	opts     SchemaOptions
+	limit    int
+	used     int
+	exceeded bool
+}
+
+func newSchemaBudget(opts SchemaOptions) *schemaBudget {
+	limit := opts.MaxSchemaNodes
+	if limit <= 0 {
+		limit = DefaultMaxSchemaNodes
+	}
+	return &schemaBudget{opts: opts, limit: limit}
+}
+
+// convert converts s, or returns a schema without content once the spec's
+// schemas exceed the limit. The first schema that does so is reported as an
+// error, which fails the build; what names it there ("request body of
+// operation x").
+func (b *schemaBudget) convert(spec *parser.Spec, s *parser.Schema, what string, diags *diagnostics.Diagnostics) *SchemaSpec {
+	if b.exceeded {
+		return placeholderSchemaSpec(spec, s)
+	}
+	out, nodes := contentSchemaSpec(spec, s, b.opts, diags)
+	b.used += nodes
+	if b.used <= b.limit {
+		return out
+	}
+	b.exceeded = true
+	*diags = append(*diags, diagnostics.Diagnostic{
+		Severity: diagnostics.Error,
+		Summary:  "schemas are too large to expand",
+		Detail: fmt.Sprintf("Terraform schemas cannot share definitions, so every $ref is replaced by a copy of its target. "+
+			"With the %s, the schemas of this spec grow past the limit of %d nodes. "+
+			"Exclude operations with skip_operations or include_operations, reduce repeated or nested references in the spec, lower max_recursion_depth, or raise limits.max_schema_nodes.",
+			what, b.limit),
+		SourceLocation: locPtrOrNil(s.SourceLocation),
+	})
+	return placeholderSchemaSpec(spec, s)
+}
+
+// placeholderSchemaSpec stands in for a schema that is too large to convert. It
+// only has the type of the schema that s refers to.
+func placeholderSchemaSpec(spec *parser.Spec, s *parser.Schema) *SchemaSpec {
+	var ignored diagnostics.Diagnostics // Reported when the schema was converted or will be by validation.
+	target, _ := resolveSchemaRef(spec, s, &ignored)
+	if target == nil {
+		return &SchemaSpec{}
+	}
+	return &SchemaSpec{Type: schemaTypeString(target.Type)}
+}
 
 func schemaSpecFromParser(spec *parser.Spec, s *parser.Schema, diags *diagnostics.Diagnostics) *SchemaSpec {
-	return schemaSpecFromParserDepth(spec, s, 0, 0, nil, make(schemaMemo), diags)
+	return schemaSpecFromParserWithOptions(spec, s, SchemaOptions{}, diags)
+}
+
+// schemaSpecFromParserWithOptions is schemaSpecFromParser with options.
+func schemaSpecFromParserWithOptions(spec *parser.Spec, s *parser.Schema, opts SchemaOptions, diags *diagnostics.Diagnostics) *SchemaSpec {
+	return schemaSpecFromParserDepth(spec, s, 0, 0, nil, newSchemaMemo(opts), diags)
 }
 
 // applyConstraintsFromParser copies the scalar constraints (enum, const,
 // pattern, length/bounds, multipleOf, collection sizes) from a parser.Schema
 // onto a SchemaSpec so they survive into the ir.SchemaIR and the generated
 // provider's validators. Without it, every enum/bound declared in a spec is
-// silently dropped during conversion (G39).
+// silently dropped during conversion.
 //
 // The parser's numeric and size bounds are pointers, so a declared bound of 0
 // (e.g. `minimum: 0`, which genuinely forbids negative values) is preserved.
@@ -755,33 +931,47 @@ func applyConstraintsFromParser(out *SchemaSpec, s *parser.Schema) {
 	out.MaxLength = s.MaxLength
 	out.MinItems = s.MinItems
 	out.MaxItems = s.MaxItems
-	out.Minimum = s.Minimum
-	out.Maximum = s.Maximum
-	switch v := s.ExclusiveMinimum.(type) {
-	case bool:
-		// OpenAPI 3.0: the flag makes the sibling minimum exclusive. Migrating
-		// the bound clears the inclusive field so the generator emits only the
-		// exclusive validator.
-		if v && s.Minimum != nil {
-			out.ExclusiveMinimum = s.Minimum
-			out.Minimum = nil
+	out.MinProperties = s.MinProperties
+	out.MaxProperties = s.MaxProperties
+	out.DependentRequired = s.DependentRequired
+	out.Minimum, out.ExclusiveMinimum = inclusiveAndExclusive(s.Minimum, s.ExclusiveMinimum)
+	out.Maximum, out.ExclusiveMaximum = inclusiveAndExclusive(s.Maximum, s.ExclusiveMaximum)
+	out.MultipleOf = s.MultipleOf
+	// An example is no constraint, but placeholders take it into account like
+	// one, so it goes where the constraints go.
+	out.Example = scalarExample(append([]any{s.Example}, s.ExamplesArray...), s.Examples)
+}
+
+// scalarExample returns the first scalar value of values, or else of the named
+// examples in the order of their names.
+func scalarExample(values []any, named map[string]*parser.Example) any {
+	for _, name := range slices.Sorted(maps.Keys(named)) {
+		if named[name] != nil {
+			values = append(values, named[name].Value)
 		}
-	case float64:
-		out.ExclusiveMinimum = &v
 	}
-	switch v := s.ExclusiveMaximum.(type) {
-	case bool:
-		if v && s.Maximum != nil {
-			out.ExclusiveMaximum = s.Maximum
-			out.Maximum = nil
+	for _, value := range values {
+		switch value.(type) {
+		case string, bool, int64, uint64, float64, json.Number:
+			return value
 		}
-	case float64:
-		out.ExclusiveMaximum = &v
 	}
-	if s.MultipleOf != nil {
-		v := *s.MultipleOf
-		out.MultipleOf = &v
+	return nil
+}
+
+// inclusiveAndExclusive returns the inclusive and the exclusive bound that a
+// pair of keywords, such as minimum and exclusiveMinimum, declares. In OpenAPI
+// 3.0 the second one is a flag that makes the first one exclusive.
+func inclusiveAndExclusive(bound *json.Number, exclusive any) (*json.Number, *json.Number) {
+	switch v := exclusive.(type) {
+	case bool:
+		if v {
+			return nil, bound
+		}
+	case json.Number:
+		return bound, &v
 	}
+	return bound, nil
 }
 
 // schemaSpecFromParserDepth converts a parser.Schema into a SchemaSpec, recursing
@@ -816,7 +1006,7 @@ func schemaSpecFromParserDepth(spec *parser.Spec, s *parser.Schema, depth, cycle
 	// referenced properties/items/additionalProperties contribute their real
 	// shape.
 	if s.Ref != "" && spec != nil {
-		refName := refBaseName(s.Ref)
+		refName := parser.ReferenceName(s.Ref)
 		if s.Opaque {
 			// A cyclic $ref. Bound expansion by cycleDepth so the circular schema
 			// is expanded a fixed number of levels (preserving first-entry
@@ -824,24 +1014,20 @@ func schemaSpecFromParserDepth(spec *parser.Spec, s *parser.Schema, depth, cycle
 			// re-expanding the cycle on every operation. Cyclic refs are not
 			// added to the visited set: cycleDepth is the only path-varying
 			// dimension, which keeps the (schema, cycleDepth) memo sound.
-			if cycleDepth >= maxCyclicDepth {
+			if cycleDepth >= memo.maxCyclicDepth {
 				cut := &SchemaSpec{
-					Type:        schemaTypeString(s.Type),
-					Description: s.Description,
-					Format:      s.Format,
-					Nullable:    s.Nullable,
-					RefName:     refName,
+					Type:         schemaTypeString(s.Type),
+					Description:  s.Description,
+					Format:       s.Format,
+					Nullable:     s.Nullable,
+					RefName:      refName,
+					RecursionCut: true,
 				}
 				applyConstraintsFromParser(cut, s)
+				infoRecursionTruncated(diags, refName, memo.maxCyclicDepth, s.SourceLocation)
 				return cut
 			}
-			resolved := resolveSchemaRef(spec, s, diags)
-			out := schemaSpecFromParserDepth(spec, resolved, depth+1, cycleDepth+1, visited, memo, diags)
-			if out != nil && out.RefName == "" {
-				out.RefName = refName
-			}
-			mergeSiblingDescription(out, s)
-			return out
+			return refSchemaSpec(spec, s, depth, cycleDepth+1, visited, memo, diags)
 		}
 		// An acyclic $ref. The visited set backstops cycles the parser did not
 		// mark Opaque (a synthetic or malformed spec): if the same ref is already
@@ -869,17 +1055,11 @@ func schemaSpecFromParserDepth(spec *parser.Spec, s *parser.Schema, depth, cycle
 		}
 		pathVisited[refKey] = true
 		visited = pathVisited
-		resolved := resolveSchemaRef(spec, s, diags)
-		out := schemaSpecFromParserDepth(spec, resolved, depth+1, cycleDepth, visited, memo, diags)
-		if out != nil && out.RefName == "" {
-			out.RefName = refName
-		}
-		mergeSiblingDescription(out, s)
-		return out
+		return refSchemaSpec(spec, s, depth, cycleDepth, visited, memo, diags)
 	}
 	// A non-ref schema the parser marked Opaque (e.g. an additionalProperties
 	// bare $ref that closes a cycle) is an opaque boundary too: keep its scalar
-	// fields but do not descend, which would recurse forever (M-41).
+	// fields but do not descend, which would recurse forever.
 	if s.Opaque {
 		cut := &SchemaSpec{
 			Type:        schemaTypeString(s.Type),
@@ -899,19 +1079,48 @@ func schemaSpecFromParserDepth(spec *parser.Spec, s *parser.Schema, depth, cycle
 	// is returned as a shallow copy so callers that stamp a RefName
 	// (operationFromParser, unionSpecsFromParser) never mutate the cache.
 	key := schemaMemoKey{schema: s, cycleDepth: cycleDepth}
-	if cached, ok := memo[key]; ok {
-		cp := *cached
+	if cached, ok := memo.entries[key]; ok {
+		*memo.nodes += cached.nodes
+		cp := *cached.schema
 		return &cp
 	}
+	before := *memo.nodes
+	*memo.nodes++
 	out := schemaSpecFromParserDepthInner(spec, s, depth, cycleDepth, visited, memo, diags)
-	memo[key] = out
+	nodes := *memo.nodes - before
+	if nodes > memo.maxNodes {
+		// Too large to expand. Dropping its content keeps the schemas that
+		// contain it small enough to process; keeping a size above the limit
+		// makes schemaBudget.convert report the error.
+		out = &SchemaSpec{Type: out.Type}
+		nodes = memo.maxNodes + 1
+		*memo.nodes = before + nodes
+	}
+	memo.entries[key] = schemaMemoEntry{schema: out, nodes: nodes}
 	// Return a copy on the first conversion too: callers stamp a RefName on the
 	// result (operationFromParser, unionSpecsFromParser), and mutating the
 	// memoized entry would leak that name into every later ref to the same
 	// schema — which name survives then depends on map-iteration order and breaks
-	// byte-identical determinism (M-6).
+	// byte-identical determinism.
 	cp := *out
 	return &cp
+}
+
+// refSchemaSpec converts the schema that s, a reference, resolves to, together
+// with the keywords next to each $ref on the way there.
+func refSchemaSpec(spec *parser.Spec, s *parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) *SchemaSpec {
+	target, refs := resolveSchemaRef(spec, s, diags)
+	out := schemaSpecFromParserDepth(spec, target, depth+1, cycleDepth, visited, memo, diags)
+	if out == nil {
+		return nil
+	}
+	for _, ref := range refs {
+		applyRefSiblings(out, spec, ref, depth+1, cycleDepth, visited, memo, diags)
+	}
+	if out.RefName == "" {
+		out.RefName = parser.ReferenceName(s.Ref)
+	}
+	return out
 }
 
 // schemaSpecFromParserDepthInner converts a non-ref parser.Schema into a
@@ -927,13 +1136,24 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 		UniqueItems: s.UniqueItems,
 		WriteOnly:   s.WriteOnly,
 		ReadOnly:    s.ReadOnly,
+		ForceNew:    extensionTruthy(s.Extensions, "x-terraform-force-new"),
+		Deprecated:  s.Deprecated,
+		Sensitive:   extensionTruthy(s.Extensions, "x-terraform-sensitive"),
 		Required:    s.Required,
+		Location:    s.SourceLocation,
+	}
+	if types := nonNullTypes(s.Type); len(types) > 1 && out.Type == "" {
+		out.Types = types
 	}
 	applyConstraintsFromParser(out, s)
 	// A depth backstop keeps a pathologically deep (non-cyclic) schema from
 	// stack-overflowing; the Opaque/visited/cycleDepth guards above handle
 	// cycles.
 	if depth >= maxSchemaDepth {
+		if s.Items != nil || s.AdditionalProperties != nil || len(s.Properties)+len(s.AllOf)+len(s.OneOf)+len(s.AnyOf) > 0 {
+			memo.report.add(diags, diagnostics.Warning, s.SourceLocation, "Schema is nested too deeply",
+				fmt.Sprintf("What is inside this schema is left out, because it is %d levels deep.", maxSchemaDepth))
+		}
 		return out
 	}
 	// Descents into items/properties/additionalProperties are not $ref descents,
@@ -943,39 +1163,35 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 	case *parser.Schema:
 		if v != nil {
 			out.Items = schemaSpecFromParserDepth(spec, v, depth+1, cycleDepth, visited, memo, diags)
+			// An array of a cut recursive schema is itself cut: its elements
+			// have no shape left to model.
+			if out.Items != nil && out.Items.RecursionCut {
+				out.RecursionCut = true
+			}
 		}
 	case bool:
 		// items: false means no items are allowed; items: true is the permissive
 		// default and dropping it is benign. Only the constraint (false) is both
-		// unrepresentable in SchemaSpec and a real semantic loss, so warn (L-97).
+		// unrepresentable in SchemaSpec and a real semantic loss, so warn.
 		if !v {
 			warnBooleanSchemaDropped(diags, "items", s.SourceLocation)
 		}
 	}
+	convertKeywordsInto(out, spec, s, depth, cycleDepth, visited, memo, diags)
 	if len(s.Properties) > 0 {
-		out.Properties = make(map[string]SchemaSpec, len(s.Properties))
-		requiredSet := make(map[string]bool, len(s.Required))
-		for _, name := range s.Required {
-			requiredSet[name] = true
-		}
-		var requiredReadOnly []string
-		for name, prop := range s.Properties {
-			if prop == nil {
-				continue
-			}
-			if child := schemaSpecFromParserDepth(spec, prop, depth+1, cycleDepth, visited, memo, diags); child != nil {
-				out.Properties[name] = *child
-				if requiredSet[name] && (prop.ReadOnly || child.ReadOnly) {
-					requiredReadOnly = append(requiredReadOnly, name)
-				}
-			}
-		}
-		warnRequiredReadOnlyProperties(diags, requiredReadOnly, s.SourceLocation)
+		convertPropertiesInto(out, spec, s, depth, cycleDepth, visited, memo, diags)
 	}
 	switch v := s.AdditionalProperties.(type) {
 	case *parser.Schema:
 		if v != nil {
 			out.AdditionalProperties = schemaSpecFromParserDepth(spec, v, depth+1, cycleDepth, visited, memo, diags)
+			if out.AdditionalProperties != nil && out.AdditionalProperties.RecursionCut {
+				if len(out.Properties) == 0 {
+					out.RecursionCut = true
+				} else {
+					out.AdditionalProperties = nil
+				}
+			}
 		}
 	case bool:
 		if v {
@@ -986,8 +1202,8 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 			// attribute the provider schema does not model, so no practitioner
 			// input is ever rejected — so it is surfaced as Info, not Warning.
 			// Warning here fired once per schema object (1,430 on
-			// gigavuecore) and drowned out the actionable diagnostics
-			// (§3.12); dropping it silently would violate fail-loud.
+			// gigavuecore) and drowned out the actionable diagnostics;
+			// dropping it silently would violate fail-loud.
 			infoBooleanSchemaDropped(diags, "additionalProperties", s.SourceLocation)
 		}
 		// additionalProperties: false (a closed property set) is benign and
@@ -997,12 +1213,119 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 		// thousands of objects (Linode: 3147 vs only 4 true), and warning on
 		// each drowns out genuine losses. The fail-loud principle targets
 		// constructs that change behavior when dropped; false does not.
-		_ = v
+		out.ClosedProperties = !v
 	}
 	// allOf/oneOf/anyOf composition inside nested properties is handled by a
-	// separate pass so the main conversion stays readable (REMAINING_GAPS §3).
+	// separate pass so the main conversion stays readable.
 	flattenCompositionInto(out, spec, s, depth, cycleDepth, visited, memo, diags)
 	return out
+}
+
+// convertKeywordsInto converts the keywords of JSON Schema that go beyond the
+// shape of a value, and notes those that the generated provider cannot enforce.
+func convertKeywordsInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) {
+	for _, keyword := range []struct {
+		name string
+		used bool
+	}{
+		{"if/then/else", s.If != nil},
+		{"dependentSchemas", len(s.DependentSchemas) > 0},
+		{"unevaluatedProperties", s.UnevaluatedProperties != nil},
+		{"unevaluatedItems", s.UnevaluatedItems != nil},
+		{"prefixItems", len(s.PrefixItems) > 0},
+		{"contains", s.Contains != nil},
+		{"contentSchema", s.ContentSchema != nil},
+	} {
+		if keyword.used {
+			memo.report.noteUnenforced(keyword.name, s.SourceLocation)
+		}
+	}
+	if s.Not != nil {
+		values, ok := excludedValues(spec, s.Not, diags)
+		if !ok {
+			memo.report.noteUnenforced("not (other than with enum or const)", s.SourceLocation)
+		}
+		out.Not = values
+	}
+	if s.PropertyNames != nil {
+		names := schemaSpecFromParserDepth(spec, s.PropertyNames, depth+1, cycleDepth, visited, memo, diags)
+		names.Type = "string"
+		out.PropertyNames = names
+	}
+	for _, pattern := range sortedKeys(s.PatternProperties) {
+		value := schemaSpecFromParserDepth(spec, s.PatternProperties[pattern], depth+1, cycleDepth, visited, memo, diags)
+		if value == nil || value.RecursionCut {
+			memo.report.noteUnenforced("patternProperties", s.SourceLocation)
+			out.PatternProperties = nil
+			return
+		}
+		if out.PatternProperties == nil {
+			out.PatternProperties = make(map[string]SchemaSpec, len(s.PatternProperties))
+		}
+		out.PatternProperties[pattern] = *value
+	}
+}
+
+// excludedValues returns the values that the schema under "not" matches. It
+// reports false if the schema does more than to list them. A schema that only
+// matches null excludes nothing: to leave an attribute out is not to set null.
+func excludedValues(spec *parser.Spec, not *parser.Schema, diags *diagnostics.Diagnostics) ([]any, bool) {
+	target, refs := resolveSchemaRef(spec, not, diags)
+	listing := parser.Schema{
+		Type: target.Type, Enum: target.Enum, Const: target.Const,
+		// These say nothing about values.
+		Title: target.Title, Description: target.Description, Format: target.Format,
+		Example: target.Example, Examples: target.Examples, ExamplesArray: target.ExamplesArray,
+		SourceLocation: target.SourceLocation, Extensions: target.Extensions,
+	}
+	if len(refs) > 0 || !reflect.DeepEqual(listing, *target) {
+		return nil, false
+	}
+	switch {
+	case target.Const != nil && len(target.Enum) == 0:
+		return []any{target.Const}, true
+	case target.Const == nil && len(target.Enum) > 0:
+		return target.Enum, true
+	}
+	return nil, target.Type == "null"
+}
+
+// convertPropertiesInto converts s's object properties onto out. A property
+// that recurses past max_recursion_depth is left out (reported once by
+// infoRecursionTruncated) rather than kept as an empty placeholder that would
+// render as Dynamic, and it is removed from out.Required.
+func convertPropertiesInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) {
+	out.Properties = make(map[string]SchemaSpec, len(s.Properties))
+	// A property that is both required and readOnly is valid OpenAPI: it is
+	// always present in responses and never sent in requests. The schema
+	// builders already treat readOnly properties as Computed, so no
+	// diagnostic is needed (and one would fire on correct specs).
+	for _, name := range sortedKeys(s.Properties) {
+		prop := s.Properties[name]
+		if prop == nil {
+			continue
+		}
+		child := schemaSpecFromParserDepth(spec, prop, depth+1, cycleDepth, visited, memo, diags)
+		if child == nil {
+			continue
+		}
+		// A property that recurses past max_recursion_depth is left out
+		// (reported once by infoRecursionTruncated) rather than kept as
+		// an empty placeholder that would render as Dynamic.
+		if child.RecursionCut {
+			// Copy before filtering: out.Required aliases the parser
+			// schema's slice.
+			kept := make([]string, 0, len(out.Required))
+			for _, r := range out.Required {
+				if r != name {
+					kept = append(kept, r)
+				}
+			}
+			out.Required = kept
+			continue
+		}
+		out.Properties[name] = *child
+	}
 }
 
 // flattenCompositionInto folds allOf/oneOf/anyOf composition on s into the
@@ -1010,14 +1333,14 @@ func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, 
 // property that composes several object schemas carries the union of their
 // properties instead of falling back to Dynamic; each member is converted
 // through schemaSpecFromParserDepth (which recursively flattens its own allOf
-// and resolves its $refs) and merged via mergeAllOfSchemaSpec. oneOf/anyOf are
+// and resolves its $refs) and combined by refinement. oneOf/anyOf are
 // captured onto out (OneOf/AnyOf/Discriminator, with variant RefNames) so the
-// IR can represent the union (D1): a top-level composition (depth 0, the
+// IR can represent the union: a top-level composition (depth 0, the
 // response/request root schema) wires through to generation as a
 // discriminated SingleNestedAttribute or split resources, while a nested
-// composition still renders as a Dynamic attribute and emits a fail-loud
-// Warning (L-97) because the flat attribute model cannot switch on
-// alternatives there.
+// composition becomes a typed variant object (one attribute per alternative,
+// see typedUnionSchema) unless it is a discriminated union whose variants
+// merge.
 func flattenCompositionInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) {
 	for _, member := range s.AllOf {
 		if member == nil {
@@ -1027,33 +1350,48 @@ func flattenCompositionInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema
 		if merged == nil {
 			continue
 		}
-		if conflicts := mergeAllOfSchemaSpec(out, *merged); len(conflicts) > 0 && diags != nil {
-			// First-wins dropped a later allOf member's definition of the same
-			// property; surface it so the silent data loss is fail-loud (M-5).
-			loc := member.SourceLocation
-			for _, name := range conflicts {
-				*diags = diags.Append(diagnostics.Diagnostic{
-					Severity:       diagnostics.Warning,
-					Summary:        "allOf property conflict",
-					Detail:         fmt.Sprintf("Property %q is defined by multiple allOf members with different schemas; the first definition wins and the later one is dropped.", name),
-					SourceLocation: &loc,
-				})
-			}
+		description := out.Description
+		conflicts := refinement{keepText: true}.refine(out, merged, "")
+		// The text of a member only describes the whole if the schema has none
+		// itself and the member is the only one or is written in place. Another
+		// member is usually a base schema with a text about itself.
+		if description != "" || (len(s.AllOf) > 1 && member.Ref != "") {
+			out.Description = description
+		}
+		out.RecursionCut = out.RecursionCut || (merged.RecursionCut && len(s.AllOf) == 1 && len(out.Properties) == 0)
+		if len(conflicts) > 0 {
+			memo.report.add(diags, diagnostics.Warning, member.SourceLocation, "allOf members cannot be combined",
+				fmt.Sprintf("%s of this allOf member cannot be combined with what the members before it or the schema itself declare, "+
+					"so the first value is used.", strings.Join(conflicts, ", ")))
 		}
 	}
-	if len(s.OneOf) > 0 {
-		out.OneOf = unionSpecsFromParser(spec, s.OneOf, depth, cycleDepth, visited, memo, diags)
+	for _, union := range []struct {
+		members []*parser.Schema
+		out     *[]SchemaSpec
+	}{{s.OneOf, &out.OneOf}, {s.AnyOf, &out.AnyOf}} {
+		if len(union.members) == 0 {
+			continue
+		}
+		members := unionSpecsFromParser(spec, union.members, depth, cycleDepth, visited, memo, diags)
+		// A null alternative only says that the value can be null: this is how
+		// OpenAPI 3.1 specs write an optional value of another type.
+		values := slices.DeleteFunc(members, isNull)
+		out.Nullable = out.Nullable || len(values) < len(members)
+		switch {
+		case len(*union.out) > 0:
+			memo.report.noteUnenforced("oneOf or anyOf next to an allOf member that has one too", s.SourceLocation)
+		case len(values) > 0:
+			*union.out = values
+		}
+	}
+	if len(s.OneOf) > 0 || len(s.AnyOf) > 0 {
 		out.Discriminator = discriminatorSpecFromParser(s.Discriminator)
-		if depth > 0 {
-			warnCompositionNotModeled(diags, "oneOf", s.SourceLocation)
-		}
 	}
-	if len(s.AnyOf) > 0 {
-		out.AnyOf = unionSpecsFromParser(spec, s.AnyOf, depth, cycleDepth, visited, memo, diags)
-		if depth > 0 {
-			warnCompositionNotModeled(diags, "anyOf", s.SourceLocation)
-		}
-	}
+}
+
+// isNull reports whether null is the only value of s.
+func isNull(s SchemaSpec) bool {
+	return s.Type == "null" || (len(s.Enum) > 0 && !slices.ContainsFunc(s.Enum, func(v any) bool { return v != nil }))
 }
 
 // unionSpecsFromParser converts oneOf/anyOf variant schemas, recording each
@@ -1067,11 +1405,11 @@ func unionSpecsFromParser(spec *parser.Spec, members []*parser.Schema, depth, cy
 			continue
 		}
 		converted := schemaSpecFromParserDepth(spec, member, depth+1, cycleDepth, visited, memo, diags)
-		if converted == nil {
+		if converted == nil || converted.RecursionCut {
 			continue
 		}
 		if converted.RefName == "" {
-			converted.RefName = refBaseName(member.Ref)
+			converted.RefName = parser.ReferenceName(member.Ref)
 		}
 		out = append(out, *converted)
 	}
@@ -1094,91 +1432,8 @@ func discriminatorSpecFromParser(d *parser.Discriminator) *DiscriminatorSpec {
 	return out
 }
 
-// refBaseName returns the final segment of a $ref (e.g. "Cat" for
-// "#/components/schemas/Cat"), or "" for an empty ref.
-func refBaseName(ref string) string {
-	if ref == "" {
-		return ""
-	}
-	if idx := strings.LastIndex(ref, "/"); idx >= 0 {
-		return ref[idx+1:]
-	}
-	return ref
-}
-
-// mergeAllOfSchemaSpec merges src into dst the way an allOf member combines with
-// its enclosing schema: scalar type/format fill empty dst fields, properties are
-// first-wins (an existing property is not overwritten), required is unioned with
-// deduplication, and items/additionalProperties fill empty dst fields. Bounds and
-// other validation metadata are not carried on SchemaSpec, so this is a structural
-// merge only, matching what schemaIRFromSpecRecursive consumes.
-//
-// It returns the names of properties that src defines with a schema different
-// from the one already in dst (first-wins dropped the later definition). Callers
-// surface these as warnings so the silent data loss is fail-loud (M-5).
-func mergeAllOfSchemaSpec(dst *SchemaSpec, src SchemaSpec) []string {
-	if dst.Type == "" && src.Type != "" {
-		dst.Type = src.Type
-		dst.Format = src.Format
-	}
-	if dst.Items == nil && src.Items != nil {
-		dst.Items = src.Items
-	}
-	if dst.AdditionalProperties == nil && src.AdditionalProperties != nil {
-		dst.AdditionalProperties = src.AdditionalProperties
-	}
-	conflicts := mergeAllOfSpecProperties(dst, src)
-	if len(src.Required) > 0 {
-		seen := make(map[string]bool, len(dst.Required)+len(src.Required))
-		for _, r := range dst.Required {
-			seen[r] = true
-		}
-		for _, r := range src.Required {
-			if !seen[r] {
-				seen[r] = true
-				dst.Required = append(dst.Required, r)
-			}
-		}
-	}
-	return conflicts
-}
-
-// mergeAllOfSpecProperties merges src's properties into dst first-wins, returning
-// the names whose shapes disagree so the caller can surface the dropped
-// definition. A property the winner left undocumented adopts the loser's
-// description: first-wins is about shape, and discarding the only prose an
-// allOf member supplied would be a silent drop.
-func mergeAllOfSpecProperties(dst *SchemaSpec, src SchemaSpec) []string {
-	if len(src.Properties) == 0 {
-		return nil
-	}
-	if dst.Properties == nil {
-		dst.Properties = make(map[string]SchemaSpec, len(src.Properties))
-	}
-	conflicts := make([]string, 0, len(src.Properties))
-	for name, prop := range src.Properties {
-		existing, exists := dst.Properties[name]
-		if !exists {
-			dst.Properties[name] = prop
-			continue
-		}
-		if !sameSchemaShape(existing, prop) {
-			// Shapes disagree, so first-wins really did drop src's definition.
-			// Its prose describes that dropped shape, so adopting it here would
-			// mislabel the surviving one.
-			conflicts = append(conflicts, name)
-			continue
-		}
-		if existing.Description == "" && prop.Description != "" {
-			existing.Description = prop.Description
-			dst.Properties[name] = existing
-		}
-	}
-	return conflicts
-}
-
-// sameSchemaShape reports whether two allOf members describe the same property
-// shape. Description is excluded: it is prose, not structure, so two members
+// sameSchemaShape reports whether two schemas describe the same shape.
+// Location and description are excluded: it is prose, not structure, so two members
 // that agree on the shape and differ only in wording are not the first-wins
 // data loss the conflict warning exists to surface (the merge keeps whichever
 // description is non-empty). Every other SchemaSpec field is structural.
@@ -1191,12 +1446,15 @@ func sameSchemaShape(a, b SchemaSpec) bool {
 	return reflect.DeepEqual(withoutDescriptions(a, 0), withoutDescriptions(b, 0))
 }
 
-// withoutDescriptions returns a copy of s with Description cleared at every
-// depth. Nested schemas are shared pointers, so the copy is deep for exactly
+// withoutDescriptions returns a copy of s with the description and the example
+// cleared at every depth. Nested schemas are shared pointers, so the copy is deep for exactly
 // the fields that can carry a description. depth backstops the same
 // pathological nesting maxSchemaDepth guards during conversion.
 func withoutDescriptions(s SchemaSpec, depth int) SchemaSpec {
 	s.Description = ""
+	s.Example = nil
+	s.Location = parser.SourceLocation{}
+	s.dynamic = false
 	if depth >= maxSchemaDepth {
 		return s
 	}
@@ -1208,12 +1466,19 @@ func withoutDescriptions(s SchemaSpec, depth int) SchemaSpec {
 		ap := withoutDescriptions(*s.AdditionalProperties, depth+1)
 		s.AdditionalProperties = &ap
 	}
-	if len(s.Properties) > 0 {
-		props := make(map[string]SchemaSpec, len(s.Properties))
-		for name, prop := range s.Properties {
+	if s.PropertyNames != nil {
+		names := withoutDescriptions(*s.PropertyNames, depth+1)
+		s.PropertyNames = &names
+	}
+	for _, nested := range []*map[string]SchemaSpec{&s.Properties, &s.PatternProperties} {
+		if len(*nested) == 0 {
+			continue
+		}
+		props := make(map[string]SchemaSpec, len(*nested))
+		for name, prop := range *nested {
 			props[name] = withoutDescriptions(prop, depth+1)
 		}
-		s.Properties = props
+		*nested = props
 	}
 	s.OneOf = withoutDescriptionsSlice(s.OneOf, depth)
 	s.AnyOf = withoutDescriptionsSlice(s.AnyOf, depth)
@@ -1234,42 +1499,36 @@ func withoutDescriptionsSlice(in []SchemaSpec, depth int) []SchemaSpec {
 	return out
 }
 
-// warnCompositionNotModeled records a warning that a oneOf/anyOf composition in a
-// nested property could not be represented as a single Terraform attribute and
-// was left as-is (Dynamic when no concrete type/properties were present). A nil
-// diags sink makes the helper a no-op so callers without a diagnostics channel
-// are not affected (L-97).
-func warnCompositionNotModeled(diags *diagnostics.Diagnostics, kind string, loc parser.SourceLocation) {
+// infoRecursionTruncated records that a recursive schema was expanded
+// maxDepth times and the property recursing deeper was left out of the
+// generated schema. Values below that depth are not managed by Terraform;
+// raising generator.yaml max_recursion_depth models more levels. It is Info,
+// not Warning: the bound is a deliberate, configurable modeling choice and the
+// schema is otherwise valid. Repeats (the same schema reached from several
+// operations) are reported once.
+func infoRecursionTruncated(diags *diagnostics.Diagnostics, refName string, maxDepth int, loc parser.SourceLocation) {
 	if diags == nil {
 		return
 	}
+	name := refName
+	if name == "" {
+		name = "(inline schema)"
+	}
+	detail := fmt.Sprintf(
+		"Schema %q is recursive. It is expanded %d level(s) deep; the property that recurses further is left out of the generated schema, so values nested deeper are not managed by Terraform. Set generator.yaml max_recursion_depth to model more levels.",
+		name, maxDepth,
+	)
+	for _, d := range *diags {
+		if d.Detail == detail {
+			return
+		}
+	}
 	*diags = diags.Append(diagnostics.Diagnostic{
-		Severity:       diagnostics.Warning,
-		Summary:        fmt.Sprintf("%s composition not modeled", kind),
-		Detail:         fmt.Sprintf("%s describes alternative schemas that the flat Terraform attribute model cannot represent; the attribute falls back to Dynamic. Split the schema or use a generator.yaml override if a concrete type is required.", kind),
+		Severity:       diagnostics.Info,
+		Summary:        "recursive schema truncated",
+		Detail:         detail,
 		SourceLocation: locPtrOrNil(loc),
 	})
-}
-
-// warnRequiredReadOnlyProperties records a fail-loud warning for each property
-// that is both required and readOnly — a spec contradiction (issue #40). Names
-// must already be collected; they are sorted here so identical specs produce
-// identical diagnostic order.
-func warnRequiredReadOnlyProperties(diags *diagnostics.Diagnostics, names []string, loc parser.SourceLocation) {
-	if diags == nil || len(names) == 0 {
-		return
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		*diags = diags.Append(diagnostics.Diagnostic{
-			Severity: diagnostics.Warning,
-			Summary:  "required readOnly property cannot be both input and output-only",
-			Detail: fmt.Sprintf(
-				"Property %q is listed in required and declared readOnly. A readOnly property is not a practitioner input, so the required constraint cannot be honored on the request body; the generated schema treats it as Computed unless a required query or header parameter of the same name forces it Required.",
-				name),
-			SourceLocation: locPtrOrNil(loc),
-		})
-	}
 }
 
 // warnBooleanSchemaDropped records a warning that a JSON Schema 2020-12 boolean
@@ -1293,7 +1552,7 @@ func warnBooleanSchemaDropped(diags *diagnostics.Diagnostics, field string, loc 
 // true — the generated schema is stricter, but a Terraform configuration cannot
 // express undeclared attributes anyway). It stays visible as Info instead of
 // being dropped silently, because Warning at this volume (once per schema
-// object; 1,430 on gigavuecore) drowns the actionable diagnostics (§3.12). A nil
+// object; 1,430 on gigavuecore) drowns the actionable diagnostics. A nil
 // diags sink makes the helper a no-op.
 func infoBooleanSchemaDropped(diags *diagnostics.Diagnostics, field string, loc parser.SourceLocation) {
 	if diags == nil {
@@ -1311,7 +1570,7 @@ func infoBooleanSchemaDropped(diags *diagnostics.Diagnostics, field string, loc 
 // parameter that cannot be wired. Primitive formData parameters (string,
 // integer, number, boolean) are now wired: the generator sends them as
 // application/x-www-form-urlencoded, and ManagedResourceSchema surfaces them as
-// writable schema attributes (REMAINING_GAPS §2). A non-primitive formData
+// writable schema attributes. A non-primitive formData
 // parameter (e.g. a file upload, object, or array) cannot be form-encoded from a
 // typed attribute, so the generator keeps the operation honestly scaffolded
 // and this warning surfaces why, so the construct is never silently dropped. A
@@ -1356,7 +1615,7 @@ func warnFormDataParameters(diags *diagnostics.Diagnostics, op *parser.Operation
 		// (v2.go) and drops them from op.Parameters, so the loop above sees none
 		// of them. Walk the form-encoded content schemas to surface non-primitive
 		// formData parameters (file uploads, objects, arrays) that would otherwise
-		// be silently dropped (N-11).
+		// be silently dropped.
 		warnFormDataRequestBody(op.RequestBody, emit)
 	}
 	if pi != nil {
@@ -1368,13 +1627,14 @@ func warnFormDataParameters(diags *diagnostics.Diagnostics, op *parser.Operation
 
 // warnFormDataRequestBody emits the not-wired warning for every non-primitive
 // form-encoded request-body property, walking the content schemas the v2 parser
-// normalized in: formData parameters into (N-11). It is a separate helper so
+// normalized in: formData parameters into. It is a separate helper so
 // warnFormDataParameters stays under the cognitive-complexity budget.
 func warnFormDataRequestBody(body *parser.RequestBody, emit func(name string, loc parser.SourceLocation)) {
 	if body == nil {
 		return
 	}
-	for mediaType, mt := range body.Content {
+	for _, mediaType := range sortedKeys(body.Content) {
+		mt := body.Content[mediaType]
 		if mt == nil || mt.Schema == nil {
 			continue
 		}
@@ -1383,7 +1643,8 @@ func warnFormDataRequestBody(body *parser.RequestBody, emit func(name string, lo
 		default:
 			continue
 		}
-		for name, s := range mt.Schema.Properties {
+		for _, name := range sortedKeys(mt.Schema.Properties) {
+			s := mt.Schema.Properties[name]
 			if s == nil || isWireableFormDataSchema(s) {
 				continue
 			}
@@ -1394,7 +1655,7 @@ func warnFormDataRequestBody(body *parser.RequestBody, emit func(name string, lo
 
 // isWireableFormDataSchema reports whether a form-encoded request body property
 // can be wired from a typed attribute. It mirrors isWireableFormDataPrimitive
-// for the schema form the v2 parser stores formData parameters in (N-11).
+// for the schema form the v2 parser stores formData parameters in.
 func isWireableFormDataSchema(s *parser.Schema) bool {
 	if s == nil {
 		return false
@@ -1422,34 +1683,41 @@ func schemaTypeString(t any) string {
 	case string:
 		return v
 	case []any:
-		var nonNull []string
-		for _, item := range v {
-			if s, ok := item.(string); ok && s != "null" {
-				nonNull = append(nonNull, s)
-			}
+		switch types := nonNullTypes(v); {
+		case len(types) == 1:
+			return types[0]
+		case len(types) == 2 && bothNumbers(types[0], types[1]):
+			return "number"
+		case len(v) > 0 && len(types) == 0:
+			return "null"
 		}
-		switch len(nonNull) {
-		case 0:
-			return ""
-		case 1:
-			return nonNull[0]
-		default:
-			// JSON Schema 3.1 multi-type unions are not directly representable in
-			// Terraform Plugin Framework; fall back to Dynamic (empty type) so the
-			// generator can still emit a valid schema.
-			return ""
-		}
+		// finishSchema reports that several types become a dynamic attribute.
+		return ""
 	default:
 		return ""
 	}
+}
+
+// nonNullTypes returns the types that a list of types allows besides null.
+func nonNullTypes(t any) []string {
+	list, ok := t.([]any)
+	if !ok {
+		return nil
+	}
+	var types []string
+	for _, item := range list {
+		if s, ok := item.(string); ok && s != "null" {
+			types = append(types, s)
+		}
+	}
+	return types
 }
 
 // isWireableFormDataPrimitive reports whether a formData parameter's schema is
 // a primitive the generated request body can form-encode (string, integer,
 // number, or boolean). A file upload, object, array, or absent schema cannot
 // be form-encoded from a typed attribute, so the operation carrying it stays
-// honestly scaffolded and warnFormDataParameters surfaces why (REMAINING_GAPS
-// §2).
+// honestly scaffolded and warnFormDataParameters surfaces why.
 func isWireableFormDataPrimitive(p parser.Parameter) bool {
 	if p.Schema == nil {
 		return false
@@ -1470,4 +1738,16 @@ func shallowCopyExtensions(ext map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// extensionTruthy reports whether the named x-* extension is set to a truthy
+// value (boolean true or the string "true", case-insensitive).
+func extensionTruthy(ext map[string]any, key string) bool {
+	switch v := ext[key].(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	return false
 }

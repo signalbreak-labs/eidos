@@ -28,7 +28,7 @@ type Summary struct {
 	// Written is true when the files have actually been written to disk (full
 	// generation). It is false for a dry-run summary. It controls the wording of
 	// the human-readable text report so a post-generation summary does not claim
-	// files would "would be written" (L-1).
+	// files would "would be written".
 	Written bool `json:"written"`
 	// Diagnostics contains informational, warning, and error messages from the
 	// generation pipeline.
@@ -55,6 +55,9 @@ type SummaryDiagnostic struct {
 	Severity string `json:"severity"`
 	Message  string `json:"message"`
 	Detail   string `json:"detail,omitempty"`
+	// SourceLocation is the place in the spec the diagnostic is about, when it
+	// is known.
+	SourceLocation *diagnostics.SourceLocation `json:"source_location,omitempty"`
 }
 
 // NewSummary builds a dry-run Summary from the generation inputs. It computes
@@ -81,6 +84,7 @@ func CountsFromProviderIR(provider *ir.ProviderIR) Counts {
 	if provider == nil {
 		return Counts{}
 	}
+	provider = withUsableLists(provider)
 
 	return Counts{
 		Resources:           len(provider.Resources),
@@ -94,11 +98,14 @@ func CountsFromProviderIR(provider *ir.ProviderIR) Counts {
 	}
 }
 
+// DryRunSummaryTitle starts the text form of a dry-run summary.
+const DryRunSummaryTitle = "Eidos dry-run summary"
+
 // FormatText renders a Summary as the documented human-readable dry-run report.
 func FormatText(s Summary) string {
 	var b strings.Builder
 
-	title := "Eidos dry-run summary"
+	title := DryRunSummaryTitle
 	filesLine := "Files that would be written (%d):\n"
 	if s.Written {
 		title = "Eidos generation summary"
@@ -149,6 +156,9 @@ func FormatText(s Summary) string {
 					msg = d.Detail
 				}
 			}
+			if d.SourceLocation != nil && !d.SourceLocation.IsEmpty() {
+				msg = d.SourceLocation.String() + ": " + msg
+			}
 			fmt.Fprintf(&b, "  [%s] %s\n", d.Severity, msg)
 		}
 	}
@@ -190,6 +200,8 @@ func summaryDiagnosticsFrom(diags diagnostics.Diagnostics) []SummaryDiagnostic {
 			Severity: d.Severity.String(),
 			Message:  d.Summary,
 			Detail:   d.Detail,
+
+			SourceLocation: d.SourceLocation,
 		})
 	}
 	return out
@@ -211,7 +223,7 @@ func writeCounts(b *strings.Builder, c Counts) {
 		{"Write-only attributes", c.WriteOnlyAttributes},
 	}
 
-	// L-37: every count line is always shown, so there is no hideWhenZero
+	// Every count line is always shown, so there is no hideWhenZero
 	// filter; if a future line should be omitted at zero, add an explicit
 	// branch here rather than reviving a never-true flag.
 

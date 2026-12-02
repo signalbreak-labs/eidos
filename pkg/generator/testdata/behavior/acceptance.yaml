@@ -1,0 +1,187 @@
+openapi: 3.1.0
+info: {title: Lifecycle, version: "1"}
+servers: [{url: https://api.example.com}]
+security: [{key: []}, {bearer: []}]
+paths:
+  # The caller chooses the identity, and a parent is in the path.
+  /groups/{group}/labels:
+    parameters: [{name: group, in: path, required: true, schema: {type: string}, example: "a/b:c"}]
+    post:
+      operationId: createLabel
+      tags: [Labels and "groups"]
+      externalDocs: {url: 'https://docs.example.com/labels?a=(b)', description: Label guide}
+      security: [{basic: []}]
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Label'}}}}
+      responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Label'}}}}}
+  /groups/{group}/labels/{labelName}:
+    parameters:
+      - {name: group, in: path, required: true, schema: {type: string}, example: "a/b:c"}
+      - {name: labelName, in: path, required: true, schema: {type: string}}
+    get: {operationId: getLabel, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Label'}}}}}}
+    patch:
+      operationId: updateLabel
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Label'}}}}
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Label'}}}}}
+    delete: {operationId: deleteLabel, responses: {"204": {description: gone}}}
+  # An integer identifier, an envelope, an update without a response body, and
+  # optional authentication.
+  /counters:
+    post:
+      operationId: createCounter
+      security: [{oauth: []}, {}]
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/CounterInput'}}}}
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CounterEnvelope'}}}}}
+    get:
+      operationId: listCounters
+      parameters: [{name: owner, in: query, schema: {type: string}}]
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Counter'}}}}}}
+  /counters/{counterId}/reset:
+    post:
+      operationId: resetCounter
+      parameters: [{name: counterId, in: path, required: true, schema: {type: integer}}]
+      requestBody: {content: {application/json: {schema: {type: object, properties: {resetReason: {type: string}}}}}}
+      responses: {"202": {description: started}}
+  /status:
+    get:
+      operationId: getStatus
+      parameters: [{name: X-Region, in: header, schema: {type: string}}]
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {upSince: {type: string}, state: {type: string}}}}}}}
+  /sessions:
+    post:
+      operationId: createSession
+      x-terraform-ephemeral: true
+      requestBody: {content: {application/json: {schema: {type: object, required: [userName], properties: {userName: {type: string}}}}}}
+      responses: {"201": {description: ok, content: {application/json: {schema: {type: object, properties: {accessToken: {type: string}}}}}}}
+  /counters/{counterId}:
+    parameters: [{name: counterId, in: path, required: true, schema: {type: integer}}]
+    get:
+      operationId: getCounter
+      security: [{oauth: []}]
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CounterEnvelope'}}}}}
+    put:
+      operationId: updateCounter
+      security: [{cookie: [], query: []}]
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/CounterInput'}}}}
+      responses: {"204": {description: ok}}
+    delete: {operationId: deleteCounter, security: [{oidc: []}], responses: {"200": {description: gone}}}
+  # A creation without a response body, only with a Location header.
+  /markers:
+    post:
+      operationId: createMarker
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Marker'}}}}
+      responses: {"204": {description: created, headers: {Location: {schema: {type: string}}}}}
+  /markers/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getMarker, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Marker'}}}}}}
+    delete: {operationId: deleteMarker, responses: {"204": {description: gone}}}
+  # Deleted with a POST, and not updatable. Reading needs a query parameter.
+  /ships:
+    post:
+      operationId: createShip
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Ship'}}}}
+      responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Ship'}}}}}
+  /ships/{symbol}:
+    get:
+      operationId: getShip
+      parameters:
+        - {name: symbol, in: path, required: true, schema: {type: string}}
+        - {name: region, in: query, required: true, schema: {type: string}, examples: {b: {value: us-2}, a: {value: eu-1}}}
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Ship'}}}}}
+  /ships/{symbol}/scrap:
+    post:
+      operationId: scrapShip
+      parameters: [{name: symbol, in: path, required: true, schema: {type: string}}]
+      responses: {"200": {description: gone}}
+  # Bodies whose encoding does not say the types.
+  /documents:
+    post:
+      operationId: createDocument
+      requestBody: {content: {application/xml: {schema: {$ref: '#/components/schemas/Document'}}}}
+      responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Document'}}}}}
+  /documents/{documentId}:
+    parameters: [{name: documentId, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getDocument, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Document'}}}}}}
+    put:
+      operationId: updateDocument
+      requestBody: {content: {application/xml: {schema: {$ref: '#/components/schemas/Document'}}}}
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Document'}}}}}
+    delete: {operationId: deleteDocument, responses: {"204": {description: gone}}}
+  # Constraints that placeholders have to satisfy.
+  /limits:
+    post:
+      operationId: createLimit
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Limit'}}}}
+      responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Limit'}}}}}
+  /limits/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getLimit, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Limit'}}}}}}
+    put:
+      operationId: updateLimit
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Limit'}}}}
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Limit'}}}}}
+    delete: {operationId: deleteLimit, responses: {"204": {description: gone}}}
+components:
+  securitySchemes:
+    key: {type: apiKey, in: header, name: X-Key}
+    cookie: {type: apiKey, in: cookie, name: session}
+    query: {type: apiKey, in: query, name: access}
+    basic: {type: http, scheme: basic}
+    bearer: {type: http, scheme: bearer}
+    oauth: {type: oauth2, flows: {clientCredentials: {tokenUrl: https://auth.example.com/token, scopes: {}}}}
+    oidc: {type: openIdConnect, openIdConnectUrl: https://auth.example.com/.well-known/openid-configuration}
+  schemas:
+    Label:
+      type: object
+      required: [labelName, color]
+      properties: {labelName: {type: string, example: "x:y"}, color: {type: string, example: blue}, weight: {type: integer, example: 7}}
+    CounterInput: {type: object, required: [start], properties: {start: {type: integer}, title: {type: string}}}
+    Counter:
+      type: object
+      properties: {counterId: {type: integer, readOnly: true}, start: {type: integer}, title: {type: string}}
+    CounterEnvelope: {type: object, properties: {data: {$ref: '#/components/schemas/Counter'}}}
+    Marker: {type: object, required: [text], properties: {id: {type: string, readOnly: true}, text: {type: string}}}
+    Ship: {type: object, required: [class, pin, version], properties: {symbol: {type: string, readOnly: true}, class: {type: string}, pin: {type: string, x-terraform-sensitive: true}, version: {type: integer}}}
+    Document:
+      type: object
+      required: [title, size]
+      properties:
+        documentId: {type: string, readOnly: true}
+        title: {type: string, example: "${x} 100%"}
+        size: {type: object, properties: {width: {type: integer}, unit: {type: string}}}
+        tags: {type: array, items: {type: string}}
+        scores: {type: array, items: {type: integer}}
+        labels: {type: object, additionalProperties: {type: string}}
+        quotas: {type: object, additionalProperties: {type: number}}
+    Limit:
+      type: object
+      required: [name, triple, pair, frac, step, code, settings, choice, keyed]
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}
+        triple: {type: array, minItems: 3, maxItems: 3, items: {type: string}}
+        pair: {type: array, minItems: 2, uniqueItems: true, items: {type: string}}
+        many: {type: array, minItems: 30, items: {type: integer, minimum: 4}}
+        digits: {type: array, minItems: 2, uniqueItems: true, items: {type: integer, minimum: 5, multipleOf: 5}}
+        levels: {type: array, minItems: 3, uniqueItems: true, items: {type: string, enum: [low, mid, high]}}
+        flags: {type: array, minItems: 2, uniqueItems: true, items: {type: boolean}}
+        ports: {type: array, minItems: 2, uniqueItems: true, items: {type: object, required: [port], properties: {port: {type: integer, minimum: 1}, note: {type: string}}}}
+        frac: {type: number, exclusiveMinimum: 0, exclusiveMaximum: 1}
+        narrow: {type: number, exclusiveMinimum: 0.1, exclusiveMaximum: 0.2, multipleOf: 0.05}
+        step: {type: number, multipleOf: 5}
+        bounded: {type: number, multipleOf: 0.1, minimum: 2.55, maximum: 2.65}
+        code: {type: string, pattern: '^[A-Z]{3}-[0-9]{2}$', example: ABC-42}
+        bad: {type: string, maxLength: 3, example: too long}
+        mode: {type: string, enum: [slow, fast], examples: [fast]}
+        rate: {type: number, maximum: 2, examples: [1.5, 5]}
+        wrong: {type: integer, example: text}
+        enabled: {type: boolean, example: false}
+        email: {type: string, pattern: '^[^@\s]+@example\.(com|org)$', minLength: 20}
+        version: {type: string, pattern: '^v\d+\.\d+\.\d+(-rc\d)?$'}
+        percent: {type: string, enum: ["100%", "50%"]}
+        template: {type: string, enum: ["${var.x}", "%{if true}y%{endif}"]}
+        control: {type: string, const: "a\u0007b\u001b"}
+        keyed: {type: object, minProperties: 2, additionalProperties: {type: string, pattern: '^x-[a-z]+$'}, propertyNames: {pattern: '^k[0-9]$'}}
+        settings: {type: object, required: [mode], properties: {mode: {type: string, enum: [fast, slow]}, level: {type: integer, minimum: 3}}}
+        choice: {oneOf: [{$ref: '#/components/schemas/OptionA'}, {$ref: '#/components/schemas/OptionB'}]}
+    OptionA: {type: object, required: [a], properties: {a: {type: string, minLength: 12}}}
+    OptionB: {type: object, required: [b], properties: {b: {type: integer, minimum: 7}}}

@@ -47,12 +47,6 @@ The following arguments are supported:
 * `status` (Attributes, optional) (see [below for nested schema](#nestedatt--status))
 * `workspace` (String, required)
 
-### Attributes
-
-In addition to all arguments above, the following computed attributes are exported:
-
-* `id` (String, computed)
-
 <a id="nestedatt--spec"></a>
 ### Nested Schema for `spec`
 

@@ -9,8 +9,11 @@ import (
 )
 
 func TestApplyWriteOnlyAttributesNil(t *testing.T) {
-	// Should not panic.
-	ApplyWriteOnlyAttributes(nil)
+	var diags diagnostics.Diagnostics
+	ApplyWriteOnlyAttributesWithDiagnostics(nil, &diags)
+	if len(diags) > 0 {
+		t.Errorf("diagnostics for no schema: %v", diags)
+	}
 }
 
 func TestApplyWriteOnlyAttributesEmpty(t *testing.T) {
@@ -43,7 +46,7 @@ func TestApplyWriteOnlyAttributesSimple(t *testing.T) {
 	if wo.Name != "password_wo" {
 		t.Errorf("write-only attribute name = %q, want %q", wo.Name, "password_wo")
 	}
-	// N-49: the AttributeIR is the single source of truth for the flags; the
+	// The AttributeIR is the single source of truth for the flags; the
 	// embedded SchemaIR no longer carries duplicates.
 	if !wo.WriteOnly {
 		t.Errorf("write-only attribute WriteOnly = false, want true")
@@ -349,7 +352,7 @@ func TestApplyWriteOnlyAttributesAttributeLevelFlag(t *testing.T) {
 	}
 }
 
-// TestApplyWriteOnlyAttributesRenameConflictDiagnostic locks in the L-112 fix:
+// TestApplyWriteOnlyAttributesRenameConflictDiagnostic locks in the fix:
 // when a write-only attribute cannot be renamed to its _wo form because that
 // name is already in use, the attribute keeps its original name (still
 // WriteOnly), its companion becomes <name>_version instead of <name>_wo_version,

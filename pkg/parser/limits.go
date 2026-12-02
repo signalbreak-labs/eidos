@@ -5,9 +5,9 @@ import (
 	"fmt"
 )
 
-// Limits controls resource usage during OpenAPI parsing and conversion.
-// A zero value means "use the defaults"; callers should call DefaultLimits
-// to obtain a populated value.
+// Limits controls resource usage during OpenAPI parsing and conversion. Pass a
+// modified copy of DefaultLimits to WithLimits; the zero value disables both
+// limits.
 type Limits struct {
 	// MaxDepth is the maximum recursion depth allowed when converting nested
 	// schemas on the OpenAPI 3.0.x and 3.1.x paths (v30.go/v31.go), where it is
@@ -18,15 +18,17 @@ type Limits struct {
 	// The Swagger 2.0 path (ConvertV2) does not enter per-frame budget calls,
 	// so MaxDepth is not enforced there; v2 relies on the lexer's structural
 	// nesting cap (maxNestingDepth) to bound recursion. Lowering MaxDepth below
-	// maxNestingDepth therefore affects only 3.x conversion (M-29).
+	// maxNestingDepth therefore affects only 3.x conversion.
 	MaxDepth int
 
 	// MaxMemoryBytes is an approximate memory budget in bytes for the parser.
-	// It is enforced by estimating the cumulative heap occupied by AST nodes
-	// (per-node overhead plus retained raw source text) before conversion, and
-	// by per-frame accounting during 3.x schema conversion. The estimate is
-	// coarse; treat the limit as a guardrail against pathological input rather
-	// than a precise cap. A value of zero disables the memory budget (M-30).
+	// Loading a document charges the estimated size of each AST node, including
+	// its source text, before allocating it, so that pathological input fails
+	// while it is still small. Conversion charges the whole AST against a new
+	// budget, for trees that were not loaded by this package, and 3.x schema
+	// conversion adds its frames. The estimate is coarse; treat the limit as a
+	// guardrail rather than a precise cap. A value of zero disables the memory
+	// budget.
 	MaxMemoryBytes int64
 }
 
@@ -103,22 +105,43 @@ func (b *Budget) Account(cost int64) error {
 	return nil
 }
 
-// ConvertOption configures a ConvertV30 / ConvertV31 / ConvertV2 call.
-type ConvertOption func(*convertConfig)
+// Option configures loading a document (LoadFile and its variants) or
+// converting one (ConvertV2, ConvertV30 and ConvertV31).
+type Option func(*options)
 
-type convertConfig struct {
+// ConvertOption is the Option type under its name in converter signatures.
+type ConvertOption = Option
+
+type options struct {
 	limits Limits
+	budget *Budget
 }
 
-// WithLimits sets the parser resource limits for a conversion.
-func WithLimits(l Limits) ConvertOption {
-	return func(c *convertConfig) {
-		c.limits = l
+// WithLimits sets the resource limits for loading or converting a document.
+func WithLimits(l Limits) Option {
+	return func(o *options) {
+		o.limits = l
 	}
 }
 
-func defaultConvertConfig() *convertConfig {
-	return &convertConfig{limits: DefaultLimits()}
+// withBudget charges b instead of a new budget, so that several documents share
+// one limit.
+func withBudget(b *Budget) Option {
+	return func(o *options) {
+		o.budget = b
+	}
+}
+
+// newBudget returns a budget with the limits that opts select.
+func newBudget(opts []Option) *Budget {
+	o := options{limits: DefaultLimits()}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.budget != nil {
+		return o.budget
+	}
+	return NewBudget(o.limits)
 }
 
 // budgetExceededDiag returns a diagnostic used when a memory or depth limit is
@@ -136,15 +159,25 @@ func budgetExceededDiag(err error, loc SourceLocation) Diagnostic {
 // header, interface/pointer fields, and the SourceLocation. It converts the
 // node count produced by estimateNodeMemory into a byte figure comparable to
 // Limits.MaxMemoryBytes, so the memory budget can actually fire before real
-// memory is exhausted (M-30).
+// memory is exhausted.
 const nodeOverheadBytes int64 = 96
+
+// mapEntryBytes and sequenceItemBytes are the sizes of one element in the
+// backing array of MapNode.Entries and SequenceNode.Items.
+const (
+	mapEntryBytes     int64 = 24
+	sequenceItemBytes int64 = 16
+)
+
+// scalarNodeCost estimates the memory of a scalar node. It includes the raw
+// source text, which is usually the dominant cost in string-heavy specs.
+func scalarNodeCost(raw string) int64 { return nodeOverheadBytes + int64(len(raw)) }
 
 // estimateNodeMemory returns a rough byte estimate for the heap occupied by the
 // AST rooted at n. It sums a per-node overhead plus the raw source text retained
 // by scalar nodes, and is used as a coarse memory-budget estimate before
 // beginning conversion. The recursion is depth-bounded by maxNestingDepth so a
-// pathological (or hand-crafted) tree cannot overflow the estimator itself
-// (M-30).
+// pathological (or hand-crafted) tree cannot overflow the estimator itself.
 func estimateNodeMemory(n Node) int64 {
 	var total int64
 	estimateNodeMemoryAt(n, 0, &total)
@@ -155,23 +188,22 @@ func estimateNodeMemoryAt(n Node, depth int, total *int64) {
 	if n == nil || depth > maxNestingDepth {
 		return
 	}
-	*total += nodeOverheadBytes
 	switch v := n.(type) {
 	case *MapNode:
-		// Account for the entries slice backing array.
-		*total += int64(len(v.Entries)) * 16
+		*total += nodeOverheadBytes + int64(len(v.Entries))*mapEntryBytes
 		for _, e := range v.Entries {
-			estimateNodeMemoryAt(e.Key, depth+1, total)
+			// A nil key must not become a non-nil Node interface.
+			if e.Key != nil {
+				*total += scalarNodeCost(e.Key.Raw)
+			}
 			estimateNodeMemoryAt(e.Value, depth+1, total)
 		}
 	case *SequenceNode:
-		*total += int64(len(v.Items)) * 8
+		*total += nodeOverheadBytes + int64(len(v.Items))*sequenceItemBytes
 		for _, item := range v.Items {
 			estimateNodeMemoryAt(item, depth+1, total)
 		}
 	case *ScalarNode:
-		// Scalar nodes retain their raw source text; that string is usually
-		// the dominant per-node cost for string-heavy specs.
-		*total += int64(len(v.Raw))
+		*total += scalarNodeCost(v.Raw)
 	}
 }

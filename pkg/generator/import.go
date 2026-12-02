@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"log"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
@@ -36,15 +35,16 @@ func importStateBody(r ir.ResourceIR) []ast.Stmt {
 	// used tracks parsed-import local variable names across every attribute so
 	// two attributes whose names PascalCase identically (e.g. pet_id and petId
 	// via overrides) cannot emit duplicate `importX, err :=` declarations, which
-	// would not compile (N-26).
+	// would not compile.
 	used := make(map[string]bool)
+	stmts := importIdentityStmts(r, used)
 
 	if parsed.simple {
-		return importSetStmts(r, parsed.attrs[0], astgen.Selector(astgen.Ident("req"), "ID"), used)
+		return append(stmts, importSetStmts(r, parsed.attrs[0], astgen.Selector(astgen.Ident("req"), "ID"), used)...)
 	}
 
 	partsVar := importPartsVar(r)
-	stmts := []ast.Stmt{
+	stmts = append(stmts,
 		astgen.AssignSingle(
 			astgen.Ident(partsVar),
 			astgen.Call(
@@ -54,9 +54,15 @@ func importStateBody(r ir.ResourceIR) []ast.Stmt {
 			),
 		),
 		astgen.If(
-			astgen.NotEqual(
-				astgen.Call(astgen.Ident("len"), astgen.Ident(partsVar)),
-				astgen.IntLit(len(parsed.attrs)),
+			// An empty part would leave an attribute that addresses the object
+			// without a value.
+			astgen.Binary(
+				astgen.NotEqual(
+					astgen.Call(astgen.Ident("len"), astgen.Ident(partsVar)),
+					astgen.IntLit(len(parsed.attrs)),
+				),
+				token.LOR,
+				astgen.Call(astgen.QualExpr("slices", "Contains"), astgen.Ident(partsVar), astgen.Lit("")),
 			),
 			astgen.Block(
 				astgen.ExprStmt(astgen.Call(
@@ -71,7 +77,7 @@ func importStateBody(r ir.ResourceIR) []ast.Stmt {
 				astgen.Return(),
 			),
 		),
-	}
+	)
 
 	for i, attr := range parsed.attrs {
 		stmts = append(stmts,
@@ -82,12 +88,74 @@ func importStateBody(r ir.ResourceIR) []ast.Stmt {
 	return stmts
 }
 
+// importIdentityStmts emits the import by identity (import { identity = ... }),
+// for which Terraform passes the identity instead of an ID. It sets the
+// attributes that the identity is read from. It returns nil for a resource
+// without identity.
+func importIdentityStmts(r ir.ResourceIR, used map[string]bool) []ast.Stmt {
+	if !resourceHasIdentity(r) {
+		return nil
+	}
+	identity := astgen.Selector(astgen.Ident("req"), "Identity")
+	var body []ast.Stmt
+	var set []ast.Stmt
+	for _, idAttr := range r.IdentitySchema.Attributes {
+		field := identityModelField(r, idAttr)
+		if field == "" {
+			continue // reported when the identity is set
+		}
+		name := importVarName("identity_"+idAttr.Name, used)
+		body = append(body,
+			astgen.DeclStmt(astgen.VarDeclGen(astgen.VarSpec(name, importValueType(idAttr.Schema.Type), nil))),
+			diagsAppendStmt(astgen.Call(
+				astgen.Selector(identity, "GetAttribute"),
+				astgen.Ident("ctx"),
+				astgen.Call(astgen.QualExpr("path", "Root"), astgen.Lit(idAttr.Name)),
+				astgen.UnaryPtr(astgen.Ident(name)),
+			)),
+		)
+		attr := attributeOfField(r.Schema.Attributes, field)
+		if idAttr.Schema.Type == importAttributeType(r, attr) {
+			set = append(set, setAttributeStmt(attr, astgen.Ident(name)))
+		} else {
+			set = append(set, importSetStmts(r, attr, scalarValueExpr(astgen.Ident(name), idAttr.Schema.Type), used)...)
+		}
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	body = append(body, returnOnErrorStmt())
+	body = append(body, set...)
+	body = append(body, astgen.Return())
+	return []ast.Stmt{astgen.If(
+		astgen.Binary(
+			astgen.Binary(astgen.Selector(astgen.Ident("req"), "ID"), token.EQL, astgen.Lit("")),
+			token.LAND,
+			astgen.NotEqual(identity, astgen.Nil()),
+		),
+		body...,
+	)}
+}
+
+// importValueType returns the framework value type of an identity attribute.
+func importValueType(t ir.PrimitiveType) ast.Expr {
+	switch t {
+	case ir.TypeInt:
+		return astgen.QualExpr("types", "Int64")
+	case ir.TypeFloat:
+		return astgen.QualExpr("types", "Float64")
+	case ir.TypeBool:
+		return astgen.QualExpr("types", "Bool")
+	}
+	return astgen.QualExpr("types", "String")
+}
+
 // importVarName returns a unique Go identifier for a parsed-import local
 // variable derived from an attribute name. The base name is "import" plus the
 // attribute's PascalCase form; when a second attribute PascalCase to the same
 // identifier (e.g. pet_id and petId via overrides), a numeric suffix
 // disambiguates it so the generated import block does not declare the same
-// variable twice (N-26).
+// variable twice.
 func importVarName(attr string, used map[string]bool) string {
 	base := "import" + naming.SanitizeGoIdentifier(naming.PascalCase(attr))
 	name := base
@@ -109,19 +177,6 @@ func importAttributeType(r ir.ResourceIR, attr string) ir.PrimitiveType {
 		}
 	}
 	return ir.TypeString
-}
-
-// importNeedsParsing reports whether any import target attribute has a
-// non-string primitive type that requires the string ID segment to be parsed
-// with strconv before it can be stored.
-func importNeedsParsing(r ir.ResourceIR, attrs []string) bool {
-	for _, attr := range attrs {
-		switch importAttributeType(r, attr) {
-		case ir.TypeInt, ir.TypeFloat, ir.TypeBool:
-			return true
-		}
-	}
-	return false
 }
 
 // importSetStmts emits the statements that store one import ID segment into a
@@ -202,7 +257,7 @@ func importPartsVar(r ir.ResourceIR) string {
 		name = "resource"
 	}
 	// Sanitize so a digit-leading resource name (e.g. "2fa") cannot produce the
-	// invalid local variable "2faImportIDParts" (M-10).
+	// invalid local variable "2faImportIDParts".
 	return naming.SanitizeGoIdentifier(name) + "ImportIDParts"
 }
 
@@ -211,12 +266,6 @@ type importFormat struct {
 	attrs     []string
 	delimiter string
 	simple    bool
-	// warning is a non-empty human-readable note when parsing made a silent
-	// decision the user should know about, such as a single-attribute format
-	// whose brace name was overridden by id_attribute (L-44). It is surfaced by
-	// the caller rather than returned as an error because the parse still
-	// succeeds.
-	warning string
 }
 
 // parseImportIDFormat extracts the target Terraform attribute names and the
@@ -252,22 +301,12 @@ func parseImportIDFormat(format, idAttribute string) (importFormat, error) {
 	}
 	if len(attrs) == 1 {
 		attr := attrs[0]
-		var warning string
 		if idAttribute != "" {
-			if idAttribute != attr {
-				// The format names one attribute (e.g. {petId}) but id_attribute
-				// overrides it (e.g. "id"). This is intentional behavior, but
-				// previously silent; surface it so a config mistake here is
-				// visible rather than invisibly changing the import target
-				// attribute (L-44).
-				warning = fmt.Sprintf(
-					"import id format %q names attribute %q, but id_attribute %q overrides it; importing into %q",
-					format, attr, idAttribute, idAttribute,
-				)
-			}
+			// An import ID with one part is the identifier. An import_format
+			// that names another attribute is reported where it is applied.
 			attr = idAttribute
 		}
-		return importFormat{attrs: []string{attr}, simple: true, warning: warning}, nil
+		return importFormat{attrs: []string{attr}, simple: true}, nil
 	}
 
 	// Composite formats must be written with brace-enclosed attributes, e.g.
@@ -349,15 +388,8 @@ func parseImportIDTokens(format string) (attrs []string, starts, ends []int) {
 // surfaced as generator errors rather than runtime diagnostics in the generated
 // provider.
 func validateImportIDFormat(r ir.ResourceIR) error {
-	parsed, err := parseImportIDFormat(r.ImportIDFormat, r.IDAttribute)
-	if err != nil {
+	if _, err := parseImportIDFormat(r.ImportIDFormat, r.IDAttribute); err != nil {
 		return fmt.Errorf("resource %q has invalid ImportIDFormat %q: %w", r.Name, r.ImportIDFormat, err)
-	}
-	// Surface the otherwise-invisible single-attribute override as a log warning
-	// so a config mistake (e.g. {petId} with id_attribute "id") is not silently
-	// changing the import target attribute (L-44).
-	if parsed.warning != "" {
-		log.Printf("resource %q: %s", r.Name, parsed.warning)
 	}
 	return nil
 }

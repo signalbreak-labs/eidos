@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,30 +12,125 @@ import (
 const (
 	maxReferenceDocuments = 100
 	maxReferenceBytes     = 50 << 20
-	maxReferenceDepth     = 100
 )
 
-type localRefResolver struct {
-	version    Version
-	entryPath  string
-	documents  map[string]Node
-	aliases    map[string]string
-	typed      map[string]resolvedReference
-	totalBytes int64
-	produces   []string
-	consumes   []string
-	schemes    []string
+// refDocument is one document references can resolve into.
+type refDocument struct {
+	// id prefixes reference identities. It is empty for the entry document, so
+	// a same-document pointer and a file reference back to the entry compare
+	// equal.
+	id   string
+	path string
+	root Node
+}
+
+// refTarget is what a reference resolves to.
+type refTarget struct {
+	doc    *refDocument
+	tokens []string
+	// node is nil when the reference does not resolve.
+	node Node
+	// typ and named describe the target's location in the OpenAPI object
+	// model; typ is empty when the location has no fixed meaning (a schema
+	// fragment file, an x-* extension).
+	typ   string
+	named bool
+	// key identifies the target independently of how the reference spells it.
+	key string
+}
+
+// accepts reports whether a reference held by an object of type typ may
+// resolve to this target.
+func (t refTarget) accepts(typ string) bool {
+	if t.typ == "" {
+		return true
+	}
+	if t.named {
+		return false
+	}
+	return t.typ == typ || (typ == "items" && t.typ == "schema") || (typ == "schema" && t.typ == "items")
 }
 
 type resolvedReference struct {
-	value any
+	target refTarget
+	diags  []Diagnostic
+}
+
+type loadedReferenceFile struct {
+	doc   *refDocument
+	diags []Diagnostic
+}
+
+// refResolver resolves every $ref of one spec. It always knows the entry
+// document; files is set only when the entry spec was loaded from a local path
+// and its relative file references may be read.
+type refResolver struct {
+	version Version
+	entry   *refDocument
+	files   *refFiles
+
+	// byFile maps a node's SourceLocation.File to the document it came from,
+	// which is the base a relative reference resolves against.
+	byFile   map[string]*refDocument
+	resolved map[string]resolvedReference
+	typed    map[string]any
+	index    map[*MapNode]map[string]Node
+	circular map[string]struct{}
+
+	// linkDiags are the findings linkReferences reported while converting the
+	// entry document on its own. diags are the ones it added once other files
+	// became readable; Validate reports those.
+	linkDiags []Diagnostic
+	diags     []Diagnostic
+
+	// Swagger 2.0 document defaults, needed to convert operations and
+	// responses defined in other files.
+	defaults v2Defaults
+}
+
+func newRefResolver(root Node, version Version) *refResolver {
+	entry := &refDocument{root: root}
+	r := &refResolver{
+		version: version,
+		entry:   entry,
+		byFile:  map[string]*refDocument{nodeLoc(root).File: entry},
+	}
+	r.reset()
+	return r
+}
+
+// reset drops everything derived from the set of readable documents.
+func (r *refResolver) reset() {
+	r.resolved = make(map[string]resolvedReference)
+	r.typed = make(map[string]any)
+	r.index = make(map[*MapNode]map[string]Node)
+	r.circular = nil
+	r.diags = nil
+}
+
+// refFiles reads referenced files. Reads are confined to one directory tree:
+// a spec is data and may come from anywhere, so it must not be able to pull
+// other files of the machine into the generated provider.
+type refFiles struct {
+	// root is the canonical directory (symlinks resolved) references may read.
+	root       string
+	loaded     map[string]loadedReferenceFile
+	documents  int
+	totalBytes int64
+	// budget covers the entry document and all referenced files together.
+	budget *Budget
 }
 
 // EnableLocalReferences lets spec resolve relative file references from a
 // locally loaded entry document. Callers must not enable it for inline or
 // remotely fetched documents: the entry path is the trust boundary that makes
 // filesystem resolution explicit.
-func EnableLocalReferences(spec *Spec, root Node, entryPath string, version Version) error {
+//
+// References may only read regular files below refRoot, after symlinks are
+// resolved. An empty refRoot, or one that does not contain the entry document,
+// means the entry document's own directory. The memory limit that opts select
+// applies to the entry document and all referenced files together.
+func EnableLocalReferences(spec *Spec, root Node, entryPath, refRoot string, version Version, opts ...Option) error {
 	if spec == nil || root == nil {
 		return fmt.Errorf("cannot enable local references without a spec and document root")
 	}
@@ -42,387 +138,274 @@ func EnableLocalReferences(spec *Spec, root Node, entryPath string, version Vers
 	if err != nil {
 		return fmt.Errorf("resolve entry spec path: %w", err)
 	}
-	var size int64
-	if info, statErr := os.Stat(canonical); statErr == nil {
-		size = info.Size()
-	}
-	resolver := &localRefResolver{
-		version:    version,
-		entryPath:  canonical,
-		documents:  map[string]Node{canonical: root},
-		aliases:    map[string]string{root.GetSourceLocation().File: canonical, canonical: canonical},
-		typed:      make(map[string]resolvedReference),
-		totalBytes: size,
-	}
-	if version == Version2_0 {
-		if mapping, ok := root.(*MapNode); ok {
-			var diags []Diagnostic
-			resolver.produces = v2StringSlice(findEntryValue(mapping, "produces"), "produces", &diags)
-			resolver.consumes = v2StringSlice(findEntryValue(mapping, "consumes"), "consumes", &diags)
-			resolver.schemes = v2StringSlice(findEntryValue(mapping, "schemes"), "schemes", &diags)
+	confined := filepath.Dir(canonical)
+	if refRoot != "" {
+		wider, rootErr := canonicalReferencePath(refRoot)
+		if rootErr != nil {
+			return fmt.Errorf("resolve reference root: %w", rootErr)
+		}
+		if pathWithin(wider, canonical) {
+			confined = wider
 		}
 	}
-	spec.localRefs = resolver
+	if spec.refs == nil {
+		spec.refs = newRefResolver(root, version)
+	}
+	resolver := spec.refs
+	resolver.reset()
+	resolver.entry.path = canonical
+	budget := newBudget(opts)
+	budget.bytes = estimateNodeMemory(root)
+	resolver.files = &refFiles{root: confined, loaded: make(map[string]loadedReferenceFile), documents: 1, budget: budget}
+	if info, statErr := os.Stat(canonical); statErr == nil {
+		resolver.files.totalBytes = info.Size()
+	}
+	resolver.files.loaded[canonical] = loadedReferenceFile{doc: resolver.entry}
+
+	// Both passes already ran on the entry document during conversion and
+	// reported what they found there; only what other files add is new.
+	resolver.diags = newDiagnostics(spec.linkReferences(), resolver.linkDiags)
 	return nil
 }
 
-// ReferenceKey returns a document-qualified identity for ref. It is used by
-// schema traversal to terminate cross-file cycles whose raw relative strings
-// differ at each hop.
-func (spec *Spec) ReferenceKey(ref string, loc SourceLocation) string {
-	if spec == nil || spec.localRefs == nil || ref == "" || !spec.localRefs.shouldResolve(ref, loc) {
-		return ref
+// resolve resolves ref as written at loc. Diagnostics carry loc, so one
+// unresolvable target referenced from several places is reported at each.
+func (r *refResolver) resolve(ref string, loc SourceLocation) (refTarget, []Diagnostic) {
+	doc := r.document(loc)
+	cacheKey := doc.id + "\x00" + ref
+	result, ok := r.resolved[cacheKey]
+	if !ok {
+		result.target, result.diags = r.resolveIn(doc, ref)
+		r.resolved[cacheKey] = result
 	}
-	_, key, _ := spec.localRefs.resolve(ref, loc)
-	if key == "" {
-		return ref
+	if len(result.diags) == 0 {
+		return result.target, nil
 	}
-	return key
+	diags := make([]Diagnostic, len(result.diags))
+	for i, d := range result.diags {
+		at := loc
+		d.SourceLocation = &at
+		diags[i] = d
+	}
+	return result.target, diags
 }
 
-// ResolveSchemaReference resolves schema's $ref, falling back to the existing
-// same-document component lookup when local-file resolution is not enabled.
-func (spec *Spec) ResolveSchemaReference(schema *Schema) (*Schema, []Diagnostic) {
-	if schema == nil || schema.Ref == "" || spec == nil {
-		return schema, nil
+// document returns the document a node with location loc belongs to. A node
+// without a known file belongs to the entry document.
+func (r *refResolver) document(loc SourceLocation) *refDocument {
+	if doc := r.byFile[loc.File]; doc != nil {
+		return doc
 	}
-	if spec.localRefs != nil && spec.localRefs.shouldResolve(schema.Ref, schema.SourceLocation) {
-		value, diags := spec.localRefs.resolveTyped("schema", schema.Ref, schema.SourceLocation, spec.localRefs.convertSchema)
-		if resolved, ok := value.(*Schema); ok && resolved != nil {
-			return resolved, diags
-		}
-		return schema, diags
-	}
-	if spec.Components != nil {
-		if resolved := spec.Components.Schemas[referenceBaseName(schema.Ref)]; resolved != nil {
-			return resolved, nil
-		}
-	}
-	return schema, nil
+	return r.entry
 }
 
-// ResolveParameterReference resolves a Parameter Reference Object.
-func (spec *Spec) ResolveParameterReference(parameter *Parameter) (*Parameter, []Diagnostic) {
-	if parameter == nil || parameter.Ref == "" || spec == nil {
-		return parameter, nil
+func (r *refResolver) resolveIn(current *refDocument, ref string) (refTarget, []Diagnostic) {
+	target := refTarget{key: ref}
+	fail := func(summary, format string, args ...any) (refTarget, []Diagnostic) {
+		return target, referenceDiagnostic(SourceLocation{}, summary, fmt.Sprintf(format, args...))
 	}
-	current := parameter
-	seen := make(map[string]bool)
-	var allDiags []Diagnostic
-	for current.Ref != "" {
-		key := spec.ReferenceKey(current.Ref, current.SourceLocation)
-		if seen[key] {
-			return current, allDiags
-		}
-		seen[key] = true
-		var resolved *Parameter
-		if spec.localRefs != nil && spec.localRefs.shouldResolve(current.Ref, current.SourceLocation) {
-			value, diags := spec.localRefs.resolveTyped("parameter", current.Ref, current.SourceLocation, spec.localRefs.convertParameter)
-			allDiags = append(allDiags, diags...)
-			candidate, ok := value.(*Parameter)
-			if ok {
-				resolved = candidate
-			}
-		} else if spec.Components != nil {
-			resolved = spec.Components.Parameters[referenceBaseName(current.Ref)]
-		}
-		if resolved == nil || resolved == current {
-			return current, allDiags
-		}
-		current = resolved
+	if ref == "" {
+		return fail("Invalid $ref", "$ref must not be empty.")
 	}
-	return current, allDiags
+	doc := current
+	file, fragment, _ := strings.Cut(ref, "#")
+	if file != "" {
+		path, summary, detail := r.referencePath(current, ref, file)
+		if detail != "" {
+			return fail(summary, "%s", detail)
+		}
+		loaded := r.loadDocument(path)
+		if loaded.doc == nil {
+			return target, loaded.diags
+		}
+		doc = loaded.doc
+	}
+	target.doc = doc
+	node, tokens, diags := resolveLocalRef(doc.root, "#"+fragment, SourceLocation{}, r.lookup)
+	target.tokens = tokens
+	if len(diags) > 0 {
+		return target, diags
+	}
+	target.node = node
+	target.key = doc.id + encodePointer(tokens)
+	target.typ, target.named = r.objectTypeAt(doc, tokens)
+	return target, nil
 }
 
-// ResolveRequestBodyReference resolves a Request Body Reference Object.
-func (spec *Spec) ResolveRequestBodyReference(body *RequestBody) (*RequestBody, []Diagnostic) {
-	if body == nil || body.Ref == "" || spec == nil {
-		return body, nil
+// referencePath turns the file part of a reference into the canonical path of
+// the file to load, or explains why the reference must not be followed.
+func (r *refResolver) referencePath(current *refDocument, ref, file string) (path, summary, detail string) {
+	u, err := url.Parse(file)
+	switch {
+	case err != nil:
+		return "", "Invalid $ref", fmt.Sprintf("Could not parse $ref %q: %v.", ref, err)
+	case u.Scheme != "" || u.Host != "":
+		return "", "Unsupported remote $ref", fmt.Sprintf("Remote $ref %q is not supported; use a local relative file reference.", ref)
+	case r.files == nil:
+		return "", "Non-local $ref", fmt.Sprintf("$ref %q names another file. File references are only followed when the entry spec itself is loaded from a local file; only same-document references (\"#/...\") are supported here.", ref)
+	case u.RawQuery != "":
+		return "", "Invalid $ref", fmt.Sprintf("$ref %q must not contain a query string.", ref)
+	case filepath.IsAbs(filepath.FromSlash(u.Path)) || strings.HasPrefix(u.Path, "/"):
+		return "", "Unsupported absolute $ref", fmt.Sprintf("$ref %q must use a path relative to the document containing it.", ref)
 	}
-	current := body
-	seen := make(map[string]bool)
-	var allDiags []Diagnostic
-	for current.Ref != "" {
-		key := spec.ReferenceKey(current.Ref, current.SourceLocation)
-		if seen[key] {
-			return current, allDiags
-		}
-		seen[key] = true
-		var resolved *RequestBody
-		if spec.localRefs != nil && spec.localRefs.shouldResolve(current.Ref, current.SourceLocation) {
-			value, diags := spec.localRefs.resolveTyped("requestBody", current.Ref, current.SourceLocation, spec.localRefs.convertRequestBody)
-			allDiags = append(allDiags, diags...)
-			candidate, ok := value.(*RequestBody)
-			if ok {
-				resolved = candidate
-			}
-		} else if spec.Components != nil {
-			resolved = spec.Components.RequestBodies[referenceBaseName(current.Ref)]
-		}
-		if resolved == nil || resolved == current {
-			return current, allDiags
-		}
-		current = resolved
+	outside := func() (string, string, string) {
+		return "", "Forbidden $ref path", fmt.Sprintf(
+			"$ref %q leads outside %q and was not read: a spec may only reference files in the directory tree of the entry spec. "+
+				"Move the entry spec to a directory that contains every referenced file, bundle the spec into one file, "+
+				"or set the EIDOS_REF_ROOT environment variable to a directory that contains both.", ref, r.files.root)
 	}
-	return current, allDiags
-}
-
-// ResolveResponseReference resolves a Response Reference Object.
-func (spec *Spec) ResolveResponseReference(response *Response) (*Response, []Diagnostic) {
-	if response == nil || response.Ref == "" || spec == nil {
-		return response, nil
+	// The first check is purely lexical, so a path that plainly leaves the tree
+	// is rejected without touching the filesystem. The second one catches
+	// symlinks that lead out of it.
+	joined := filepath.Join(filepath.Dir(current.path), filepath.FromSlash(u.Path))
+	if !pathWithin(r.files.root, joined) {
+		return outside()
 	}
-	current := response
-	seen := make(map[string]bool)
-	var allDiags []Diagnostic
-	for current.Ref != "" {
-		key := spec.ReferenceKey(current.Ref, current.SourceLocation)
-		if seen[key] {
-			return current, allDiags
-		}
-		seen[key] = true
-		var resolved *Response
-		if spec.localRefs != nil && spec.localRefs.shouldResolve(current.Ref, current.SourceLocation) {
-			value, diags := spec.localRefs.resolveTyped("response", current.Ref, current.SourceLocation, spec.localRefs.convertResponse)
-			allDiags = append(allDiags, diags...)
-			candidate, ok := value.(*Response)
-			if ok {
-				resolved = candidate
-			}
-		} else if spec.Components != nil {
-			resolved = spec.Components.Responses[referenceBaseName(current.Ref)]
-		}
-		if resolved == nil || resolved == current {
-			return current, allDiags
-		}
-		current = resolved
-	}
-	return current, allDiags
-}
-
-// ResolvePathItemReference resolves a Path Item Reference Object.
-func (spec *Spec) ResolvePathItemReference(item *PathItem) (*PathItem, []Diagnostic) {
-	if item == nil || item.Ref == "" || spec == nil || spec.localRefs == nil {
-		return item, nil
-	}
-	current := item
-	seen := make(map[string]bool)
-	var allDiags []Diagnostic
-	for current.Ref != "" && spec.localRefs.shouldResolve(current.Ref, current.SourceLocation) {
-		key := spec.ReferenceKey(current.Ref, current.SourceLocation)
-		if seen[key] {
-			return current, allDiags
-		}
-		seen[key] = true
-		value, diags := spec.localRefs.resolveTyped("pathItem", current.Ref, current.SourceLocation, spec.localRefs.convertPathItem)
-		allDiags = append(allDiags, diags...)
-		resolved, ok := value.(*PathItem)
-		if !ok || resolved == nil || resolved == current {
-			return current, allDiags
-		}
-		current = resolved
-	}
-	return current, allDiags
-}
-
-// ResolveSecuritySchemeReference resolves a Security Scheme Reference Object.
-func (spec *Spec) ResolveSecuritySchemeReference(scheme *SecurityScheme) (*SecurityScheme, []Diagnostic) {
-	if scheme == nil || scheme.Ref == "" || spec == nil {
-		return scheme, nil
-	}
-	current := scheme
-	seen := make(map[string]bool)
-	var allDiags []Diagnostic
-	for current.Ref != "" {
-		key := spec.ReferenceKey(current.Ref, current.SourceLocation)
-		if seen[key] {
-			return current, allDiags
-		}
-		seen[key] = true
-		var resolved *SecurityScheme
-		if spec.localRefs != nil && spec.localRefs.shouldResolve(current.Ref, current.SourceLocation) {
-			value, diags := spec.localRefs.resolveTyped("securityScheme", current.Ref, current.SourceLocation, spec.localRefs.convertSecurityScheme)
-			allDiags = append(allDiags, diags...)
-			candidate, ok := value.(*SecurityScheme)
-			if ok {
-				resolved = candidate
-			}
-		} else if spec.Components != nil {
-			resolved = spec.Components.SecuritySchemes[referenceBaseName(current.Ref)]
-		}
-		if resolved == nil || resolved == current {
-			return current, allDiags
-		}
-		current = resolved
-	}
-	return current, allDiags
-}
-
-func (r *localRefResolver) resolveTyped(kind, ref string, loc SourceLocation, convert func(Node) (any, []Diagnostic)) (any, []Diagnostic) {
-	node, key, _ := r.resolve(ref, loc)
-	if node == nil {
-		return nil, nil // parser.Validate owns reference-resolution diagnostics.
-	}
-	cacheKey := kind + "\x00" + key
-	if cached, ok := r.typed[cacheKey]; ok {
-		return cached.value, nil
-	}
-	value, diags := convert(node)
-	r.typed[cacheKey] = resolvedReference{value: value}
-	return value, diags
-}
-
-func (r *localRefResolver) shouldResolve(ref string, loc SourceLocation) bool {
-	return !strings.HasPrefix(ref, "#") || r.documentPath(loc.File) != r.entryPath
-}
-
-func (r *localRefResolver) resolve(ref string, loc SourceLocation) (Node, string, []Diagnostic) {
-	u, err := url.Parse(ref)
+	path, err = canonicalReferencePath(joined)
 	if err != nil {
-		return nil, ref, referenceDiagnostic(loc, "Invalid $ref", fmt.Sprintf("Could not parse $ref %q: %v.", ref, err))
+		return "", "Unresolvable $ref", fmt.Sprintf("Could not resolve file path in $ref %q: %v.", ref, err)
 	}
-	if u.Scheme != "" || u.Host != "" {
-		return nil, ref, referenceDiagnostic(loc, "Unsupported remote $ref", fmt.Sprintf("Remote $ref %q is not supported; use a local relative file reference.", ref))
+	if !pathWithin(r.files.root, path) {
+		return outside()
 	}
-	if u.RawQuery != "" {
-		return nil, ref, referenceDiagnostic(loc, "Invalid $ref", fmt.Sprintf("$ref %q must not contain a query string.", ref))
-	}
-
-	current := r.documentPath(loc.File)
-	targetPath := current
-	if u.Path != "" {
-		if filepath.IsAbs(filepath.FromSlash(u.Path)) {
-			return nil, ref, referenceDiagnostic(loc, "Unsupported absolute $ref", fmt.Sprintf("$ref %q must use a path relative to the document containing it.", ref))
-		}
-		targetPath, err = canonicalReferencePath(filepath.Join(filepath.Dir(current), filepath.FromSlash(u.Path)))
-		if err != nil {
-			return nil, ref, referenceDiagnostic(loc, "Unresolvable $ref", fmt.Sprintf("Could not resolve file path in $ref %q: %v.", ref, err))
-		}
-	}
-	pointer := "#" + u.Fragment
-	key := targetPath + pointer
-	root, diags := r.loadDocument(targetPath, loc)
-	if root == nil {
-		return nil, key, diags
-	}
-	target, pointerDiags := ResolveLocalRef(root, pointer, loc)
-	return target, key, pointerDiags
+	return path, "", ""
 }
 
-func (r *localRefResolver) documentPath(file string) string {
-	if canonical := r.aliases[file]; canonical != "" {
-		return canonical
+func (r *refResolver) loadDocument(path string) loadedReferenceFile {
+	loaded, ok := r.files.loaded[path]
+	if ok {
+		return loaded
 	}
-	if canonical, err := canonicalReferencePath(file); err == nil {
-		if _, ok := r.documents[canonical]; ok {
-			return canonical
+	root, summary, detail := r.files.load(path)
+	if detail != "" {
+		loaded.diags = referenceDiagnostic(SourceLocation{}, summary, detail)
+	} else {
+		loaded.doc = &refDocument{id: path, path: path, root: root}
+		r.byFile[path] = loaded.doc
+		if file := nodeLoc(root).File; r.byFile[file] == nil {
+			r.byFile[file] = loaded.doc
 		}
 	}
-	return r.entryPath
+	r.files.loaded[path] = loaded
+	return loaded
 }
 
-func (r *localRefResolver) loadDocument(path string, loc SourceLocation) (Node, []Diagnostic) {
-	if root := r.documents[path]; root != nil {
-		return root, nil
+// load reads and parses one referenced file. path is canonical and already
+// known to be inside f.root.
+func (f *refFiles) load(path string) (root Node, summary, detail string) {
+	const unresolvable = "Unresolvable $ref"
+	if f.documents >= maxReferenceDocuments {
+		return nil, "Reference document limit exceeded", fmt.Sprintf("Local references may load at most %d documents.", maxReferenceDocuments)
 	}
-	if len(r.documents) >= maxReferenceDocuments {
-		return nil, referenceDiagnostic(loc, "Reference document limit exceeded", fmt.Sprintf("Local references may load at most %d documents.", maxReferenceDocuments))
-	}
-	info, err := os.Stat(path)
+	relative, err := filepath.Rel(f.root, path)
 	if err != nil {
-		return nil, referenceDiagnostic(loc, "Unresolvable $ref", fmt.Sprintf("Could not read referenced file %q: %v.", path, err))
+		return nil, unresolvable, fmt.Sprintf("Could not read referenced file %q: %v.", path, err)
+	}
+	// os.Root enforces the confinement again when the file is opened, so a
+	// symlink swapped in after the checks above still cannot lead outside.
+	dir, err := os.OpenRoot(f.root)
+	if err != nil {
+		return nil, unresolvable, fmt.Sprintf("Could not read referenced file %q: %v.", path, err)
+	}
+	defer func() {
+		_ = dir.Close() //nolint:errcheck // Read-only handle; a close failure loses nothing.
+	}()
+	// The type is checked before opening: opening a FIFO blocks until someone
+	// writes to it.
+	info, err := dir.Stat(relative)
+	if err != nil {
+		return nil, unresolvable, fmt.Sprintf("Could not read referenced file %q: %v.", path, err)
 	}
 	if info.IsDir() {
-		return nil, referenceDiagnostic(loc, "Unresolvable $ref", fmt.Sprintf("Referenced path %q is a directory, not a document.", path))
+		return nil, unresolvable, fmt.Sprintf("Referenced path %q is a directory, not a document.", path)
 	}
-	if info.Size() > maxReferenceBytes-r.totalBytes {
-		return nil, referenceDiagnostic(loc, "Reference byte limit exceeded", fmt.Sprintf("Local reference documents may total at most %d bytes.", maxReferenceBytes))
+	if !info.Mode().IsRegular() {
+		return nil, unresolvable, fmt.Sprintf("Referenced path %q is not a regular file.", path)
 	}
-	//nolint:gosec // A local entry spec explicitly authorizes its relative sibling references.
-	data, err := os.ReadFile(path)
+	file, err := dir.Open(relative)
 	if err != nil {
-		return nil, referenceDiagnostic(loc, "Unresolvable $ref", fmt.Sprintf("Could not read referenced file %q: %v.", path, err))
+		return nil, unresolvable, fmt.Sprintf("Could not read referenced file %q: %v.", path, err)
 	}
-	root, err := LoadFile(path, data)
+	defer func() {
+		_ = file.Close() //nolint:errcheck // Read-only handle; a close failure loses nothing.
+	}()
+	remaining := maxReferenceBytes - f.totalBytes
+	data, err := io.ReadAll(io.LimitReader(file, max(remaining, 0)+1))
 	if err != nil {
-		return nil, referenceDiagnostic(loc, "Invalid referenced document", fmt.Sprintf("Could not parse referenced file %q: %v.", path, err))
+		return nil, unresolvable, fmt.Sprintf("Could not read referenced file %q: %v.", path, err)
 	}
-	r.documents[path] = root
-	r.aliases[root.GetSourceLocation().File] = path
-	r.totalBytes += int64(len(data))
-	return root, nil
-}
-
-func (r *localRefResolver) convertSchema(node Node) (any, []Diagnostic) {
-	if r.version == Version2_0 {
-		return parseSchema(node)
+	if int64(len(data)) > remaining {
+		return nil, "Reference byte limit exceeded", fmt.Sprintf("Local reference documents may total at most %d bytes.", maxReferenceBytes)
 	}
-	c := r.converter()
-	return c.convertSchema(node), c.diags
-}
-
-func (r *localRefResolver) convertParameter(node Node) (any, []Diagnostic) {
-	var parameter *Parameter
-	var diags []Diagnostic
-	if r.version == Version2_0 {
-		parsed, parseDiags := parseParameter(node)
-		parameter, diags = &parsed, parseDiags
-	} else {
-		c := r.converter()
-		parameter, diags = c.convertParameter(node), c.diags
+	f.documents++
+	f.totalBytes += int64(len(data))
+	root, err = LoadFile(path, data, withBudget(f.budget))
+	if err != nil {
+		return nil, "Invalid referenced document", fmt.Sprintf("Could not parse referenced file %q: %v.", path, err)
 	}
-	validator := nestedRequiredValidator{version: r.version}
-	validator.checkParameter(parameter, "referenced parameter")
-	return parameter, append(diags, validator.diags...)
+	return root, "", ""
 }
 
-func (r *localRefResolver) convertRequestBody(node Node) (any, []Diagnostic) {
-	c := r.converter()
-	return c.convertRequestBody(node), c.diags
-}
-
-func (r *localRefResolver) convertResponse(node Node) (any, []Diagnostic) {
-	var response *Response
-	var diags []Diagnostic
-	if r.version == Version2_0 {
-		response, diags = parseResponse(node, r.produces)
-	} else {
-		c := r.converter()
-		response, diags = c.convertResponse(node), c.diags
+// objectTypeAt returns the object type of the location tokens point at. Only
+// the entry document, and a referenced file that is itself a complete OpenAPI
+// document, have locations with a fixed meaning.
+func (r *refResolver) objectTypeAt(doc *refDocument, tokens []string) (string, bool) {
+	root, ok := doc.root.(*MapNode)
+	if !ok || (doc != r.entry && mapEntry(root, "openapi") == nil && mapEntry(root, "swagger") == nil) {
+		return "", false
 	}
-	validator := nestedRequiredValidator{version: r.version}
-	validator.checkResponse(response, "referenced response")
-	return response, append(diags, validator.diags...)
-}
-
-func (r *localRefResolver) convertPathItem(node Node) (any, []Diagnostic) {
-	var item *PathItem
-	var diags []Diagnostic
-	if r.version == Version2_0 {
-		mapping, ok := node.(*MapNode)
-		if !ok {
-			return nil, []Diagnostic{diagInvalidType("path item", "object", node)}
+	typ, named := "root", false
+	node := doc.root
+	for _, token := range tokens {
+		switch n := node.(type) {
+		case *SequenceNode:
+			typ, named = sequenceItemType(typ), false
+			if idx, ok := pointerIndex(token); ok && idx < len(n.Items) {
+				node = n.Items[idx]
+			}
+		case *MapNode:
+			typ, named = childState(typ, named, token)
+			node, _ = r.lookup(n, token)
 		}
-		item, diags = parsePathItem(mapping, r.produces, r.consumes, r.schemes)
-	} else {
-		c := r.converter()
-		item, diags = c.convertPathItem(node), c.diags
+		if typ == "" {
+			return "", false
+		}
 	}
-	validator := nestedRequiredValidator{version: r.version}
-	validator.checkPathItem(item, "referenced path item")
-	return item, append(diags, validator.diags...)
+	return typ, named
 }
 
-func (r *localRefResolver) convertSecurityScheme(node Node) (any, []Diagnostic) {
-	if r.version == Version2_0 {
-		return parseSecurityScheme(node)
+// indexedMapSize is the mapping size above which lookup builds a key index:
+// resolving every reference into a components map by scanning it would be
+// quadratic in the number of components.
+const indexedMapSize = 32
+
+func (r *refResolver) lookup(m *MapNode, key string) (Node, bool) {
+	if len(m.Entries) < indexedMapSize {
+		return lookupMapEntry(m, key)
 	}
-	c := r.converter()
-	return c.convertSecurityScheme(node), c.diags
+	index, ok := r.index[m]
+	if !ok {
+		index = make(map[string]Node, len(m.Entries))
+		for _, e := range m.Entries {
+			if e.Key != nil {
+				index[keyString(e.Key)] = e.Value
+			}
+		}
+		r.index[m] = index
+	}
+	node, ok := index[key]
+	return node, ok
 }
 
-func (r *localRefResolver) converter() *v30Converter {
+func (r *refResolver) converter() *v30Converter {
 	return &v30Converter{version: r.version, budget: NewBudget(DefaultLimits())}
+}
+
+// pathWithin reports whether path is dir itself or lies below it. Both must be
+// absolute and clean.
+func pathWithin(dir, path string) bool {
+	relative, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(relative)
 }
 
 func canonicalReferencePath(path string) (string, error) {
@@ -434,14 +417,6 @@ func canonicalReferencePath(path string) (string, error) {
 		return resolved, nil
 	}
 	return abs, nil
-}
-
-func referenceBaseName(ref string) string {
-	if index := strings.LastIndex(ref, "/"); index >= 0 {
-		ref = ref[index+1:]
-	}
-	ref = strings.ReplaceAll(ref, "~1", "/")
-	return strings.ReplaceAll(ref, "~0", "~")
 }
 
 func referenceDiagnostic(loc SourceLocation, summary, detail string) []Diagnostic {

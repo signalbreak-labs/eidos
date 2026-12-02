@@ -13,7 +13,7 @@ import (
 // wiredActionIR returns a wired action whose Invoke is a bodiless POST against
 // /servers/{server_id}/reboot with a `server_id` path input (Required, so it is
 // always referenced) and a `reason` query input (Optional). It exercises the
-// §4 action wiring: the generator reads the config, substitutes the path
+// action wiring: the generator reads the config, substitutes the path
 // placeholder, encodes the query parameter, and issues the bodiless request
 // through the generated client. An action has no result surface, so the wired
 // Invoke neither decodes a response nor sets a result.
@@ -46,7 +46,7 @@ func sampleProviderWithWiredActionIR(a ir.ActionIR) ir.ProviderIR {
 		Name:     "mycloud",
 		TypeName: "mycloud",
 		ClientIR: ir.ClientIR{
-			BaseURLTemplate: "https://api.mycloud.example.com/v1",
+			BaseURL: "https://api.mycloud.example.com/v1",
 		},
 		ConfigSchema: ir.ObjectSchemaIR{
 			Attributes: []ir.AttributeIR{
@@ -225,12 +225,12 @@ func TestPlanActionWiring(t *testing.T) {
 		if !plan.wired {
 			t.Fatalf("plan.wired = false, want true")
 		}
-		if !plan.needsStrings {
-			t.Fatalf("plan.needsStrings = false, want true (path placeholder)")
+		if len(plan.invoke.subs) != 1 {
+			t.Fatalf("plan.invoke.subs = %v, want one path placeholder", plan.invoke.subs)
 		}
 		// Both the path and query inputs are strings, so strconv is unused.
-		if plan.needsStrconv {
-			t.Fatalf("plan.needsStrconv = true, want false (string-only inputs)")
+		if plan.invoke.needsStrconv() {
+			t.Fatalf("needsStrconv() = true, want false (string-only inputs)")
 		}
 	})
 
@@ -242,11 +242,11 @@ func TestPlanActionWiring(t *testing.T) {
 		if !plan.wired {
 			t.Fatalf("plan.wired = false, want true")
 		}
-		if !plan.needsStrings {
-			t.Fatalf("plan.needsStrings = false, want true (path placeholder)")
+		if len(plan.invoke.subs) != 1 {
+			t.Fatalf("plan.invoke.subs = %v, want one path placeholder", plan.invoke.subs)
 		}
-		if plan.needsStrconv {
-			t.Fatalf("plan.needsStrconv = true, want false (string path input)")
+		if plan.invoke.needsStrconv() {
+			t.Fatalf("needsStrconv() = true, want false (string path input)")
 		}
 	})
 
@@ -265,8 +265,8 @@ func TestPlanActionWiring(t *testing.T) {
 		if !plan.wired {
 			t.Fatalf("plan.wired = false, want true")
 		}
-		if !plan.needsStrconv {
-			t.Fatalf("plan.needsStrconv = false, want true (int query input)")
+		if !plan.invoke.needsStrconv() {
+			t.Fatalf("needsStrconv() = false, want true (int query input)")
 		}
 	})
 
@@ -278,8 +278,8 @@ func TestPlanActionWiring(t *testing.T) {
 		if !plan.wired {
 			t.Fatalf("Invoke with a JSON request body must be wired")
 		}
-		if !plan.sendsBody {
-			t.Fatalf("plan.sendsBody = false, want true (JSON body encoded from config)")
+		if !plan.sendsBody() {
+			t.Fatalf("sendsBody() = false, want true (JSON body encoded from config)")
 		}
 	})
 

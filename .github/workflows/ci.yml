@@ -85,6 +85,7 @@ jobs:
       - name: Generation determinism check
         run: |
           EIDOS_UPDATE_GOLDEN=1 go test -run TestGoldenFiles ./pkg/generator
+          git add --intent-to-add -- testfixtures/golden/
           git diff --exit-code -- testfixtures/golden/
 
       # Regenerate the sample generated provider (examples/mycloud-provider)
@@ -92,10 +93,13 @@ jobs:
       # current reference spec and generator output. The output dir is removed
       # first because write mode refuses to overwrite existing files (see
       # AGENTS.md); this also guarantees no stale files survive regeneration.
+      # `git diff` ignores untracked files, so --intent-to-add makes files the
+      # generator newly emits show up in the diff as well.
       - name: Sample provider determinism check
         run: |
           rm -rf examples/mycloud-provider
           go run ./cmd/eidos generate --spec test/specs/mycloud.yaml --output examples/mycloud-provider
+          git add --intent-to-add -- examples/mycloud-provider/
           git diff --exit-code -- examples/mycloud-provider/
 
       # upload-artifact needs actions:write, which fork PRs don't get (their
@@ -140,8 +144,16 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # EIDOS_RUN_NETWORK_TESTS=1 opts in: these tests run the generated
+      # acceptance tests with TF_ACC=1, which those never set themselves.
       - name: Run wired acceptance lifecycle
         run: EIDOS_RUN_NETWORK_TESTS=1 go test -v -run 'TestResourceAcceptanceTestFile_(Lifecycle|AuthLifecycle|OAuth2Lifecycle)' ./pkg/generator
+
+      # The live test generates providers from the reference specs and runs
+      # them under Terraform. It skips unless TF_ACC is set, so it must be
+      # opted into here or no job would ever run it.
+      - name: Run live provider acceptance tests
+        run: TF_ACC=1 go test -v ./testfixtures/live
 
   # Detect whether anything that could change the *generated* release tooling
   # was touched in this change set. The release-tooling job below uses this
@@ -248,6 +260,38 @@ jobs:
       - name: Build
         run: GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 go build -o /dev/null ./cmd/eidos
 
+      # vet type-checks the _test.go files too, which the build above skips.
+      - name: Vet (including tests)
+        run: GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 go vet ./...
+
+  # cross-build only compiles. Path handling (write mode, --force cleanup,
+  # relative-file $ref resolution) depends on the filesystem, so run the
+  # packages that touch it on the other two release platforms as well.
+  test-os:
+    name: Filesystem tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Windows is informational until it has a recorded green run; macOS gates.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test ./cmd/... ./pkg/config/... ./pkg/parser/... ./pkg/pipeline/... ./pkg/specsource/...
+
+      - name: Test output writing
+        run: go test -run "Harness|Recorder|Manifest|Stale|Golden" -skip "Compile" ./pkg/generator
+
   # govulncheck checks the dependency graph against the Go vulnerability
   # database (gosec in golangci-lint is pattern-based and does not see this).
   # If it becomes noisy on upstream CVEs, move it to a scheduled workflow.
@@ -273,7 +317,7 @@ jobs:
       # Running directly keeps a single source of truth (go.mod) for the Go
       # version, consistent with the Build/Test/Lint jobs.
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 
       - name: Run govulncheck
         run: govulncheck ./...

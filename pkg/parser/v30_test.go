@@ -3,7 +3,6 @@ package parser
 import (
 	_ "embed"
 	"encoding/json"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -69,7 +68,7 @@ func TestConvertV30MycloudRoundTrip(t *testing.T) {
 		t.Fatalf("listPets parameters mismatch: %+v", listPets.Parameters)
 	}
 	limitSchema := listPets.Parameters[0].Schema
-	if limitSchema == nil || limitSchema.Type != "integer" || limitSchema.Maximum == nil || *limitSchema.Maximum != 100 {
+	if limitSchema == nil || limitSchema.Type != "integer" || limitSchema.Maximum == nil || *limitSchema.Maximum != "100" {
 		t.Fatalf("limit schema mismatch: %+v", limitSchema)
 	}
 
@@ -99,23 +98,6 @@ func TestConvertV30MycloudRoundTrip(t *testing.T) {
 	}
 	if pet.Properties["id"] == nil || pet.Properties["id"].Type != "integer" {
 		t.Fatalf("Pet.properties.id missing or wrong type")
-	}
-
-	// Verify JSON round-trip still preserves the populated fields.
-	first, err := json.Marshal(spec)
-	if err != nil {
-		t.Fatalf("marshal converted spec: %v", err)
-	}
-	var intermediate Spec
-	if err := json.Unmarshal(first, &intermediate); err != nil {
-		t.Fatalf("unmarshal converted spec: %v", err)
-	}
-	second, err := json.Marshal(&intermediate)
-	if err != nil {
-		t.Fatalf("re-marshal converted spec: %v", err)
-	}
-	if !reflect.DeepEqual(first, second) {
-		t.Fatalf("mycloud 3.0 round-trip mismatch:\nfirst:  %s\nsecond: %s", string(first), string(second))
 	}
 }
 
@@ -514,8 +496,8 @@ components:
 	if cb == nil {
 		t.Fatal("missing onEvent callback")
 	}
-	if ref, ok := cb.IsRef(); !ok || ref != "#/components/callbacks/Other" {
-		t.Fatalf("callback IsRef mismatch: got %q, %v", ref, ok)
+	if item := cb["$ref"]; len(cb) != 1 || item == nil || item.Ref != "#/components/callbacks/Other" {
+		t.Fatalf("callback reference mismatch: got %+v", cb)
 	}
 
 	if pi.Get.RequestBody == nil || pi.Get.RequestBody.Ref != "#/components/requestBodies/ItemBody" {
@@ -620,8 +602,8 @@ components:
 	if tuple.Contains == nil {
 		t.Fatalf("contains missing: %+v", tuple)
 	}
-	if tuple.MinContains != 1 || tuple.MaxContains != 5 {
-		t.Fatalf("min/max contains mismatch: %d/%d", tuple.MinContains, tuple.MaxContains)
+	if tuple.MinContains == nil || *tuple.MinContains != 1 || tuple.MaxContains == nil || *tuple.MaxContains != 5 {
+		t.Fatalf("min/max contains mismatch: %v/%v", tuple.MinContains, tuple.MaxContains)
 	}
 	if tuple.PropertyNames == nil {
 		t.Fatalf("propertyNames missing: %+v", tuple)
@@ -637,7 +619,7 @@ components:
 	if bounds == nil {
 		t.Fatal("Bounds schema missing")
 	}
-	if bounds.ExclusiveMaximum != 100.0 || bounds.ExclusiveMinimum != 0.0 {
+	if bounds.ExclusiveMaximum != json.Number("100") || bounds.ExclusiveMinimum != json.Number("0") {
 		t.Fatalf("exclusive bounds mismatch: max=%v min=%v", bounds.ExclusiveMaximum, bounds.ExclusiveMinimum)
 	}
 
@@ -846,7 +828,8 @@ components:
 	var found bool
 	for _, d := range diags {
 		if d.Severity == SeverityWarning && strings.Contains(d.Summary, "schema type") &&
-			strings.Contains(d.Detail, "mapping or sequence") {
+			strings.Contains(d.Detail, "expected a string, got an object") &&
+			strings.Contains(d.Detail, "#/components/schemas/Bad/type") {
 			found = true
 		}
 	}
@@ -882,10 +865,9 @@ components:
 		t.Fatal("Bad schema missing")
 	}
 	bad := spec.Components.Schemas["Bad"].Type
-	// Non-string scalars preserve their native value (float64, since the lexer
-	// parses all numbers as float64) rather than falling back to raw source
-	// text, matching 3.1's behavior (L-88).
-	if f, ok := bad.(float64); !ok || f != 42 {
+	// Non-string scalars preserve their native value rather than falling back
+	// to raw source text, matching 3.1's behavior.
+	if bad != int64(42) {
 		t.Fatalf("Bad type fallback mismatch: got %v", bad)
 	}
 
@@ -901,102 +883,12 @@ components:
 	}
 }
 
-func TestNodeHelpers(t *testing.T) {
-	node, err := LoadFile("helpers.yaml", []byte(`
-int64: 9223372036854775807
-uint64: 18446744073709551615
-float: 3.9
-strnum: "12.5"
-`))
-	if err != nil {
-		t.Fatalf("LoadFile: %v", err)
-	}
-	m := node.(*MapNode)
-
-	get := func(key string) Node {
-		for _, e := range m.Entries {
-			if e.Key != nil {
-				k, _ := asString(e.Key)
-				if k == key {
-					return e.Value
-				}
-			}
-		}
-		t.Fatalf("key %q not found", key)
-		return nil
-	}
-
-	t.Run("nodeFloat handles int64/uint64", func(t *testing.T) {
-		if f, ok := nodeFloat(get("int64")); !ok || f != 9223372036854775807 {
-			t.Fatalf("int64 nodeFloat: got %v, %v", f, ok)
-		}
-		if f, ok := nodeFloat(get("uint64")); !ok || f != 18446744073709551615 {
-			t.Fatalf("uint64 nodeFloat: got %v, %v", f, ok)
-		}
-	})
-
-	t.Run("nodeInt truncates floats", func(t *testing.T) {
-		i, ok := nodeInt(get("float"))
-		if !ok || i != 3 {
-			t.Fatalf("nodeInt(3.9): got %d, %v", i, ok)
-		}
-	})
-
-	t.Run("nodeFloat parses string numbers", func(t *testing.T) {
-		f, ok := nodeFloat(get("strnum"))
-		if !ok || f != 12.5 {
-			t.Fatalf("nodeFloat('12.5'): got %v, %v", f, ok)
-		}
-	})
-}
-
-func TestCallbackIsRef(t *testing.T) {
-	refOnly := Callback{"$ref": &PathItem{Ref: "#/components/callbacks/Foo"}}
-	if ref, ok := refOnly.IsRef(); !ok || ref != "#/components/callbacks/Foo" {
-		t.Fatalf("IsRef on ref-only callback: got %q, %v", ref, ok)
-	}
-
-	pathKeyed := Callback{"{$request.body#/url}": &PathItem{Get: &Operation{OperationID: "x"}}}
-	if ref, ok := pathKeyed.IsRef(); ok {
-		t.Fatalf("IsRef on path-keyed callback should be false, got %q", ref)
-	}
-
-	mixed := Callback{
-		"$ref":                 &PathItem{Ref: "#/components/callbacks/Foo"},
-		"{$request.body#/url}": &PathItem{},
-	}
-	if ref, ok := mixed.IsRef(); ok {
-		t.Fatalf("IsRef on multi-key callback should be false, got %q", ref)
-	}
-
-	// Round-trip through JSON preserves IsRef semantics.
-	b, err := json.Marshal(refOnly)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	var rt Callback
-	if err := json.Unmarshal(b, &rt); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if ref, ok := rt.IsRef(); !ok || ref != "#/components/callbacks/Foo" {
-		t.Fatalf("round-trip IsRef: got %q, %v", ref, ok)
-	}
-}
-
-func ExampleCallback_IsRef() {
-	cb := Callback{"$ref": &PathItem{Ref: "#/components/callbacks/OnEvent"}}
-	if ref, ok := cb.IsRef(); ok {
-		fmt.Println(ref)
-	}
-	// Output: #/components/callbacks/OnEvent
-}
-
 func TestConvertV30ScalarTypeMismatches(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
 info:
   title: Mismatch API
   version: "1.0.0"
-  description: 42
+  description: {en: text}
 paths: {}
 components:
   schemas:
@@ -1005,7 +897,7 @@ components:
       maxLength: "not a number"
       required:
         - name
-        - 123
+        - [id]
 `)
 	node, err := LoadFile("mismatches.yaml", data)
 	if err != nil {
@@ -1032,7 +924,7 @@ components:
 		}
 	}
 	if !foundDesc {
-		t.Error("expected diagnostic for string field with numeric value")
+		t.Error("expected diagnostic for string field with a mapping value")
 	}
 	if !foundMaxLength {
 		t.Error("expected diagnostic for integer field with string value")
@@ -1044,7 +936,7 @@ components:
 
 // TestConvertV30FlowNumericResponseKeys ensures flow-style numeric response
 // status keys ("responses: {200: ...}") are preserved via their raw source
-// text instead of being silently dropped (C-1).
+// text instead of being silently dropped.
 func TestConvertV30FlowNumericResponseKeys(t *testing.T) {
 	data := []byte(`openapi: "3.0.0"
 info: {title: T, version: "1"}
@@ -1089,7 +981,7 @@ func keysOf[V any](m map[string]V) []string {
 }
 
 // TestConvertV30BooleanSchemaWarns ensures a boolean schema (valid in OAS 3.1)
-// is surfaced with a warning instead of being silently dropped (C-3).
+// is surfaced with a warning instead of being silently dropped.
 func TestConvertV30BooleanSchemaWarns(t *testing.T) {
 	data := []byte(`openapi: "3.1.0"
 info: {title: T, version: "1"}
@@ -1139,7 +1031,7 @@ paths:
 }
 
 // TestConvertV30ContentSchemaPreserved ensures the legal 3.1 contentSchema
-// keyword is modeled instead of being validated-then-discarded (C-4).
+// keyword is modeled instead of being validated-then-discarded.
 func TestConvertV30ContentSchemaPreserved(t *testing.T) {
 	data := []byte(`openapi: "3.1.0"
 info: {title: T, version: "1"}

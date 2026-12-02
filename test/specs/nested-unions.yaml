@@ -1,0 +1,75 @@
+# Nested oneOf inside a list and a recursive item schema (v0.11.0 gap report):
+# items[].match is oneOf[string, MatchRule] and Item contains items.
+openapi: 3.0.3
+info: {title: Nested Unions, version: "1.0"}
+servers: [{url: "https://api.example.com"}]
+paths:
+  /v1/groups:
+    post:
+      operationId: createGroup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Group'}
+      responses:
+        "201":
+          description: created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+  /v1/groups/{name}:
+    parameters:
+      - {name: name, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getGroup
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+    put:
+      operationId: updateGroup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Group'}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+    delete:
+      operationId: deleteGroup
+      responses:
+        "204": {description: deleted}
+components:
+  schemas:
+    Group:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Item'}
+    Item:
+      type: object
+      properties:
+        name: {type: string}
+        match:
+          oneOf:
+            - type: string
+            - $ref: '#/components/schemas/MatchRule'
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Item'}
+    MatchRule:
+      type: object
+      required: [field]
+      properties:
+        field: {type: string}
+        value: {type: string}

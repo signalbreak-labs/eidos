@@ -1,0 +1,45 @@
+---
+page_title: "composite-upsert-api_notif_meta_config Resource - composite-upsert-api"
+subcategory: ""
+description: |-
+  Manages the notif meta config resource.
+---
+
+# composite-upsert-api_notif_meta_config Resource
+
+Manages the notif meta config resource.
+
+## Example Usage
+
+```terraform
+resource "composite-upsert-api_notif_meta_config" "example" {
+  enabled    = true
+  notif_type = "example"
+  task_id    = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `enabled` (Boolean, required)
+* `notif_type` (String, required)
+* `task_id` (String, required)
+
+### Attributes
+
+In addition to all arguments above, the following computed attributes are exported:
+
+* `id` (String, computed)
+
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import composite-upsert-api_notif_meta_config.example {notif_type}:{task_id}
+```

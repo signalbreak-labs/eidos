@@ -12,7 +12,7 @@ import (
 
 // wiredFormDataResourceIR returns a wired resource whose Create and Update
 // send formData parameters as application/x-www-form-urlencoded instead of a
-// JSON body. It exercises the §2 formData wiring: the create/update body
+// JSON body. It exercises the formData wiring: the create/update body
 // resolves the formData parameters against the resource schema, builds a
 // url.Values, encodes it, and sends it with the form-encoded Content-Type.
 // name is a Required formData parameter (always sent); tag is optional. The
@@ -131,7 +131,7 @@ func TestWiredFormDataCreate_Compiles(t *testing.T) {
 func TestWiredFormDataMixedImports(t *testing.T) {
 	r := wiredFormDataResourceIR()
 	// Make the Update a JSON body (no formData) while the Create stays
-	// form-encoded. BodySchema marks the request body present (M-11).
+	// form-encoded. BodySchema marks the request body present.
 	r.CRUDMapping.Update = &ir.OperationMappingIR{
 		Method:       "PUT",
 		PathTemplate: "/pets/{id}",

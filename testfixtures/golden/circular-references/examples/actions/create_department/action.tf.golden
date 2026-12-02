@@ -1,0 +1,4 @@
+action "circular-references-api_create_department" "example" {
+  config {
+  }
+}

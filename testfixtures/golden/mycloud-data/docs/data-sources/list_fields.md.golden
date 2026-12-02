@@ -1,0 +1,36 @@
+---
+page_title: "mycloud-data_list_fields Data Source - mycloud-data"
+subcategory: ""
+description: |-
+  List fields for a data set version
+---
+
+# mycloud-data_list_fields Data Source
+
+List fields for a data set version
+
+## Example Usage
+
+```terraform
+data "mycloud-data_list_fields" "example" {
+  dataset = "example"
+  version = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `dataset` (String, required)
+* `version` (String, required)
+
+### Attributes
+
+In addition to all arguments above, the following attributes are exported:
+
+* `items` (List of String, computed)
+
+

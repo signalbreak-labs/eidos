@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -30,8 +31,6 @@ func TestEphemeralFile_Render(t *testing.T) {
 	wantSubstrings := []string{
 		"package provider",
 		"var _ ephemeral.EphemeralResource = (*TemporaryCredentialEphemeralResource)(nil)",
-		"var _ ephemeral.EphemeralResourceWithRenew = (*TemporaryCredentialEphemeralResource)(nil)",
-		"var _ ephemeral.EphemeralResourceWithClose = (*TemporaryCredentialEphemeralResource)(nil)",
 		"type TemporaryCredentialEphemeralResource struct",
 		"type TemporaryCredentialEphemeralResourceModel struct",
 		"Duration  types.Int64  `tfsdk:\"duration\"`",
@@ -40,8 +39,6 @@ func TestEphemeralFile_Render(t *testing.T) {
 		"func (e *TemporaryCredentialEphemeralResource) Metadata",
 		"func (e *TemporaryCredentialEphemeralResource) Schema",
 		"func (e *TemporaryCredentialEphemeralResource) Open",
-		"func (e *TemporaryCredentialEphemeralResource) Renew",
-		"func (e *TemporaryCredentialEphemeralResource) Close",
 		"resp.TypeName = \"mycloud_temporary_credential\"",
 		"ephemeralschema.Schema",
 		"ephemeralschema.Int64Attribute",
@@ -96,11 +93,10 @@ func TestEphemeralFile_RenderNoRenewClose(t *testing.T) {
 	}
 }
 
-// TestEphemeralFile_EmptySchemaOmitsTypesImport verifies the §6 latent
-// unused-import fix for ephemeral resources: an ephemeral resource whose
-// config and result schemas are both empty produces an empty model and must
-// not import the types package, or the import is unused and the generated
-// provider does not compile. The model field type is the only types.*
+// TestEphemeralFile_EmptySchemaOmitsTypesImport verifies that an ephemeral
+// resource whose config and result schemas are both empty produces an empty
+// model and must not import the types package, or the import is unused and the
+// generated provider does not compile. The model field type is the only types.*
 // reference in the generated ephemeral file.
 func TestEphemeralFile_EmptySchemaOmitsTypesImport(t *testing.T) {
 	er := ir.EphemeralResourceIR{
@@ -169,7 +165,7 @@ func TestEphemeralFile_SchemaValidation(t *testing.T) {
 	}
 }
 
-// TestEphemeralFile_PlainBlockCompiles is a regression test for H-3: an
+// TestEphemeralFile_PlainBlockCompiles covers this case: an
 // ephemeral resource with a block that has no MinItems/MaxItems must not
 // register the schema/validator import, because ephemeralBlockExpr only
 // references validator.List/validator.Set when a size constraint is present.
@@ -237,7 +233,7 @@ func TestEphemeralFile_PlainBlockCompiles(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build failed for ephemeral resource with plain block (H-3 regression): %v\n%s", err, out)
+		t.Fatalf("go build failed for ephemeral resource with plain block (regression): %v\n%s", err, out)
 	}
 }
 
@@ -390,38 +386,39 @@ func TestEphemeralResourceFiles_Multiple(t *testing.T) {
 }
 
 // TestEphemeralResourceMergedAttribute verifies that an attribute present in
-// both config and result schemas is emitted as optional and computed.
+// both config and result schemas is optional and computed if the config does
+// not require it, and only required if it does. If their types differ, the
+// result has an attribute of its own.
 func TestEphemeralResourceMergedAttribute(t *testing.T) {
 	er := ir.EphemeralResourceIR{
 		Name:     "temporary_credential",
 		TypeName: "mycloud_temporary_credential",
 		ConfigSchema: ir.ObjectSchemaIR{
 			Attributes: []ir.AttributeIR{
-				{Name: "duration", Required: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
+				{Name: "duration", Optional: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
+				{Name: "role", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+				{Name: "scope", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
 			},
 		},
 		ResultSchema: ir.ObjectSchemaIR{
 			Attributes: []ir.AttributeIR{
 				{Name: "duration", Schema: ir.SchemaIR{Type: ir.TypeInt}},
+				{Name: "role", Schema: ir.SchemaIR{Type: ir.TypeString}},
+				{Name: "scope", Schema: ir.SchemaIR{Type: ir.TypeInt}},
 			},
 		},
 	}
 
-	file := EphemeralFile(er, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	if !strings.Contains(got, "Optional: true") {
-		t.Errorf("merged attribute should be Optional\ncontent:\n%s", got)
-	}
-	if !strings.Contains(got, "Computed: true") {
-		t.Errorf("merged attribute should be Computed\ncontent:\n%s", got)
-	}
-	if strings.Contains(got, "Required: true") {
-		t.Errorf("merged attribute should not be Required\ncontent:\n%s", got)
+	got := renderDocs(t, EphemeralFile(er, testClientImport))
+	for _, want := range []string{
+		`"duration": ephemeralschema.Int64Attribute{Optional: true, Computed: true}`,
+		`"role": ephemeralschema.StringAttribute{Required: true}`,
+		`"scope": ephemeralschema.StringAttribute{Required: true}`,
+		`"scope_response": ephemeralschema.Int64Attribute{Computed: true}`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in:\n%s", want, got)
+		}
 	}
 }
 
@@ -619,88 +616,6 @@ func TestEphemeralFile_SensitiveDeprecated(t *testing.T) {
 	}
 }
 
-// TestEphemeralFile_HasRenewWithoutClose verifies that an ephemeral resource
-// with only Renew emits the renew interface assertion and method but not the
-// close ones.
-func TestEphemeralFile_HasRenewWithoutClose(t *testing.T) {
-	er := ir.EphemeralResourceIR{
-		Name:     "temporary_credential",
-		TypeName: "mycloud_temporary_credential",
-		HasRenew: true,
-		HasClose: false,
-		ConfigSchema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{Name: "duration", Required: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
-			},
-		},
-	}
-
-	file := EphemeralFile(er, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	for _, want := range []string{
-		"var _ ephemeral.EphemeralResourceWithRenew",
-		"func (e *TemporaryCredentialEphemeralResource) Renew",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated ephemeral resource missing %q\ncontent:\n%s", want, got)
-		}
-	}
-	for _, unwanted := range []string{
-		"EphemeralResourceWithClose",
-		"func (e *TemporaryCredentialEphemeralResource) Close",
-	} {
-		if strings.Contains(got, unwanted) {
-			t.Errorf("generated ephemeral resource should not contain %q\ncontent:\n%s", unwanted, got)
-		}
-	}
-}
-
-// TestEphemeralFile_HasCloseWithoutRenew verifies that an ephemeral resource
-// with only Close emits the close interface assertion and method but not the
-// renew ones.
-func TestEphemeralFile_HasCloseWithoutRenew(t *testing.T) {
-	er := ir.EphemeralResourceIR{
-		Name:     "temporary_credential",
-		TypeName: "mycloud_temporary_credential",
-		HasRenew: false,
-		HasClose: true,
-		ConfigSchema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{Name: "duration", Required: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
-			},
-		},
-	}
-
-	file := EphemeralFile(er, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	for _, want := range []string{
-		"var _ ephemeral.EphemeralResourceWithClose",
-		"func (e *TemporaryCredentialEphemeralResource) Close",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated ephemeral resource missing %q\ncontent:\n%s", want, got)
-		}
-	}
-	for _, unwanted := range []string{
-		"EphemeralResourceWithRenew",
-		"func (e *TemporaryCredentialEphemeralResource) Renew",
-	} {
-		if strings.Contains(got, unwanted) {
-			t.Errorf("generated ephemeral resource should not contain %q\ncontent:\n%s", unwanted, got)
-		}
-	}
-}
-
 // TestEphemeralMergedBlocks verifies that config and result blocks are merged
 // deterministically by name, config blocks take precedence, and block
 // cardinality validators are emitted.
@@ -776,7 +691,7 @@ func TestEphemeralMergedBlocks(t *testing.T) {
 
 // TestEphemeralBlockExpr_NestingModes verifies that ephemeral blocks map each
 // supported nesting mode to the correct ephemeralschema block type and that an
-// unrecognized mode panics (N-24). Before the fix, the default case silently
+// unrecognized mode panics. Before the fix, the default case silently
 // fell back to SingleNestedBlock — diverging from resource/datasource/action,
 // which fail closed on unknown nesting so an unexpected IR shape surfaces
 // instead of producing a wrong schema.
@@ -811,63 +726,16 @@ func TestEphemeralBlockExpr_NestingModes(t *testing.T) {
 	}
 }
 
-// TestEphemeralMergedAttributes_TypeConflict verifies that merging config and
-// result attributes with incompatible types degrades the merged attribute to a
-// dynamic type instead of panicking (G2): the plugin-framework ephemeral schema
-// has no first-class union attribute, so a conflicting config/result value can
-// only be represented as dynamic. Generation stays honest rather than crashing.
+// TestEphemeralMergedAttributes_TypeConflict verifies that a configuration
+// value and a result with the same name but different types get separate
+// attributes, so that each has a type in the schema and in the model.
 func TestEphemeralMergedAttributes_TypeConflict(t *testing.T) {
-	er := ir.EphemeralResourceIR{
-		Name: "temporary_credential",
-		ConfigSchema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{Name: "duration", Optional: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
-			},
-		},
-		ResultSchema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{Name: "duration", Schema: ir.SchemaIR{Type: ir.TypeString}},
-			},
-		},
-	}
-
-	// Should not panic.
-	merged := ephemeralMergedAttributes(er)
-
-	var found bool
-	for _, attr := range merged {
-		if attr.Name != "duration" {
-			continue
-		}
-		found = true
-		if attr.Schema.Type != ir.TypeDynamic {
-			t.Errorf("duration.Schema.Type = %q, want %q (dynamic degradation)", attr.Schema.Type, ir.TypeDynamic)
-		}
-		if attr.Schema.Collection != nil || attr.Schema.Union != nil || attr.Schema.Attributes != nil {
-			t.Errorf("duration schema shape fields must be cleared for dynamic degradation, got collection=%v union=%v attrs=%v",
-				attr.Schema.Collection, attr.Schema.Union, attr.Schema.Attributes)
-		}
-		if !attr.Optional || !attr.Computed {
-			t.Errorf("duration must be Optional+Computed after merge, got Optional=%v Computed=%v", attr.Optional, attr.Computed)
-		}
-	}
-	if !found {
-		t.Fatalf("duration attribute missing from merged attributes: %+v", merged)
-	}
-}
-
-// TestEphemeralModel_TypeConflictDegradesToDynamic asserts the N-22 fix: when
-// config and result schemas disagree on an attribute's shape, the merged schema
-// degrades the attribute to DynamicAttribute AND the model field must be
-// types.Dynamic to match — a typed field under a DynamicAttribute fails state
-// decoding at runtime.
-func TestEphemeralModel_TypeConflictDegradesToDynamic(t *testing.T) {
 	er := ir.EphemeralResourceIR{
 		Name:     "temporary_credential",
 		TypeName: "mycloud_temporary_credential",
 		ConfigSchema: ir.ObjectSchemaIR{
 			Attributes: []ir.AttributeIR{
-				{Name: "duration", Optional: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
+				{Name: "duration", Required: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
 			},
 		},
 		ResultSchema: ir.ObjectSchemaIR{
@@ -877,20 +745,28 @@ func TestEphemeralModel_TypeConflictDegradesToDynamic(t *testing.T) {
 		},
 	}
 
-	file := EphemeralFile(er, testClientImport)
+	merged := ephemeralMergedAttributes(er)
+	if len(merged) != 2 || merged[0].Name != "duration" || merged[1].Name != "duration_response" {
+		t.Fatalf("merged attributes = %+v", merged)
+	}
+	if config := merged[0]; !config.Required || config.Computed || config.Schema.Type != ir.TypeInt {
+		t.Errorf("duration = %+v, want the configuration value", config)
+	}
+	if result := merged[1]; result.Required || !result.Computed || result.Schema.Type != ir.TypeString || result.WireName != "duration" {
+		t.Errorf("duration_response = %+v, want the result", result)
+	}
+
 	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
+	if err := EphemeralFile(er, testClientImport).Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
-	got := buf.String()
-
-	// The schema attribute degrades to DynamicAttribute.
-	if !strings.Contains(got, "ephemeralschema.DynamicAttribute") {
-		t.Errorf("conflicting attribute must render as DynamicAttribute\n--- body ---\n%s", got)
-	}
-	// The model field must be types.Dynamic to match.
-	if !strings.Contains(got, "Duration types.Dynamic") {
-		t.Errorf("conflicting attribute model field must be types.Dynamic\n--- body ---\n%s", got)
+	for _, want := range []string{
+		`Duration +types\.Int64 +` + "`" + `tfsdk:"duration" jsondir:"request"` + "`",
+		`DurationResponse +types\.String +` + "`" + `tfsdk:"duration_response" jsonname:"duration" jsondir:"response"` + "`",
+	} {
+		if !regexp.MustCompile(want).MatchString(buf.String()) {
+			t.Errorf("generated file does not match %s:\n%s", want, buf.String())
+		}
 	}
 }
 
@@ -899,19 +775,19 @@ func TestEphemeralModel_TypeConflictDegradesToDynamic(t *testing.T) {
 // resource and attribute names.
 func TestEphemeralAttributeExpr_Panic(t *testing.T) {
 	// An unrepresentable top-level attribute now renders as a DynamicAttribute
-	// instead of panicking (G2).
+	// instead of panicking.
 	attr := ir.AttributeIR{Name: "bad", Schema: ir.SchemaIR{}}
 	if expr := ephemeralAttributeExpr(attr, "badres"); expr == nil {
 		t.Error("ephemeralAttributeExpr returned nil for unsupported schema")
 	}
 }
 
-// TestEphemeralAttributeExprWithPath_Panic verifies that an unsupported nested
-// attribute schema is dropped (returns nil) so the nested map builder skips it,
-// instead of panicking (G2).
+// TestEphemeralAttributeExprWithPath_Panic verifies that an unsupported
+// attribute schema inside a collection is dropped (returns nil) so the nested map builder skips it,
+// instead of panicking.
 func TestEphemeralAttributeExprWithPath_Panic(t *testing.T) {
 	attr := ir.AttributeIR{Name: "nested_bad", Schema: ir.SchemaIR{}}
-	if expr := ephemeralAttributeExprWithPath(attr, "parent", "badres"); expr != nil {
+	if expr := ephemeralAttributeExprWithPath(attr, "parent"+collectionPathSuffix, "badres"); expr != nil {
 		t.Errorf("ephemeralAttributeExprWithPath should return nil for a nested unsupported schema, got %v", expr)
 	}
 }
@@ -1112,7 +988,7 @@ import (
 )
 
 func TestEphemeralResourceSchemaValidation(t *testing.T) {
-	p := New()
+	p := New("test")()
 	pwer, ok := p.(tfframeworkprovider.ProviderWithEphemeralResources)
 	if !ok {
 		t.Fatalf("provider does not implement ephemeral resources")

@@ -11,7 +11,7 @@ import (
 )
 
 // applySecurityToCRUD returns a sample resource whose Create carries the given
-// per-operation security requirements, exercising the §1 per-operation AND/OR
+// per-operation security requirements, exercising the per-operation AND/OR
 // resolution. Read/Update/Delete declare no security (they inherit the global
 // default). The resource stays fully wired because name resolves the /pets
 // create body and {id} resolves via the id-attribute fallback.
@@ -29,8 +29,7 @@ func applySecurityToCRUD(reqs []map[string][]string) ir.ResourceIR {
 // TestPerOpSecurity_ANDResolvesSchemes asserts that an operation declaring
 // exactly one security requirement (an AND set) emits a baked
 // client.WithSchemes(<sorted names>...) request option on the wired create
-// request, so only that requirement's scheme interceptors apply
-// (REMAINING_GAPS §1).
+// request, so only that requirement's scheme interceptors apply.
 func TestPerOpSecurity_ANDResolvesSchemes(t *testing.T) {
 	r := applySecurityToCRUD([]map[string][]string{{
 		"basic":  nil,
@@ -90,29 +89,42 @@ func TestPerOpSecurity_NoSecurityInheritsGlobal(t *testing.T) {
 	}
 }
 
-// TestPerOpSecurity_ORMoreThanOneInheritsGlobal asserts that an operation
-// declaring more than one requirement (OR) is ambiguous for a non-interactive
-// provider and inherits the global default (no WithSchemes); the transformer
-// warns via warnPerOpORSecurity.
-func TestPerOpSecurity_ORMoreThanOneInheritsGlobal(t *testing.T) {
+// TestPerOpSecurity_ORAlternatives asserts that an operation declaring more
+// than one requirement (OR: any one suffices) emits
+// client.WithSecurityAlternatives with one sorted name list per requirement,
+// in spec order, instead of applying every configured scheme.
+func TestPerOpSecurity_ORAlternatives(t *testing.T) {
 	r := applySecurityToCRUD([]map[string][]string{
-		{"apiKey": nil},
-		{"basic": nil},
+		{"bearer": nil},
+		{"apiKey": nil, "appId": nil},
 	})
 	plan := planResourceWiring(r)
 	if !plan.wired {
 		t.Fatalf("plan.wired = false, want true")
 	}
 	if plan.create.securitySchemesSet {
-		t.Fatalf("create.securitySchemesSet = true, want false (OR → inherit global, not select one)")
+		t.Fatalf("create.securitySchemesSet = true, want false (OR uses alternatives)")
+	}
+	want := [][]string{{"bearer"}, {"apiKey", "appId"}}
+	if len(plan.create.securityAlternatives) != len(want) {
+		t.Fatalf("securityAlternatives = %v, want %v", plan.create.securityAlternatives, want)
+	}
+	for i := range want {
+		if !equalStringSlices(plan.create.securityAlternatives[i], want[i]) {
+			t.Fatalf("securityAlternatives = %v, want %v", plan.create.securityAlternatives, want)
+		}
 	}
 	files := ResourceFiles([]ir.ResourceIR{r}, testClientImport)
 	var buf bytes.Buffer
 	if err := files[0].Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
-	if strings.Contains(buf.String(), "WithSchemes") {
-		t.Errorf("OR create body must not emit WithSchemes (ambiguous)\n--- body ---\n%s", buf.String())
+	got := buf.String()
+	if !strings.Contains(got, `client.WithSecurityAlternatives([]string{"bearer"}, []string{"apiKey", "appId"})`) {
+		t.Errorf("OR create body missing WithSecurityAlternatives\n--- body ---\n%s", got)
+	}
+	if strings.Contains(got, "WithSchemes") {
+		t.Errorf("OR create body must not emit WithSchemes\n--- body ---\n%s", got)
 	}
 }
 
@@ -151,7 +163,9 @@ func TestPerOpSecurity_Compiles(t *testing.T) {
 		t.Skip("skipping network-bound compile test in -short mode")
 	}
 	p := sampleProviderWithResourceIR()
-	p.Resources = []ir.ResourceIR{applySecurityToCRUD([]map[string][]string{{"apiKey": nil, "basic": nil}})}
+	r := applySecurityToCRUD([]map[string][]string{{"apiKey": nil, "basic": nil}})
+	r.CRUDMapping.Read.SecurityRequirements = []map[string][]string{{"apiKey": nil}, {"basic": nil}}
+	p.Resources = []ir.ResourceIR{r}
 	tmp := generateResourceModule(t, p)
 
 	ctx, cancel := contextWithTimeout(t, 5*time.Minute)

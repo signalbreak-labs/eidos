@@ -1,18 +1,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
-	"github.com/signalbreak-labs/eidos/pkg/api"
 	"github.com/signalbreak-labs/eidos/pkg/config"
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/parser"
-	"github.com/signalbreak-labs/eidos/pkg/specsource"
+	"github.com/signalbreak-labs/eidos/pkg/pipeline"
 )
 
 type generateConfigFlags struct {
@@ -33,6 +32,7 @@ func newGenerateConfigCmd() *cobra.Command {
 		Long: `Produces a starter generator.yaml configuration file from the supplied
 OpenAPI spec path. The emitted file is a scaffold that can be edited to add
 custom overrides and rename resources before running eidos generate.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return recoverCommand(cmd, func() error { return runGenerateConfig(cmd, flags) })
 		},
@@ -40,7 +40,7 @@ custom overrides and rename resources before running eidos generate.`,
 
 	cmd.Flags().StringVar(&flags.spec, "spec", "", "Path to OpenAPI spec file (JSON or YAML), or an http(s) URL to fetch (required)")
 	cmd.Flags().StringVar(&flags.output, "output", "generator.yaml", "Path to write the starter generator.yaml")
-	cmd.Flags().StringVar(&flags.providerName, "provider-name", "generated", "Provider name to use in the generated config")
+	cmd.Flags().StringVar(&flags.providerName, "provider-name", "", "Provider name to use in the generated config (defaults to the spec title)")
 	cmd.Flags().BoolVar(&flags.force, "force", false, "Overwrite an existing output file")
 	cmd.Flags().BoolVar(&flags.noUsePutAsCreate, "no-use-put-as-create", false,
 		"Emit use_put_as_create: false (kill-switch). By default the generated config records use_put_as_create: true, so an instance-path PUT with no collection POST is used as the Create (upsert).")
@@ -52,16 +52,9 @@ custom overrides and rename resources before running eidos generate.`,
 }
 
 func runGenerateConfig(cmd *cobra.Command, flags *generateConfigFlags) error {
-	specBytes, _, err := loadSpecBytes(cmd.Context(), flags.spec, flags.remote.options(nil))
+	spec, err := loadSpecInput(cmd.Context(), flags.spec, flags.remote.options(nil), cmd.ErrOrStderr())
 	if err != nil {
 		return err
-	}
-
-	// The spec path written into the starter config is the absolute local path
-	// for a file spec, or the URL itself for a remote spec.
-	specDisplay := flags.spec
-	if localPath, ok := specsource.LocalPath(flags.spec); ok {
-		specDisplay = localPath
 	}
 
 	output := flags.output
@@ -73,48 +66,66 @@ func runGenerateConfig(cmd *cobra.Command, flags *generateConfigFlags) error {
 		return fmt.Errorf("failed to resolve output path: %w", err)
 	}
 
-	// PUT-as-create is default-on; --no-use-put-as-create records the kill-switch
-	// in the generated config and builds the IR with PUT-as-create disabled so the
-	// emitted overrides stay consistent with the toggle.
-	usePutAsCreate := !flags.noUsePutAsCreate
+	return writeStarterConfig(cmd, spec, starterConfigOptions{
+		outputPath:    absOutput,
+		providerName:  flags.providerName,
+		force:         flags.force,
+		noPutAsCreate: flags.noUsePutAsCreate,
+	})
+}
 
-	convertDiags, err := writeStarterConfigFromSpec(specBytes, specDisplay, absOutput, strings.TrimSpace(flags.providerName), flags.force, usePutAsCreate)
-	// Print diagnostics before the error check: when the write is refused on
-	// error-severity diagnostics, the reason must be visible even though err is
-	// returned (N-57).
-	for _, d := range convertDiags {
+// starterConfigOptions holds what the two commands that write a starter config
+// (generate-config and generate --generate-config) can set.
+type starterConfigOptions struct {
+	// outputPath is the absolute path of the file to write.
+	outputPath string
+	// providerName overrides the name derived from the spec title.
+	providerName string
+	force        bool
+	// noPutAsCreate builds the config with PUT-as-create inference off and
+	// records that in it (the kill-switch). Inference is on by default.
+	noPutAsCreate bool
+}
+
+// writeStarterConfig writes a starter config for spec and prints its
+// diagnostics and the next step. Diagnostics are printed even when the write is
+// refused, since they are the reason.
+func writeStarterConfig(cmd *cobra.Command, spec specInput, opts starterConfigOptions) error {
+	diags, err := writeStarterConfigFile(cmd.Context(), spec, opts)
+	for _, d := range diags {
 		printDiagnostic(cmd.ErrOrStderr(), d)
 	}
 	if err != nil {
 		return err
 	}
-
-	return writeStarterConfigHint(cmd.OutOrStdout(), absOutput, specDisplay)
+	return writeStarterConfigHint(cmd.OutOrStdout(), opts.outputPath, spec.name)
 }
 
-func writeStarterConfigFromSpec(specData []byte, specPath, absOutput, providerName string, force, usePutAsCreate bool) (diagnostics.Diagnostics, error) {
-	cfg, version, convertDiags, err := api.GenerateStarterConfigWithName(specData, specPath, providerName, usePutAsCreate)
+func writeStarterConfigFile(ctx context.Context, spec specInput, opts starterConfigOptions) (diagnostics.Diagnostics, error) {
+	cfg, version, convertDiags, err := pipeline.GenerateStarterConfig(ctx, spec.source(), pipeline.StarterOptions{
+		ProviderName:       opts.providerName,
+		DisablePutAsCreate: opts.noPutAsCreate,
+	})
 	if err != nil {
 		return convertDiags, fmt.Errorf("failed to generate starter config: %w", err)
 	}
 	// A starter config is never written from a spec that carries error-severity
 	// diagnostics (duplicate operationIds, unsupported constructs): the emitted
 	// file would be a partial-validity scaffold that misrepresents the IR. This
-	// mirrors the MCP generate-config tool, which gates on resp.Valid (N-57);
-	// callers print convertDiags before returning so the reason stays visible.
+	// mirrors the MCP generate-config tool.
 	if convertDiags.HasErrors() {
 		return convertDiags, fmt.Errorf("refusing to write starter config: spec has error-severity diagnostics")
 	}
 
 	cfg.Spec = config.SpecConfig{
-		Path:   specPath,
+		Path:   spec.recordedPath(opts.outputPath),
 		Format: formatFromVersion(version),
 	}
 
 	// Surface config validation warnings (both-schema-and-operation set, env-var
 	// collisions) as diagnostics. cfg.Warnings carries yaml:"-" json:"-" so the
 	// generated file cannot hold them; without this they would be written by
-	// config.Validate and immediately lost (M-16).
+	// config.Validate and immediately lost.
 	for _, w := range cfg.Warnings {
 		convertDiags = append(convertDiags, diagnostics.Diagnostic{
 			Severity: diagnostics.Warning,
@@ -127,7 +138,7 @@ func writeStarterConfigFromSpec(specData []byte, specPath, absOutput, providerNa
 		return convertDiags, fmt.Errorf("failed to marshal starter config: %w", err)
 	}
 
-	if err := config.WriteStarterGeneratorConfigBytes(absOutput, data, force); err != nil {
+	if err := config.WriteStarterGeneratorConfigBytes(opts.outputPath, data, opts.force); err != nil {
 		return convertDiags, err
 	}
 	return convertDiags, nil

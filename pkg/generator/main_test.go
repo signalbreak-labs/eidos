@@ -40,20 +40,13 @@ func TestMainGoFile_Render(t *testing.T) {
 		"\"fmt\"",
 		"\"log\"",
 		"\"github.com/hashicorp/terraform-plugin-framework/providerserver\"",
-		"\"github.com/hashicorp/terraform-plugin-go/tfprotov5/tf5server\"",
 		"\"github.com/acme/terraform-provider-mycloud/internal/provider\"",
 		"flag.BoolVar(&debug, \"debug\"",
-		"flag.IntVar(&protocolVersion, \"protocol-version\"",
 		"flag.BoolVar(&printVersion, \"version\"",
 		"address := \"registry.terraform.io/acme/mycloud\"",
-		"if protocolVersion == 5",
-		"tf5server.Serve(",
-		"providerserver.NewProtocol5(provider.New())",
-		"providerserver.Serve(context.Background(), provider.New, opts)",
+		"providerserver.Serve(context.Background(), provider.New(version), opts)",
 		"Address: address",
 		"Debug: debug",
-		"warning: unsupported --protocol-version",
-		"log.Printf(",
 	}
 
 	for _, want := range wantSubstrings {

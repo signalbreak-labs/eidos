@@ -1,0 +1,70 @@
+# complex-polymorphism-api Terraform Provider
+
+A Terraform provider that [eidos](https://github.com/signalbreak-labs/eidos) generated from an API description.
+
+Reference spec exercising oneOf, anyOf, allOf, discriminator, readOnly, writeOnly, and nullable schemas.
+
+## Requirements
+
+- [Terraform](https://www.terraform.io/downloads.html) >= 1.14
+- [Go](https://golang.org/doc/install) >= 1.26.0
+
+## Using the provider
+
+Its source address is `registry.terraform.io/complex-polymorphism-api/complex-polymorphism-api`.
+
+```terraform
+terraform {
+  required_providers {
+    complex-polymorphism-api = {
+      source = "complex-polymorphism-api/complex-polymorphism-api"
+    }
+  }
+}
+
+provider "complex-polymorphism-api" {
+  client_id     = "example"
+  client_secret = "example"
+  scopes        = "example"
+  token_url     = "example"
+}
+```
+
+### Configuration
+
+These arguments configure the API and the credentials for it:
+
+* `endpoint` (String, optional) - Overrides the default API base URL derived from the OpenAPI servers. Useful for directing the provider at a test or mock server.
+* `client_id` (String, optional) - Client ID for OAuth2 client credentials authentication.
+* `client_secret` (String, optional, sensitive) - Client secret for OAuth2 client credentials authentication.
+* `scopes` (String, optional) - Space-separated OAuth2 scopes. Available scopes: read, write.
+* `token_url` (String, optional) - Token URL for OAuth2 client credentials authentication.
+
+
+## Development
+
+Build and install the provider locally:
+
+```shell
+make install
+```
+
+To test the provider without publishing it, add a `dev_overrides` block to `~/.terraformrc`:
+
+```hcl
+provider_installation {
+  dev_overrides {
+    "registry.terraform.io/complex-polymorphism-api/complex-polymorphism-api" = "<path to go bin directory>"
+  }
+  direct {}
+}
+```
+
+## Registry
+
+This provider is prepared for publication to the Terraform Registry. The source
+address `registry.terraform.io/complex-polymorphism-api/complex-polymorphism-api` can be used once the provider is
+published by the operator. The generated release workflow and
+`.goreleaser.yml` produce Terraform Registry-compatible artifacts,
+but the repository itself does **not** automatically submit or list the provider
+on registry.terraform.io. Registry publishing is left to the operator.

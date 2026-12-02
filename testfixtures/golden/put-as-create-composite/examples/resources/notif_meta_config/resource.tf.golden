@@ -1,0 +1,5 @@
+resource "composite-upsert-api_notif_meta_config" "example" {
+  enabled    = true
+  notif_type = "example"
+  task_id    = "example"
+}

@@ -8,7 +8,6 @@ package parser
 
 import (
 	"encoding/json"
-	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 )
@@ -39,7 +38,7 @@ type Spec struct {
 	ExternalDocs      *ExternalDocs         `json:"externalDocs,omitempty"`
 	SourceLocation    SourceLocation        `json:"sourceLocation,omitempty"`
 	Extensions        map[string]any        `json:"-"`
-	localRefs         *localRefResolver
+	refs              *refResolver
 }
 
 // Info corresponds to the OpenAPI info object.
@@ -109,6 +108,33 @@ type PathItem struct {
 	Parameters     []Parameter    `json:"parameters,omitempty"`
 	SourceLocation SourceLocation `json:"sourceLocation,omitempty"`
 	Extensions     map[string]any `json:"-"`
+
+	// v2Parameters is the Swagger 2.0 parameter list as written, including the
+	// body and formData parameters that Parameters leaves out.
+	v2Parameters []Parameter
+}
+
+// operationSlot is one HTTP method of a path item.
+type operationSlot struct {
+	method string
+	op     **Operation
+}
+
+// operationSlots returns the path item's methods in a fixed order.
+func (s *PathItem) operationSlots() []operationSlot {
+	if s == nil {
+		return nil
+	}
+	return []operationSlot{
+		{"get", &s.Get},
+		{"put", &s.Put},
+		{"post", &s.Post},
+		{"delete", &s.Delete},
+		{"options", &s.Options},
+		{"head", &s.Head},
+		{"patch", &s.Patch},
+		{"trace", &s.Trace},
+	}
 }
 
 // Operation corresponds to the OpenAPI operation object.
@@ -128,11 +154,24 @@ type Operation struct {
 	// Schemes holds a Swagger 2.0 operation-level transport-scheme override
 	// (e.g. ["https"]). OpenAPI 3.x has no operation-level schemes; the field is
 	// only populated by the v2 parser. The pipeline does not honor per-operation
-	// scheme overrides, so a non-empty value that differs from the document
-	// schemes is surfaced as a warning at parse time (N-9).
+	// scheme overrides, so operations that do not support the scheme of the
+	// generated base URL are surfaced as a warning at parse time.
 	Schemes        []string       `json:"schemes,omitempty"`
 	SourceLocation SourceLocation `json:"sourceLocation,omitempty"`
 	Extensions     map[string]any `json:"-"`
+
+	// v2 holds what building a Swagger 2.0 request body needs.
+	v2 *v2Operation
+}
+
+// v2Operation is the part of a Swagger 2.0 operation that has no counterpart in
+// the shared model.
+type v2Operation struct {
+	// parameters is the parameter list as written, including the body and
+	// formData parameters that Operation.Parameters leaves out.
+	parameters []Parameter
+	// consumes is the effective list of request media types.
+	consumes []string
 }
 
 // Parameter corresponds to the OpenAPI parameter object.
@@ -148,12 +187,72 @@ type Parameter struct {
 	Schema          *Schema               `json:"schema,omitempty"`
 	Content         map[string]*MediaType `json:"content,omitempty"`
 	Style           string                `json:"style,omitempty"`
-	Explode         bool                  `json:"explode,omitempty"`
-	AllowReserved   bool                  `json:"allowReserved,omitempty"`
-	Example         any                   `json:"example,omitempty"`
-	Examples        map[string]*Example   `json:"examples,omitempty"`
-	SourceLocation  SourceLocation        `json:"sourceLocation,omitempty"`
-	Extensions      map[string]any        `json:"-"`
+	// Explode is nil when the spec does not say; the default depends on Style.
+	Explode        *bool               `json:"explode,omitempty"`
+	AllowReserved  bool                `json:"allowReserved,omitempty"`
+	Example        any                 `json:"example,omitempty"`
+	Examples       map[string]*Example `json:"examples,omitempty"`
+	SourceLocation SourceLocation      `json:"sourceLocation,omitempty"`
+	Extensions     map[string]any      `json:"-"`
+}
+
+// Serialization styles the Swagger 2.0 converter uses for the collectionFormat
+// values that OpenAPI 3.x spells differently or does not have.
+const (
+	styleSpace = "space" // ssv; spaceDelimited in 3.x
+	stylePipe  = "pipe"  // pipes; pipeDelimited in 3.x
+	styleTab   = "tab"   // tsv; not in 3.x
+)
+
+// QueryArraySeparator returns what separates the elements of an array in the
+// query string under the given serialization. An empty separator means that the
+// parameter is repeated for each element. ok is false for a style that does not
+// define how arrays are written.
+func QueryArraySeparator(style string, explode *bool) (separator string, ok bool) {
+	switch style {
+	case "", "form":
+		// form explodes unless told otherwise; the other styles do not.
+		if explode != nil && !*explode {
+			return ",", true
+		}
+		return "", true
+	case "spaceDelimited", styleSpace:
+		separator = " "
+	case "pipeDelimited", stylePipe:
+		separator = "|"
+	case styleTab:
+		separator = "\t"
+	default:
+		return "", false
+	}
+	if explode != nil && *explode {
+		separator = ""
+	}
+	return separator, true
+}
+
+// QueryObjectStyle returns how an object query parameter is sent: "deepObject"
+// (name[key]=value), "form" (key=value), or "" when its style and explode
+// describe something else, where the whole object is one value.
+func QueryObjectStyle(style string, explode *bool) string {
+	switch {
+	case style == "deepObject":
+		return style
+	case (style == "" || style == "form") && (explode == nil || *explode):
+		return "form"
+	}
+	return ""
+}
+
+// PathParameterPrefix returns what a path parameter's value is preceded by.
+func PathParameterPrefix(name, style string) string {
+	switch style {
+	case "matrix":
+		return ";" + name + "="
+	case "label":
+		return "."
+	}
+	return ""
 }
 
 // RequestBody corresponds to the OpenAPI request body object.
@@ -244,97 +343,9 @@ type Link struct {
 // OpenAPI represents a callback as a map keyed by runtime expressions
 // (for example `{$request.body#/callbackUrl}`), where each value is a
 // PathItem, or as a Reference Object `{"$ref": "..."}` pointing to a
-// reusable callback in components. To preserve the OpenAPI shape during
-// JSON round-trips, Callback is modeled as a map type rather than a
-// struct. A `$ref` callback is encoded with the literal key "$ref" and
-// a custom MarshalJSON produces the spec-correct flat `{"$ref":"..."}`
-// shape when the map contains only a reference PathItem.
-//
-// Use IsRef to test whether a Callback represents a reference object
-// without checking the internal "$ref" key convention directly.
+// reusable callback in components. A reference has the single key "$ref",
+// with a PathItem that carries only its Ref.
 type Callback map[string]*PathItem
-
-// MarshalJSON serializes a Callback. When the callback represents a
-// reference object (a single "$ref" key whose PathItem carries only a Ref
-// value plus optional source-location metadata), it emits the flat
-// OpenAPI Reference Object shape `{"$ref": "..."}`. Otherwise it emits
-// the normal runtime-expression-keyed map.
-//
-// Note: OpenAPI defines a callback as either a Reference Object or a
-// runtime-expression-keyed map, never a mix. If a callback contains both a
-// "$ref" key and runtime-expression keys, the fallback below marshals the
-// full map, which is not valid OpenAPI output. Callers should avoid producing
-// such mixed callbacks.
-func (cb Callback) MarshalJSON() ([]byte, error) {
-	if len(cb) == 1 {
-		if item, ok := cb["$ref"]; ok && pathItemIsRefOnly(item) {
-			return json.Marshal(map[string]string{"$ref": item.Ref})
-		}
-	}
-	return json.Marshal(map[string]*PathItem(cb))
-}
-
-// UnmarshalJSON deserializes a Callback. If the JSON object is a flat
-// Reference Object `{"$ref": "..."}`, it is represented internally as
-// the map entry `{"$ref": &PathItem{Ref: "..."}}` so that the model
-// round-trips without data loss. Otherwise the object is unmarshaled as
-// a runtime-expression-keyed PathItem map.
-// UnmarshalJSON implements json.Unmarshaler.
-func (cb *Callback) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	if len(raw) == 1 {
-		if refRaw, ok := raw["$ref"]; ok {
-			var ref string
-			if err := json.Unmarshal(refRaw, &ref); err == nil && ref != "" {
-				*cb = Callback{"$ref": &PathItem{Ref: ref}}
-				return nil
-			}
-		}
-	}
-	var m map[string]*PathItem
-	if err := json.Unmarshal(data, &m); err != nil {
-		return err
-	}
-	*cb = Callback(m)
-	return nil
-}
-
-// IsRef reports whether the callback represents a flat Reference Object
-// `{"$ref": "..."}` and returns the reference value. Consumers should use
-// this helper rather than testing for the literal "$ref" key directly.
-func (cb Callback) IsRef() (string, bool) {
-	if len(cb) != 1 {
-		return "", false
-	}
-	item, ok := cb["$ref"]
-	if !ok || !pathItemIsRefOnly(item) {
-		return "", false
-	}
-	return item.Ref, true
-}
-
-// pathItemIsRefOnly reports whether pi carries only a Ref value (and
-// optional source-location metadata). It is used when deciding whether a
-// Callback can be serialized as the flat OpenAPI Reference Object shape.
-//
-// Maintenance note: This function must be updated whenever a new field is
-// added to PathItem. It returns true only when every non-Ref field is empty,
-// so any new field not included here could allow a non-flat $ref serialization.
-// The current fields mirror the OpenAPI Path Item Object specification across
-// OpenAPI 2.0, 3.0.x, and 3.1.x.
-func pathItemIsRefOnly(pi *PathItem) bool {
-	if pi == nil || pi.Ref == "" {
-		return false
-	}
-	return pi.Summary == "" &&
-		pi.Description == "" &&
-		pi.Get == nil && pi.Put == nil && pi.Post == nil && pi.Delete == nil &&
-		pi.Options == nil && pi.Head == nil && pi.Patch == nil && pi.Trace == nil &&
-		len(pi.Servers) == 0 && len(pi.Parameters) == 0
-}
 
 // Components corresponds to the OpenAPI components object.
 type Components struct {
@@ -347,6 +358,7 @@ type Components struct {
 	SecuritySchemes map[string]*SecurityScheme `json:"securitySchemes,omitempty"`
 	Links           map[string]*Link           `json:"links,omitempty"`
 	Callbacks       map[string]Callback        `json:"callbacks,omitempty"`
+	PathItems       map[string]*PathItem       `json:"pathItems,omitempty"`
 	SourceLocation  SourceLocation             `json:"sourceLocation,omitempty"`
 	Extensions      map[string]any             `json:"-"`
 }
@@ -392,70 +404,10 @@ type OAuthFlow struct {
 //
 // Use the Requirements field to access security scheme names and their
 // required scopes; the struct wrapper carries SourceLocation for diagnostics.
-// SourceLocation is a model-internal field and is not part of the OpenAPI spec;
-// it is preserved during JSON round-trips used by this package but should be
-// ignored by standard OpenAPI consumers.
+// SourceLocation is a model-internal field and is not part of the OpenAPI spec.
 type SecurityRequirement struct {
 	Requirements   map[string][]string `json:"-"`
 	SourceLocation SourceLocation      `json:"sourceLocation,omitempty"`
-}
-
-// MarshalJSON flattens the security requirement map so that the JSON shape
-// matches the OpenAPI spec (a plain object whose keys are security scheme
-// names and whose values are string arrays). SourceLocation is emitted as an
-// additional field when present.
-//
-// Note: when Requirements is empty but SourceLocation is non-zero, the output
-// is a JSON object containing only sourceLocation. This preserves internal
-// metadata but is not a shape a standard OpenAPI consumer would produce. Empty
-// security requirements are unusual; callers that need strict spec output can
-// omit the SourceLocation field before serialization.
-func (sr SecurityRequirement) MarshalJSON() ([]byte, error) {
-	type Alias SecurityRequirement
-	b, err := json.Marshal((*Alias)(&sr))
-	if err != nil {
-		return nil, err
-	}
-	if len(sr.Requirements) == 0 {
-		return b, nil
-	}
-	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-	for k, v := range sr.Requirements {
-		m[k] = v
-	}
-	return json.Marshal(m)
-}
-
-// UnmarshalJSON parses a security requirement object. All keys other than
-// sourceLocation are treated as security scheme names and collected into
-// Requirements.
-// UnmarshalJSON implements json.Unmarshaler.
-func (sr *SecurityRequirement) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	reqs := make(map[string][]string, len(raw))
-	for k, v := range raw {
-		if k == "sourceLocation" {
-			continue
-		}
-		var scopes []string
-		if err := json.Unmarshal(v, &scopes); err != nil {
-			return err
-		}
-		reqs[k] = scopes
-	}
-	sr.Requirements = reqs
-	if locRaw, ok := raw["sourceLocation"]; ok {
-		if err := json.Unmarshal(locRaw, &sr.SourceLocation); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Tag corresponds to the OpenAPI tag object.
@@ -486,11 +438,16 @@ type Schema struct {
 	Default     any    `json:"default,omitempty"`
 	// Numeric and size constraints are pointers so a declared bound of 0 is
 	// distinct from an absent one: `minimum: 0` genuinely forbids negative
-	// values and must survive the trip to the generated validators (G39).
-	MultipleOf            *float64            `json:"multipleOf,omitempty"`
-	Maximum               *float64            `json:"maximum,omitempty"`
+	// values and must survive the trip to the generated validators.
+	//
+	// Numeric constraints are the literals of the document, because a float64
+	// cannot represent common bounds such as 9223372036854775807. They are
+	// always valid JSON numbers; see NumberInt64. ExclusiveMaximum and
+	// ExclusiveMinimum are a bool, a json.Number, or nil if absent.
+	MultipleOf            *json.Number        `json:"multipleOf,omitempty"`
+	Maximum               *json.Number        `json:"maximum,omitempty"`
 	ExclusiveMaximum      any                 `json:"exclusiveMaximum,omitempty"`
-	Minimum               *float64            `json:"minimum,omitempty"`
+	Minimum               *json.Number        `json:"minimum,omitempty"`
 	ExclusiveMinimum      any                 `json:"exclusiveMinimum,omitempty"`
 	MaxLength             *int                `json:"maxLength,omitempty"`
 	MinLength             *int                `json:"minLength,omitempty"`
@@ -498,8 +455,8 @@ type Schema struct {
 	MaxItems              *int                `json:"maxItems,omitempty"`
 	MinItems              *int                `json:"minItems,omitempty"`
 	UniqueItems           bool                `json:"uniqueItems,omitempty"`
-	MaxProperties         int                 `json:"maxProperties,omitempty"`
-	MinProperties         int                 `json:"minProperties,omitempty"`
+	MaxProperties         *int                `json:"maxProperties,omitempty"`
+	MinProperties         *int                `json:"minProperties,omitempty"`
 	Required              []string            `json:"required,omitempty"`
 	Enum                  []any               `json:"enum,omitempty"`
 	AllOf                 []*Schema           `json:"allOf,omitempty"`
@@ -514,8 +471,8 @@ type Schema struct {
 	Items                 any                 `json:"items,omitempty"`
 	PrefixItems           []*Schema           `json:"prefixItems,omitempty"`
 	Contains              *Schema             `json:"contains,omitempty"`
-	MinContains           int                 `json:"minContains,omitempty"`
-	MaxContains           int                 `json:"maxContains,omitempty"`
+	MinContains           *int                `json:"minContains,omitempty"`
+	MaxContains           *int                `json:"maxContains,omitempty"`
 	UnevaluatedItems      *Schema             `json:"unevaluatedItems,omitempty"`
 	UnevaluatedProperties *Schema             `json:"unevaluatedProperties,omitempty"`
 	DependentSchemas      map[string]*Schema  `json:"dependentSchemas,omitempty"`
@@ -532,7 +489,7 @@ type Schema struct {
 	// ExamplesArray holds the OpenAPI 3.1 / JSON Schema 2020-12 form of the
 	// schema-level "examples" keyword: an array of raw values. The 3.0 form is a
 	// map of Example objects (Examples); the two forms are mutually exclusive per
-	// version, and both are preserved so a valid 3.1 spec is not dropped (L-1).
+	// version, and both are preserved so a valid 3.1 spec is not dropped.
 	ExamplesArray    []any         `json:"examplesArray,omitempty"`
 	XML              *XML          `json:"xml,omitempty"`
 	ExternalDocs     *ExternalDocs `json:"externalDocs,omitempty"`
@@ -566,583 +523,4 @@ type XML struct {
 	Wrapped        bool           `json:"wrapped,omitempty"`
 	SourceLocation SourceLocation `json:"sourceLocation,omitempty"`
 	Extensions     map[string]any `json:"-"`
-}
-
-// marshalWithExtensions marshals v and then flattens any extension keys on
-// top of the resulting JSON object. This lets structs with an Extensions
-// field preserve `x-*` vendor extensions during JSON round-trips.
-func marshalWithExtensions(v any, extensions map[string]any) ([]byte, error) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	if len(extensions) == 0 {
-		return b, nil
-	}
-	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-	for k, v := range extensions {
-		m[k] = v
-	}
-	return json.Marshal(m)
-}
-
-// unmarshalExtensions extracts any `x-*` keys from data into the Extensions
-// map. It is intended to be called from custom UnmarshalJSON implementations
-// after the known fields have already been parsed. The pointer parameter lets
-// callers conditionally populate the field only when extensions exist.
-//
-//nolint:gocritic // pointer-to-map parameter is an intentional API used by all UnmarshalJSON helpers
-func unmarshalExtensions(data []byte, extensions *map[string]any) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	ext := make(map[string]any)
-	for k, v := range raw {
-		if strings.HasPrefix(k, "x-") {
-			var val any
-			if err := json.Unmarshal(v, &val); err != nil {
-				return err
-			}
-			ext[k] = val
-		}
-	}
-	if len(ext) > 0 {
-		*extensions = ext
-	}
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Spec) MarshalJSON() ([]byte, error) {
-	type Alias Spec
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Spec) UnmarshalJSON(data []byte) error {
-	type Alias Spec
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Spec(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Info) MarshalJSON() ([]byte, error) {
-	type Alias Info
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Info) UnmarshalJSON(data []byte) error {
-	type Alias Info
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Info(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Contact) MarshalJSON() ([]byte, error) {
-	type Alias Contact
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Contact) UnmarshalJSON(data []byte) error {
-	type Alias Contact
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Contact(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *License) MarshalJSON() ([]byte, error) {
-	type Alias License
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *License) UnmarshalJSON(data []byte) error {
-	type Alias License
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = License(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Server) MarshalJSON() ([]byte, error) {
-	type Alias Server
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Server) UnmarshalJSON(data []byte) error {
-	type Alias Server
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Server(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *ServerVariable) MarshalJSON() ([]byte, error) {
-	type Alias ServerVariable
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *ServerVariable) UnmarshalJSON(data []byte) error {
-	type Alias ServerVariable
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = ServerVariable(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *PathItem) MarshalJSON() ([]byte, error) {
-	type Alias PathItem
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *PathItem) UnmarshalJSON(data []byte) error {
-	type Alias PathItem
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = PathItem(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Operation) MarshalJSON() ([]byte, error) {
-	type Alias Operation
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Operation) UnmarshalJSON(data []byte) error {
-	type Alias Operation
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Operation(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Parameter) MarshalJSON() ([]byte, error) {
-	type Alias Parameter
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Parameter) UnmarshalJSON(data []byte) error {
-	type Alias Parameter
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Parameter(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *RequestBody) MarshalJSON() ([]byte, error) {
-	type Alias RequestBody
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *RequestBody) UnmarshalJSON(data []byte) error {
-	type Alias RequestBody
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = RequestBody(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *MediaType) MarshalJSON() ([]byte, error) {
-	type Alias MediaType
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *MediaType) UnmarshalJSON(data []byte) error {
-	type Alias MediaType
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = MediaType(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Encoding) MarshalJSON() ([]byte, error) {
-	type Alias Encoding
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Encoding) UnmarshalJSON(data []byte) error {
-	type Alias Encoding
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Encoding(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Response) MarshalJSON() ([]byte, error) {
-	type Alias Response
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Response) UnmarshalJSON(data []byte) error {
-	type Alias Response
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Response(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Header) MarshalJSON() ([]byte, error) {
-	type Alias Header
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Header) UnmarshalJSON(data []byte) error {
-	type Alias Header
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Header(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Example) MarshalJSON() ([]byte, error) {
-	type Alias Example
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Example) UnmarshalJSON(data []byte) error {
-	type Alias Example
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Example(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Link) MarshalJSON() ([]byte, error) {
-	type Alias Link
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Link) UnmarshalJSON(data []byte) error {
-	type Alias Link
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Link(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Components) MarshalJSON() ([]byte, error) {
-	type Alias Components
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Components) UnmarshalJSON(data []byte) error {
-	type Alias Components
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Components(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *SecurityScheme) MarshalJSON() ([]byte, error) {
-	type Alias SecurityScheme
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *SecurityScheme) UnmarshalJSON(data []byte) error {
-	type Alias SecurityScheme
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = SecurityScheme(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *OAuthFlows) MarshalJSON() ([]byte, error) {
-	type Alias OAuthFlows
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *OAuthFlows) UnmarshalJSON(data []byte) error {
-	type Alias OAuthFlows
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = OAuthFlows(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *OAuthFlow) MarshalJSON() ([]byte, error) {
-	type Alias OAuthFlow
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *OAuthFlow) UnmarshalJSON(data []byte) error {
-	type Alias OAuthFlow
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = OAuthFlow(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Tag) MarshalJSON() ([]byte, error) {
-	type Alias Tag
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Tag) UnmarshalJSON(data []byte) error {
-	type Alias Tag
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Tag(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *ExternalDocs) MarshalJSON() ([]byte, error) {
-	type Alias ExternalDocs
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *ExternalDocs) UnmarshalJSON(data []byte) error {
-	type Alias ExternalDocs
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = ExternalDocs(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Schema) MarshalJSON() ([]byte, error) {
-	type Alias Schema
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Schema) UnmarshalJSON(data []byte) error {
-	type Alias Schema
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	// Items and AdditionalProperties are typed as `any` so they can hold both
-	// boolean values (e.g. OpenAPI 3.1's "items: false" or
-	// "additionalProperties: false") and nested schemas. When unmarshaled into
-	// an empty interface, a schema object becomes a map[string]any, which would
-	// break round-trip value equality. Coerce both back to *Schema so that
-	// Schema's own UnmarshalJSON (including extension handling) is applied.
-	// The same coercion is applied to both fields to keep their round-trip
-	// behavior symmetric (L-84: previously only Items was coerced, so a
-	// schema-valued AdditionalProperties came back as map[string]any).
-	aux.Items = coerceAnySchema(aux.Items)
-	aux.AdditionalProperties = coerceAnySchema(aux.AdditionalProperties)
-	*s = Schema(aux)
-	return nil
-}
-
-// coerceAnySchema converts a schema object that was unmarshaled into a plain
-// map[string]any (because the field is typed `any` to also allow boolean
-// values) back into a *Schema, restoring value equality after a round-trip.
-// It is a no-op for non-mapping values (booleans, nil, already-*Schema).
-func coerceAnySchema(v any) any {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return v
-	}
-	b, err := json.Marshal(m)
-	if err != nil {
-		return v
-	}
-	var s Schema
-	if err := json.Unmarshal(b, &s); err != nil {
-		return v
-	}
-	return &s
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *Discriminator) MarshalJSON() ([]byte, error) {
-	type Alias Discriminator
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *Discriminator) UnmarshalJSON(data []byte) error {
-	type Alias Discriminator
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = Discriminator(aux)
-	return nil
-}
-
-// MarshalJSON implements json.Marshaler.
-func (s *XML) MarshalJSON() ([]byte, error) {
-	type Alias XML
-	return marshalWithExtensions((*Alias)(s), s.Extensions)
-}
-
-// UnmarshalJSON implements json.Unmarshaler.
-func (s *XML) UnmarshalJSON(data []byte) error {
-	type Alias XML
-	var aux Alias
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if err := unmarshalExtensions(data, &aux.Extensions); err != nil {
-		return err
-	}
-	*s = XML(aux)
-	return nil
 }

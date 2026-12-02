@@ -17,7 +17,7 @@ overwrite existing files unless `--force` is supplied).
 ## Hard rules
 
 - **Never run `go mod tidy` without reviewing the `toolchain` line.** `go.mod`
-  pins `go 1.26.0` + `toolchain go1.26.10`; CI resolves the toolchain from it.
+  pins `go 1.26.0` + `toolchain go1.26.11`; CI resolves the toolchain from it.
   Do not change the `toolchain` line unless you intend to change the CI toolchain.
 - **Generation must stay deterministic.** Identical spec + config must produce
   byte-identical output: no timestamps, random IDs, or nondeterministic
@@ -25,13 +25,15 @@ overwrite existing files unless `--force` is supplied).
 - **Fail loud, never silently.** Unsupported or ambiguous OpenAPI constructs must
   emit a diagnostic via `pkg/diagnostics`, never be dropped silently.
 - **Generated bodies must be honest.** Resource CRUD bodies with a complete
-  create/read/delete mapping are wired to the generated API client and make
-  real HTTP calls. Bodies not yet wired (data sources, actions, ephemeral
-  resources, list resources, functions, and resources with incomplete
-  mappings) emit a clear runtime diagnostic
-  (`resp.Diagnostics.AddError`/`AddWarning`) and carry the "is not wired to a
-  remote API endpoint" scaffold marker — never an unconditional `TODO` stub,
-  `panic`, or `NewFuncError("not implemented")`.
+  create/read/delete mapping, and the bodies of data sources, actions, ephemeral
+  resources and list resources whose request can be sent, are wired to the
+  generated API client and make real HTTP calls. Other bodies, and those of all
+  functions (Terraform requires them to be pure), emit a clear runtime
+  diagnostic (`resp.Diagnostics.AddError`/`AddWarning`) and carry the "is not
+  wired to a remote API endpoint" scaffold marker — never an unconditional
+  `TODO` stub, `panic`, or `NewFuncError("not implemented")`. Everything
+  that is not wired also gets a generation-time Warning with the reason
+  (`generator.UnwiredDiagnostics`).
 - **Do not reintroduce jennifer.** Go source is emitted only via
   `pkg/generator/astgen` (`go/ast`, `go/token`, `go/format`). `text/template` is
   for text files only (docs, README, examples, `.tftest.hcl`).
@@ -39,7 +41,10 @@ overwrite existing files unless `--force` is supplied).
   `.golangci.yml` per-path exclusions before adding one.
 - **Golden snapshots are not edited by hand.** Regenerate with
   `EIDOS_UPDATE_GOLDEN=1 go test -run TestGoldenFiles ./pkg/generator` only when
-  intentionally changing generation output.
+  intentionally changing generation output, for all specs at once (no subtest
+  filter). Also regenerate `examples/mycloud-provider` (`make examples`), which
+  has the content for the mycloud spec. Review the changes of the
+  `testfixtures/golden/<spec>/**/*.golden` files: they are the generated content.
 
 ## Common commands
 
@@ -98,42 +103,66 @@ Run the CLI locally after building:
 ```
 
 `go test ./...` is expected to pass locally; skipped tests require optional
-tooling (`goreleaser`) or `TF_ACC=1`.
+tooling (`goreleaser`), `EIDOS_RUN_NETWORK_TESTS=1` or `TF_ACC=1`. The last two
+run Terraform (and download it if necessary); generated code never sets `TF_ACC`.
 
 ## Repo layout
 
-The pipeline is layered so each stage is testable independently:
+Every entry point runs the same pipeline, which is layered so each stage is
+testable independently:
 
 ```
-CLI (cmd/eidos/) → Parser (pkg/parser/) → Transformer (pkg/transformer/)
+CLI (cmd/eidos/), HTTP API (pkg/api/), MCP server (pkg/mcp/)
+  → Pipeline (pkg/pipeline/): Parser (pkg/parser/) → Transformer (pkg/transformer/)
   → IR (pkg/ir/) → Generator (pkg/generator/) → files on disk / dry-run summary
 ```
 
 - `cmd/eidos/` — Cobra CLI (`root.go`): `generate`, `generate-config`, `api`
   (HTTP `POST /api/v1/validate`), `mcp` (MCP server over stdio). Tests build
   synthetic commands via `helpers_test.go` to avoid mutating global `os.Args`.
-- `pkg/parser/` — in-house parsers for 2.0 (`v2.go`), 3.0.x (`v30.go`), 3.1.x
-  (`v31.go`); version detection, local `$ref` resolution (external/remote refs
-  are rejected with a diagnostic, not fetched), validation, circular-ref
-  handling.
-- `pkg/transformer/` — parser output → IR: `allOf` flattening, polymorphism,
-  security, servers, params, naming normalization; CRUD/data-source/list/action/
-  ephemeral/plan-modifier/validator inference; type mapping + overrides.
+- `pkg/pipeline/` — turns a spec and an optional `generator.yaml` into the
+  `ProviderIR` for all entry points: loads and validates the spec, filters
+  operations, groups CRUD operations into resources, sorts the others into
+  actions, ephemeral resources, list resources and functions (`classify.go`),
+  applies the overrides, and runs the checks of the whole IR. It also builds
+  starter configs (`starter.go`). To change how a construct is inferred, start
+  here.
+- `pkg/api/` — only the HTTP endpoint on top of the pipeline: limits, the
+  response, its `detected` summary and the suggested config.
+- `pkg/mcp/` — the tools of the MCP server.
+- `pkg/specsource/` — loads specs and `generator.yaml` from files and URLs for
+  all entry points, with size limits and the SSRF guard.
+- `pkg/parser/` — in-house JSON and YAML 1.2 parser (`lexer.go`, `json.go`,
+  `yaml.go`, `flow.go`, `scalar.go`; yaml.v3 is only its test reference) and
+  parsers for 2.0 (`v2.go`), 3.0.x (`v30.go`), 3.1.x
+  (`v31.go`); version detection, `$ref` resolution (within a document, and to
+  files in the directory tree of a local spec; URLs, and files referenced by
+  remote or inline specs, are rejected with a diagnostic and never read),
+  validation, circular-ref handling.
+- `pkg/transformer/` — the steps that `pkg/pipeline` combines: parser output →
+  schemas (`allOf` flattening, polymorphism, type mapping), operations, CRUD
+  groups, IDs, security, servers, params, naming, pagination, sensitive and
+  write-only attributes, and the mechanics of overrides.
 - `pkg/ir/` — pure data structs decoupling parser/transformer from generation
   (`ProviderIR`, `ResourceIR`, `DataSourceIR`, `ActionIR`, `EphemeralResourceIR`,
   `ListResourceIR`, `FunctionIR`, …). `server.go` defines `ServerIR`/
   `ServerVariableIR` for the OpenAPI `servers` URL template.
-- `pkg/generator/` — emits the provider via `pkg/generator/astgen`.
-  `Harness` (`harness.go`) writes deterministically (lexicographic order,
-  duplicate-path detection, all-or-nothing render). `recorder.go` does record
+- `pkg/generator/` — emits the provider, all Go files via
+  `pkg/generator/astgen`: `GoCodeAST` for files built as syntax trees, and
+  `GoSource` for fixed source (a constant; what varies is passed as built
+  declarations). `Harness` (`harness.go`) refuses Go files made in any other
+  way and writes deterministically (lexicographic order,
+  duplicate-path detection, all-or-nothing writes). `recorder.go` does record
   (`--dry-run`) and write modes. `golden_test.go` runs parse→transform→generate
-  against `test/specs/` and compares to `testfixtures/golden/*.golden.json`, and
-  enforces the scaffold-marker / no-stale-TODO invariants.
-- `pkg/config/` — parses `generator.yaml` into a `BuildConfig`; `generator.go`
-  backs `eidos generate-config`.
+  against `test/specs/` and compares to `testfixtures/golden/` (see
+  `golden_store_test.go`), and enforces the scaffold-marker / no-stale-TODO
+  invariants.
+- `pkg/config/` — parses and validates `generator.yaml` (`config.go`,
+  `values.go`); `generator.go` writes starter configs to disk.
 - `pkg/diagnostics/` — typed `Error`/`Warning`/`Info` with source locations.
-- `test/specs/` — reference OpenAPI specs; `testfixtures/golden/` — snapshots;
-  `testfixtures/live/live_test.go` — live e2e tests.
+- `test/specs/` — reference OpenAPI specs; `testfixtures/golden/` — snapshots (a
+  list with hashes per spec, and the content of files as `*.golden`, which Go
+  tools ignore); `testfixtures/live/live_test.go` — live e2e tests.
 
 See `docs/PROJECT_DESIGN.md` for the full architecture and IR design.
 
@@ -152,7 +181,7 @@ See `docs/PROJECT_DESIGN.md` for the full architecture and IR design.
 
 ## Toolchain & lint
 
-- `go.mod`: `go 1.26.0`, `toolchain go1.26.10`. CI uses `go-version-file: go.mod`.
+- `go.mod`: `go 1.26.0`, `toolchain go1.26.11`. CI uses `go-version-file: go.mod`.
 - `.golangci.yml` is a v2 config, lint Go version pinned to `1.26`. CI uses
   `golangci-lint-action@v9` (`v2.12.2`). An older binary will fail to parse it
   (and versions built with Go < the `go` directive in `go.mod`, e.g. v2.2.1,
@@ -166,17 +195,24 @@ See `docs/standards.md` for the full standards reference.
 
 ## Current limitations
 
+- Optional methods that Terraform calls on its own (ephemeral `Renew`/`Close`,
+  action `ModifyPlan`/`ValidateConfig`) are not generated when they cannot be
+  wired, and a generation-time Warning says so. A body that only reports an error
+  would make every use of the ephemeral resource or action fail.
 - `uniqueItems: true` is honored with Set attributes for managed resources, data
   sources (array responses), ephemerals, and actions. The one exception is list
   resources: the experimental `list/schema` package has no Set types, so a list
   endpoint whose response array declares `uniqueItems: true` is downgraded to
   List and surfaced with a fail-loud `diagnostics.Warning` at transform time.
-- OpenAPI operation inference for actions, ephemeral resources, list resources,
-  and functions is unified with the transformer's inference layer (non-Create
-  POSTs → actions; ephemeral Renew/Close from declared lifecycle paths;
-  collection GETs with a paired instance Read promoted additively to list
-  resources; function signatures from parameters + response schema).
-  `generator.yaml` overrides remain the authoritative escape hatch.
+- Operations are sorted into constructs by structure first. A complete CRUD
+  group is a managed resource whatever its names say. Of the rest, a POST, PUT,
+  PATCH or DELETE becomes an action, and a collection GET also becomes a list
+  resource if there is a managed resource for its objects. Words in names are
+  only a hint for the others: a POST is an ephemeral resource only if its
+  response also has a secret or an expiry, or there is a lifecycle operation,
+  and nothing reads the object back. A GET is a function only if the word is the
+  last segment of its path. `x-terraform-*` extensions and `generator.yaml`
+  overrides decide the other cases.
 
 See `docs/PROJECT_DESIGN.md` §1.1 (Implementation Status), §23 (Remaining Gaps &
 Accepted Limitations), and `docs/usage.md` §Current limitations for the detailed
@@ -186,8 +222,7 @@ register.
 
 - `docs/PROJECT_DESIGN.md` — architecture, IR design, OpenAPI coverage, component
   design, plugin-framework/protocol integration, implementation status, and the
-  canonical register of remaining gaps and accepted limitations (§23, which
-  supersedes the removed `docs/FINAL_GAPS.md`).
+  canonical register of remaining gaps and accepted limitations (§23).
 - `docs/standards.md` — consolidated engineering standards (toolchain, lint,
   formatting, testing, generation principles, release).
 - `docs/usage.md` — CLI usage, `generator.yaml` reference, generated layout,

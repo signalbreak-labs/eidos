@@ -2,6 +2,7 @@ package generator
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -11,7 +12,7 @@ import (
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
-// Terraform platform size limits (G39). The Terraform CLI caps a
+// Terraform platform size limits. The Terraform CLI caps a
 // GetProviderSchema gRPC response at 64 MiB; the estimate below targets a
 // smaller error threshold so a provider that passes generation also passes
 // init with headroom for the serialization overhead the estimate cannot see
@@ -47,8 +48,9 @@ func EffectiveSchemaLimits(limits *config.LimitsConfig) (warn, fail int) {
 		fail = limits.MaxSchemaBytes
 	}
 	warn = fail * 4 / 5
-	if limits != nil && limits.WarnSchemaBytes > 0 {
-		warn = limits.WarnSchemaBytes
+	if limits != nil && limits.WarnSchemaBytes != 0 {
+		// A negative value turns only the warning off.
+		warn = max(limits.WarnSchemaBytes, 0)
 	}
 	return warn, fail
 }
@@ -92,13 +94,21 @@ func CheckProviderSchemaSize(p *ir.ProviderIR, limits *config.LimitsConfig) diag
 	estimate := EstimateProviderSchemaBytes(p)
 	var diags diagnostics.Diagnostics
 	if estimate >= int64(fail) {
+		descriptions := descriptionBytes(p)
+		lever := "Trimming them with limits.max_description_bytes can help."
+		if estimate-descriptions >= int64(fail) {
+			lever = "Trimming them with limits.max_description_bytes is not enough on its own."
+		}
 		diags = append(diags, diagnostics.Diagnostic{
 			Severity: diagnostics.Error,
 			Summary:  "Provider schema exceeds the Terraform size limit",
 			Detail: fmt.Sprintf("Estimated serialized provider schema size is %s, at or above the %s cap. "+
 				"The Terraform CLI refuses GetProviderSchema responses over 64 MiB, so this provider would fail at `terraform init`. "+
-				"Cut keys or resources (skip_operations, generation.skip_*, resource_overrides with skip: true), or set limits.max_description_bytes to trim descriptions.",
-				humanBytes(estimate), humanBytes(int64(fail))),
+				"The largest constructs: %s. "+
+				"Leave out constructs you do not need (skip_operations, generation.*.exclude, or resource_overrides with skip: true). "+
+				"Descriptions make up %s of the total. %s",
+				humanBytes(estimate), humanBytes(int64(fail)), strings.Join(largestConstructs(p, 20), ", "),
+				humanBytes(descriptions), lever),
 		})
 		return diags
 	}
@@ -228,14 +238,34 @@ func largestConstructs(p *ir.ProviderIR, n int) []string {
 		name  string
 		bytes int64
 	}
-	all := make([]sized, 0, len(p.Resources)+len(p.DataSources))
+	all := make([]sized, 0, len(p.Resources)+len(p.DataSources)+len(p.Actions)+len(p.EphemeralResources)+len(p.ListResources))
 	for i := range p.Resources {
-		all = append(all, sized{p.Resources[i].TypeName, estimateObjectSchema(p.Resources[i].Schema)})
+		all = append(all, sized{"resource " + p.Resources[i].TypeName, estimateObjectSchema(p.Resources[i].Schema)})
 	}
 	for i := range p.DataSources {
-		all = append(all, sized{p.DataSources[i].TypeName, estimateObjectSchema(p.DataSources[i].Schema)})
+		all = append(all, sized{"data source " + p.DataSources[i].TypeName, estimateObjectSchema(p.DataSources[i].Schema)})
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].bytes > all[j].bytes })
+	for i := range p.Actions {
+		all = append(all, sized{"action " + p.Actions[i].TypeName, estimateObjectSchema(p.Actions[i].ConfigSchema)})
+	}
+	for i := range p.EphemeralResources {
+		e := &p.EphemeralResources[i]
+		all = append(all, sized{"ephemeral resource " + e.TypeName, estimateObjectSchema(e.ConfigSchema) + estimateObjectSchema(e.ResultSchema)})
+	}
+	for i := range p.ListResources {
+		l := &p.ListResources[i]
+		bytes := estimateObjectSchema(l.ConfigSchema) + estimateObjectSchema(l.IdentitySchema)
+		if l.ResourceSchema != nil {
+			bytes += estimateObjectSchema(*l.ResourceSchema)
+		}
+		all = append(all, sized{"list resource " + l.TypeName, bytes})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].bytes != all[j].bytes {
+			return all[i].bytes > all[j].bytes
+		}
+		return all[i].name < all[j].name
+	})
 	out := make([]string, 0, n)
 	for i := 0; i < len(all) && i < n; i++ {
 		out = append(out, fmt.Sprintf("%s (%s)", all[i].name, humanBytes(all[i].bytes)))
@@ -243,59 +273,80 @@ func largestConstructs(p *ir.ProviderIR, n int) []string {
 	return out
 }
 
-// ApplyDescriptionLimit truncates every description carried by the provider IR
-// (attributes, blocks, and standalone schema nodes, at every nesting level)
-// to at most max bytes, on a UTF-8 rune boundary, appending an ellipsis when
+// ApplyDescriptionLimit truncates every description and deprecation message
+// carried by the provider IR (the provider, its constructs, and their
+// attributes, blocks and standalone schema nodes at every nesting level) to at
+// most max bytes, on a UTF-8 rune boundary, appending an ellipsis when
 // it cuts. It mutates the provider in place and returns the number of
 // descriptions truncated. max <= 0 is a no-op (truncation is opt-in).
 //
 // Long descriptions are the dominant driver of both schema size and docs
 // size, so this is the primary lever for fitting a large spec under the
-// Terraform platform limits (G39).
+// Terraform platform limits.
 func ApplyDescriptionLimit(p *ir.ProviderIR, maxBytes int) int {
 	if p == nil || maxBytes <= 0 {
 		return 0
 	}
 	truncated := 0
-	trunc := func(s *string) {
+	forEachDescription(p, func(s *string) {
 		if truncateDescription(s, maxBytes) {
 			truncated++
 		}
-	}
+	})
+	return truncated
+}
+
+// descriptionBytes returns the total size of the provider's descriptions.
+func descriptionBytes(p *ir.ProviderIR) int64 {
+	var total int64
+	forEachDescription(p, func(s *string) { total += int64(len(*s)) })
+	return total
+}
+
+// forEachDescription calls fn with a pointer to every description in the
+// provider's schemas, at every nesting level.
+func forEachDescription(p *ir.ProviderIR, fn func(*string)) {
+	fn(&p.Description)
 	for i := range p.Resources {
 		r := &p.Resources[i]
-		traverseObjectSchema(&r.Schema, trunc)
+		fn(&r.Description)
+		fn(&r.DeprecationMessage)
+		traverseObjectSchema(&r.Schema, fn)
 		if r.IdentitySchema != nil {
-			traverseObjectSchema(r.IdentitySchema, trunc)
+			traverseObjectSchema(r.IdentitySchema, fn)
 		}
 	}
 	for i := range p.DataSources {
-		traverseObjectSchema(&p.DataSources[i].Schema, trunc)
+		fn(&p.DataSources[i].Description)
+		fn(&p.DataSources[i].DeprecationMessage)
+		traverseObjectSchema(&p.DataSources[i].Schema, fn)
 	}
 	for i := range p.Actions {
-		traverseObjectSchema(&p.Actions[i].ConfigSchema, trunc)
+		fn(&p.Actions[i].Description)
+		traverseObjectSchema(&p.Actions[i].ConfigSchema, fn)
 	}
 	for i := range p.EphemeralResources {
-		traverseObjectSchema(&p.EphemeralResources[i].ConfigSchema, trunc)
-		traverseObjectSchema(&p.EphemeralResources[i].ResultSchema, trunc)
+		fn(&p.EphemeralResources[i].Description)
+		traverseObjectSchema(&p.EphemeralResources[i].ConfigSchema, fn)
+		traverseObjectSchema(&p.EphemeralResources[i].ResultSchema, fn)
 	}
 	for i := range p.ListResources {
-		traverseObjectSchema(&p.ListResources[i].ConfigSchema, trunc)
-		traverseObjectSchema(&p.ListResources[i].IdentitySchema, trunc)
+		fn(&p.ListResources[i].Description)
+		traverseObjectSchema(&p.ListResources[i].ConfigSchema, fn)
+		traverseObjectSchema(&p.ListResources[i].IdentitySchema, fn)
 		if p.ListResources[i].ResourceSchema != nil {
-			traverseObjectSchema(p.ListResources[i].ResourceSchema, trunc)
+			traverseObjectSchema(p.ListResources[i].ResourceSchema, fn)
 		}
 	}
 	for i := range p.Functions {
+		fn(&p.Functions[i].Description)
 		for j := range p.Functions[i].Arguments {
 			a := &p.Functions[i].Arguments[j]
-			trunc(&a.Description)
-			traverseSchema(&a.Schema, trunc)
+			traverseAttribute(a, fn)
 		}
-		traverseSchema(&p.Functions[i].ReturnType, trunc)
+		traverseSchema(&p.Functions[i].ReturnType, fn)
 	}
-	traverseObjectSchema(&p.ConfigSchema, trunc)
-	return truncated
+	traverseObjectSchema(&p.ConfigSchema, fn)
 }
 
 // traverseObjectSchema walks every description reachable from an object schema
@@ -306,15 +357,24 @@ func traverseObjectSchema(o *ir.ObjectSchemaIR, fn func(*string)) {
 		return
 	}
 	for i := range o.Attributes {
-		a := &o.Attributes[i]
-		fn(&a.Description)
-		traverseSchema(&a.Schema, fn)
+		traverseAttribute(&o.Attributes[i], fn)
 	}
 	for i := range o.Blocks {
-		b := &o.Blocks[i]
-		fn(&b.Description)
-		traverseObjectSchema(&b.Schema, fn)
+		traverseBlock(&o.Blocks[i], fn)
 	}
+}
+
+func traverseAttribute(a *ir.AttributeIR, fn func(*string)) {
+	fn(&a.Description)
+	fn(&a.MarkdownDescription)
+	fn(&a.DeprecationMessage)
+	traverseSchema(&a.Schema, fn)
+}
+
+func traverseBlock(b *ir.BlockIR, fn func(*string)) {
+	fn(&b.Description)
+	fn(&b.DeprecationMessage)
+	traverseObjectSchema(&b.Schema, fn)
 }
 
 func traverseSchema(s *ir.SchemaIR, fn func(*string)) {
@@ -331,14 +391,10 @@ func traverseSchema(s *ir.SchemaIR, fn func(*string)) {
 		}
 	}
 	for i := range s.Attributes {
-		a := &s.Attributes[i]
-		fn(&a.Description)
-		traverseSchema(&a.Schema, fn)
+		traverseAttribute(&s.Attributes[i], fn)
 	}
 	for i := range s.Blocks {
-		b := &s.Blocks[i]
-		fn(&b.Description)
-		traverseObjectSchema(&b.Schema, fn)
+		traverseBlock(&s.Blocks[i], fn)
 	}
 	for _, sub := range []*ir.SchemaIR{s.Not, s.IfSchema, s.ThenSchema, s.ElseSchema, s.PropertyNames, s.UnevaluatedProperties} {
 		if sub != nil {
@@ -404,5 +460,7 @@ func humanBytes(n int64) string {
 // Registry docs markdown file (docs/**.md), the family subject to the
 // Registry's per-document 500KB truncation.
 func isDocsMarkdownPath(clean string) bool {
-	return strings.HasPrefix(clean, "docs/") && strings.HasSuffix(clean, ".md")
+	// filepath.Clean writes backslashes on Windows.
+	slashed := filepath.ToSlash(clean)
+	return strings.HasPrefix(slashed, "docs/") && strings.HasSuffix(slashed, ".md")
 }

@@ -14,14 +14,15 @@ type FunctionParamIR = AttributeIR
 // no-op on it; the tag is omitted here rather than misleadingly implying an
 // empty return type drops (a zero ReturnType serializes as `"return_type":{}`).
 type FunctionIR struct {
-	Name                string            `json:"name"`
-	FullName            string            `json:"full_name,omitempty"`
-	TypeName            string            `json:"type_name,omitempty"`
-	Description         string            `json:"description,omitempty"`
+	Name        string `json:"name"`
+	FullName    string `json:"full_name,omitempty"`
+	TypeName    string `json:"type_name,omitempty"`
+	Description string `json:"description,omitempty"`
+	// Docs is what else the documentation page says.
+	Docs                DocsIR            `json:"docs,omitzero"`
 	MarkdownDescription string            `json:"markdown_description,omitempty"`
 	Arguments           []FunctionParamIR `json:"arguments,omitempty"`
 	ReturnType          SchemaIR          `json:"return_type"`
 	Variadic            bool              `json:"variadic,omitempty"`
-	Tags                []string          `json:"tags,omitempty"`
 	SourceOperation     string            `json:"source_operation,omitempty"`
 }

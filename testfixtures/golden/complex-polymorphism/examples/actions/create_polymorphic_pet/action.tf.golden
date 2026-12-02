@@ -1,0 +1,5 @@
+action "complex-polymorphism-api_create_polymorphic_pet" "example" {
+  config {
+    body = "example"
+  }
+}

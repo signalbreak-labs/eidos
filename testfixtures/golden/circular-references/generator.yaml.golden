@@ -1,0 +1,17 @@
+provider:
+    name: circular-references-api
+    display_name: terraform-provider-circular-references-api
+    version: 0.1.0
+    description: Spec with mutually referencing schemas to exercise circular reference handling.
+    protocol_version: 6
+servers:
+    - url: https://example.com
+datasource_overrides:
+    - operation: listDepartments
+      datasource_name: list_departments
+      description: List departments
+action_overrides:
+    - operation: createDepartment
+      name: create_department
+      description: Create a department
+generate_terraform_tests: false

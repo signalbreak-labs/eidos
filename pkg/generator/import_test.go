@@ -375,7 +375,7 @@ func TestResourceFile_ImportState_Composite(t *testing.T) {
 	}
 }
 
-// TestResourceFile_ImportState_IdenticalPascalNames locks in the N-26 dedup:
+// TestResourceFile_ImportState_IdenticalPascalNames locks in the dedup:
 // two non-string import attributes whose names PascalCase to the same
 // identifier (pet_id and petId via overrides) must emit distinct local
 // variables (importPetId and importPetId2) so the generated ImportState does not

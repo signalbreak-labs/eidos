@@ -1,0 +1,40 @@
+package provider
+
+import (
+	"fmt"
+	"testing"
+)
+import (
+	providerserver "github.com/hashicorp/terraform-plugin-framework/providerserver"
+	tfprotov6 "github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	resource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+func testAccPetResourceConfig(serverURL string, name string) string {
+	return fmt.Sprintf("provider \"multi-file-pets\" {\n  endpoint = \"%s\"\n}\nresource \"multi-file-pets_pet\" \"example\" {\n  id = \"example\"\n  name = \"%s\"\n  profile = {\n    nickname = \"example\"\n    pet = {\n      id = \"example\"\n      name = \"example\"\n    }\n  }\n}\n", serverURL, name)
+}
+
+// newPetResourceMockServer starts an API with the operations of PetResource.
+func newPetResourceMockServer() *mockServer {
+	server := newMockServer()
+	server.create = mockOperation{method: "POST", path: "/pets", status: 201}
+	server.read = mockOperation{method: "GET", path: "/pets/{id}", status: 200}
+	server.remove = mockOperation{method: "DELETE", path: "/pets/{id}", status: 204}
+	server.identifier = []string{"id"}
+	server.newIdentifier = "example-id"
+	server.properties = map[string][]string{"id": []string{"id"}}
+	return server
+}
+
+// testAccPetResourceCase creates, updates, imports and destroys the resource.
+func testAccPetResourceCase(server *mockServer) resource.TestCase {
+	return resource.TestCase{ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"multi-file-pets": providerserver.NewProtocol6WithError(New("test")())}, CheckDestroy: server.checkDestroy, Steps: []resource.TestStep{resource.TestStep{Config: testAccPetResourceConfig(server.URL, "example"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("multi-file-pets_pet.example", "id"), resource.TestCheckResourceAttr("multi-file-pets_pet.example", "name", "example"))}, resource.TestStep{ResourceName: "multi-file-pets_pet.example", ImportState: true, ImportStateIdFunc: importID("multi-file-pets_pet.example", "", "id"), ImportStateVerify: true}}}
+}
+
+// TestAccPetResourceLifecycle verifies create, update, delete, and import flows against a mock API.
+// It runs Terraform, so it is skipped unless TF_ACC is set (see make testacc).
+func TestAccPetResourceLifecycle(t *testing.T) {
+	server := newPetResourceMockServer()
+	defer server.Close()
+	resource.Test(t, testAccPetResourceCase(server))
+}

@@ -31,9 +31,9 @@ type UpdateTaskAction struct {
 // UpdateTaskActionModel describes the action configuration shape.
 type UpdateTaskActionModel struct {
 	Body             types.String `tfsdk:"body"`
-	BodyOrganization types.String `tfsdk:"body_organization" json:"organization"`
-	BodyProject      types.String `tfsdk:"body_project" json:"project"`
-	BodyTaskNumber   types.Int64  `tfsdk:"body_task_number" json:"task_number"`
+	BodyOrganization types.String `tfsdk:"body_organization" jsonname:"organization"`
+	BodyProject      types.String `tfsdk:"body_project" jsonname:"project"`
+	BodyTaskNumber   types.Int64  `tfsdk:"body_task_number" jsonname:"task_number"`
 	HtmlUrl          types.String `tfsdk:"html_url"`
 	Id               types.Int64  `tfsdk:"id"`
 	Number           types.Int64  `tfsdk:"number"`
@@ -79,7 +79,7 @@ func (r *UpdateTaskAction) invokeRemote(ctx context.Context, config *UpdateTaskA
 	reqPath = strings.ReplaceAll(reqPath, "{organization}", url.PathEscape(config.Organization.ValueString()))
 	reqPath = strings.ReplaceAll(reqPath, "{project}", url.PathEscape(config.Project.ValueString()))
 	reqPath = strings.ReplaceAll(reqPath, "{task_number}", url.PathEscape(strconv.FormatInt(config.TaskNumber.ValueInt64(), 10)))
-	body, err := modelToJSONMap(&config)
+	body, err := requestBody(config, "body", "body_organization", "body_project", "body_task_number", "html_url", "id", "number", "state", "title")
 	if err != nil {
 		resp.Diagnostics.AddError("Error invoking mycloud_update_task", fmt.Sprintf("Could not build request body: %s", err))
 		return
@@ -101,7 +101,7 @@ func (r *UpdateTaskAction) invokeRemote(ctx context.Context, config *UpdateTaskA
 		return
 	}
 	defer httpResp.Body.Close()
-	if !(httpResp.StatusCode == 200) {
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
 		apiErr, err := client.NewAPIError(httpResp)
 		if err != nil {
 			resp.Diagnostics.AddError("Error invoking mycloud_update_task", fmt.Sprintf("Could not read error response: %s", err))

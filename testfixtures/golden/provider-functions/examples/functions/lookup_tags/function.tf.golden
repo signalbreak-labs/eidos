@@ -1,0 +1,4 @@
+# Example: provider::search-api::lookup_tags("<q>")
+output "example" {
+  value = provider::search-api::lookup_tags("<q>")
+}

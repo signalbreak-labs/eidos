@@ -9,17 +9,18 @@ servers:
 resource_overrides:
     - operation: createConfig
       resource_name: config
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
-      computed_attributes:
-        - id
+      force_new:
+        - workspace
       description: Create a Config
     - operation: createInstance
       resource_name: instance
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
+      force_new:
+        - workspace
       computed_attributes:
-        - id
         - containers
         - image
         - image_pull_policy
@@ -27,10 +28,11 @@ resource_overrides:
       description: Create an Instance
     - operation: createNetwork
       resource_name: network
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
+      force_new:
+        - workspace
       computed_attributes:
-        - id
         - ip_address
         - ports
         - port
@@ -41,20 +43,23 @@ resource_overrides:
     - operation: createProjectForOrganization
       resource_name: project
       import_format: '{organization}:{project}'
+      force_new:
+        - organization
       description: Create an organization project
     - operation: createSecret
       resource_name: secret
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
-      computed_attributes:
-        - id
+      force_new:
+        - workspace
       description: Create a Secret
     - operation: createStack
       resource_name: stack
-      id_attribute: id
+      id_attribute: name
       import_format: '{workspace}:{name}'
+      force_new:
+        - workspace
       computed_attributes:
-        - id
         - replicas
         - selector
         - ready_replicas
@@ -69,38 +74,55 @@ resource_overrides:
 datasource_overrides:
     - operation: listMembers
       datasource_name: list_members
+      description: List members
     - operation: getMember
       datasource_name: get_member
+      description: Get a member
     - operation: listProjectsForOrganization
       datasource_name: list_projects_for_organization
+      description: List organization projects
     - operation: listBranches
       datasource_name: list_branches
+      description: List branches
     - operation: getBranch
       datasource_name: get_branch
+      description: Get a branch
     - operation: listCommits
       datasource_name: list_commits
+      description: List commits
     - operation: getCommit
       datasource_name: get_commit
+      description: Get a commit
     - operation: listPullRequests
       datasource_name: list_pull_requests
+      description: List pull requests
     - operation: getPullRequest
       datasource_name: get_pull_request
+      description: Get a pull request
     - operation: listTasks
       datasource_name: list_tasks
+      description: List project tasks
     - operation: getTask
       datasource_name: get_task
+      description: Get an task
     - operation: listWorkspaces
       datasource_name: list_workspaces
+      description: List Workspaces
     - operation: listConfigs
       datasource_name: list_configs
+      description: List Configs
     - operation: listInstances
       datasource_name: list_instances
+      description: List Instances
     - operation: listNetworks
       datasource_name: list_networks
+      description: List Networks
     - operation: listSecrets
       datasource_name: list_secrets
+      description: List Secrets
     - operation: listStacks
       datasource_name: list_stacks
+      description: List Stacks
 action_overrides:
     - operation: createPullRequest
       name: create_pull_request
@@ -192,11 +214,6 @@ list_resource_overrides:
           type: string
           optional: false
 auth:
-    - scheme: bearer
-      env_var: MYCLOUD_BEARERAUTH
-global_timeouts:
-    create: 20m
-    read: 10m
-    update: 20m
-    delete: 10m
+    - name: bearerAuth
+      scheme: bearer
 generate_terraform_tests: false

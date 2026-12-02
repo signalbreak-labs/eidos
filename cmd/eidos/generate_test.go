@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -18,7 +18,7 @@ import (
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 )
 
-// TestRecoverCommand covers N-65: a panic in a command's RunE body is converted
+// TestRecoverCommand checks that a panic in a command's RunE body is converted
 // into a returned error (so Cobra exits non-zero) and logged to stderr, rather
 // than crashing the process. Non-panicking runs pass their error through.
 func TestRecoverCommand(t *testing.T) {
@@ -276,8 +276,7 @@ func TestGenerateCommand_DryRunOutput_FilePermissions(t *testing.T) {
 		t.Skip("Unix permission bits are not meaningful on Windows")
 	}
 
-	oldMask := syscall.Umask(0)
-	t.Cleanup(func() { syscall.Umask(oldMask) })
+	clearUmask(t)
 
 	tmp := t.TempDir()
 	t.Chdir(tmp)
@@ -578,7 +577,7 @@ func TestGenerateCommand_ConfigExcludesResource(t *testing.T) {
 	spec := writeMinimalSpec(t, tmp)
 	configPath := filepath.Join(tmp, "gen.yaml")
 	configContent := `provider:
-  name: pet_api
+  name: pet-api
   version: "0.1.0"
 generation:
   resources:
@@ -781,7 +780,7 @@ func TestRunEidos_BadFlag_WritesErrorToStderr(t *testing.T) {
 	cmd.SetArgs([]string{"--bad-flag"})
 
 	var stderr bytes.Buffer
-	code := runEidosWith(cmd, &stderr)
+	code := runEidosWith(context.Background(), cmd, &stderr)
 
 	if code != 1 {
 		t.Errorf("expected exit code 1, got %d", code)
@@ -945,7 +944,7 @@ func TestGenerateCommand_OnlyBuildAndSkipBuildMutuallyExclusive(t *testing.T) {
 }
 
 // TestCollectOptionsFor_SignReleaseOptOutViaOnlyBuild asserts sign_release:
-// false is threaded through the --only-build path (N-39). Before the fix, the
+// false is threaded through the --only-build path. Before the fix, the
 // only-build branch rebuilt a fresh CollectOptions without SignRelease, so the
 // explicit opt-out was silently dropped and FilesForProviderIR defaulted the
 // release scaffolding back to signed.
@@ -1024,7 +1023,7 @@ generation:
 // TestGenerateCommand_OnlyBuildWithDynamicReleaseEmitsWorkflow verifies that
 // --only-build --dynamic-release emits the regenerate-and-release workflow and
 // the .gitignore alongside the four static scaffolding files, instead of
-// silently dropping --dynamic-release (regression guard for M-78).
+// silently dropping --dynamic-release (regression guard).
 func TestGenerateCommand_OnlyBuildWithDynamicReleaseEmitsWorkflow(t *testing.T) {
 	chdirWithSpec(t)
 	set := dryRunJSON(t, "--only-build", "--dynamic-release")
@@ -1050,7 +1049,7 @@ func TestGenerateCommand_OnlyBuildWithDynamicReleaseEmitsWorkflow(t *testing.T) 
 // generation.dynamic_release.spec_path is unset, the regenerate-and-release
 // workflow uses the top-level spec.path instead of the hardcoded "spec.yaml"
 // default, so a configured (e.g. remote) spec URL drives the regeneration
-// (regression guard for M-79).
+// (regression guard).
 func TestGenerateCommand_DynamicReleaseFallsBackToSpecPath(t *testing.T) {
 	tmp := t.TempDir()
 	spec := writeMinimalSpec(t, tmp)
@@ -1077,10 +1076,10 @@ generation:
 	if err != nil {
 		t.Fatalf("read workflow: %v", err)
 	}
-	if !strings.Contains(string(wf), "--spec my-spec.yaml") {
+	if !strings.Contains(string(wf), `SPEC_PATH: "my-spec.yaml"`) {
 		t.Errorf("workflow should use spec.path fallback 'my-spec.yaml', got:\n%s", string(wf))
 	}
-	if strings.Contains(string(wf), "--spec spec.yaml") {
+	if strings.Contains(string(wf), `"spec.yaml"`) {
 		t.Errorf("workflow should not fall back to the hardcoded 'spec.yaml' default when spec.path is set, got:\n%s", string(wf))
 	}
 }
@@ -1088,7 +1087,7 @@ generation:
 // TestGenerateCommand_DoesNotClobberInputConfig verifies that when --output is
 // the same directory as the input --config, the generator skips emitting its
 // round-trip canonical generator.yaml so the user's hand-written source-of-truth
-// config is preserved byte-for-byte (regression guard for M-74).
+// config is preserved byte-for-byte (regression guard).
 func TestGenerateCommand_DoesNotClobberInputConfig(t *testing.T) {
 	tmp := t.TempDir()
 	spec := writeMinimalSpec(t, tmp)

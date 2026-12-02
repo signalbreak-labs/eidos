@@ -16,13 +16,18 @@
 # step cross-compiles natively per platform, so it does not fall back to slow
 # QEMU emulation for the compile.
 
+# Both stages pin the same Go patch release as go.mod's toolchain line, by
+# digest (the multi-arch index). Bump go.mod and both FROM lines together.
+
 # --- builder: compile the eidos binary from source ---
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS builder
 
 # buildx sets TARGETOS/TARGETARCH per platform; Go cross-compiles natively, so a
 # linux/arm64 image builds on an amd64 runner without emulating the Go toolchain.
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# Do not give these a default: a default can take precedence over the value
+# BuildKit supplies, which would put an amd64 binary in the arm64 image.
+ARG TARGETOS
+ARG TARGETARCH
 # VERSION is the release tag (vX.Y.Z) passed via --build-arg by the Release
 # workflow so `eidos --version` reports the release. Defaults to dev for local builds.
 ARG VERSION=dev
@@ -36,7 +41,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/eidos ./cmd/eidos
 
 # --- runtime: Go toolchain + GoReleaser + eidos ---
-FROM golang:1.26-bookworm AS runtime
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS runtime
 
 # GoReleaser version is pinned to match the Release workflow's
 # goreleaser-action version, so the image's goreleaser matches what eidos
@@ -44,15 +49,28 @@ FROM golang:1.26-bookworm AS runtime
 ARG GORELEASER_VERSION=v2.17.0
 
 # make: the generated GNUmakefile targets (build/lint/install/generate) call make.
-# curl+ca-certificates: the GoReleaser install script fetches the binary.
+# curl+ca-certificates: download the GoReleaser release archive.
 # git is already present in the golang base image (GoReleaser needs a repo).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends make curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# Install GoReleaser to /usr/local/bin via the official install script,
-# version-pinned. Detects the platform's arch automatically.
-RUN curl -sfL https://goreleaser.com/static/install | VERSION=${GORELEASER_VERSION} sh
+# Install the pinned GoReleaser release and verify it against the checksums
+# below (from that release's checksums.txt). Update them with the version.
+ARG TARGETARCH
+ARG GORELEASER_SHA256_AMD64=dde10e2d5a13cef969c0eec00c74f359c0ac306d702b1bd291ad9337b4e54c1d
+ARG GORELEASER_SHA256_ARM64=75f93fc0e25d10d8535ffd0e4abcf39d6784a2467ba453d479ae513729a9ebbf
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) arch=x86_64; sum="${GORELEASER_SHA256_AMD64}" ;; \
+      arm64) arch=arm64; sum="${GORELEASER_SHA256_ARM64}" ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/goreleaser.tar.gz \
+      "https://github.com/goreleaser/goreleaser/releases/download/${GORELEASER_VERSION}/goreleaser_Linux_${arch}.tar.gz"; \
+    echo "${sum}  /tmp/goreleaser.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/goreleaser.tar.gz -C /usr/local/bin goreleaser; \
+    rm /tmp/goreleaser.tar.gz
 
 COPY --from=builder /out/eidos /usr/local/bin/eidos
 

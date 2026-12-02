@@ -8,10 +8,10 @@ import (
 )
 
 // sensitiveSubstrings are name fragments that, when present in a string-typed
-// attribute's wire name, strongly indicate the value is a secret. Matched by
-// substring against the lowercased original name so both camelCase and
-// snake_case forms are caught (httpPassword, http_password, sharedSecret,
-// applicationSecretKey, fmpasswordEncrypted). The looksSensitive type guard
+// attribute's name, strongly indicate the value is a secret. They are matched
+// against the name in lower case without separators, so that camelCase,
+// snake_case and kebab-case names are treated alike (httpPassword,
+// http_password, api-key, fmpasswordEncrypted). The looksSensitive type guard
 // excludes the boolean/integer false positives these substrings also occur in
 // (allowBlankPassword, minPasswordLen, passwordSet, privateKey-as-boolean).
 var sensitiveSubstrings = []string{
@@ -19,56 +19,50 @@ var sensitiveSubstrings = []string{
 	"passwd",
 	"secret",
 	"apikey",
-	"api_key",
 	"privatekey",
-	"private_key",
 	"accesskey",
-	"access_key",
-	"secretkey",
-	"secret_key",
-	"clientsecret",
-	"client_secret",
 	"credential",
 }
 
 // looksSensitive reports whether an attribute's name marks its value as a secret
 // that should be Sensitive in Terraform state. It combines a substring check
-// (password/secret/api_key/...) with a token-suffix rule: a name whose final
-// snake_case segment is "token" (bare "token", access_token, auth_token,
-// key_token) is sensitive, while token_name/token_id/token_type are not. Only
-// string-typed scalar attributes are considered; booleans, integers, arrays,
-// and objects are excluded so that flag fields like allowBlankPassword or
-// passwordSet are not redacted. An explicit OpenAPI format: "password" is also
+// (password/secret/api_key/...) with a token-suffix rule: a name whose last
+// word is "token" or "tokens" (bare "token", accessToken, auth_token,
+// X-Auth-Token) is sensitive, while token_name/tokenId/token_type are not. Only
+// strings and lists, sets and maps of strings are considered; booleans,
+// integers, and objects are excluded so that flag fields like
+// allowBlankPassword or passwordSet are not redacted. An explicit OpenAPI format: "password" is also
 // honored (the ephemeral result builder already does this; applying it here
 // makes resources and data sources consistent).
 func looksSensitive(name string, schema ir.SchemaIR) bool {
-	// Only scalar strings can carry a secret. Collections, objects, unions,
-	// and non-string primitives are excluded so we never redact a whole
-	// object or a boolean flag such as allowBlankPassword/passwordSet.
+	// Only strings can carry a secret. Objects, unions, and non-string
+	// primitives are excluded so we never redact a whole object or a boolean
+	// flag such as allowBlankPassword/passwordSet. Sensitive applies to a
+	// collection as a whole, so one of strings is treated like a string.
+	for schema.Collection != nil {
+		schema = schema.Collection.ElementType
+		if schema.Type != ir.TypeString && schema.Collection == nil {
+			return false
+		}
+	}
 	if schema.Type != ir.TypeString && schema.Type != "" {
 		return false
 	}
-	if schema.Collection != nil || schema.Union != nil ||
-		len(schema.Attributes) > 0 || len(schema.Blocks) > 0 {
+	if schema.Union != nil || len(schema.Attributes) > 0 || len(schema.Blocks) > 0 {
 		return false
 	}
 	if strings.EqualFold(schema.Format, "password") {
 		return true
 	}
-	lower := strings.ToLower(name)
+	snake := ToSnakeCase(name)
+	joined := strings.ReplaceAll(snake, "_", "")
 	for _, kw := range sensitiveSubstrings {
-		if strings.Contains(lower, kw) {
+		if strings.Contains(joined, kw) {
 			return true
 		}
 	}
-	// Token rule: the final snake_case segment is "token". Catches bare
-	// "token", access_token, auth_token, key_token; excludes token_name,
-	// token_id, token_type.
-	segs := strings.Split(lower, "_")
-	if len(segs) > 0 && segs[len(segs)-1] == "token" {
-		return true
-	}
-	return false
+	lastWord := snake[strings.LastIndex(snake, "_")+1:]
+	return lastWord == "token" || lastWord == "tokens"
 }
 
 // attrWireName returns the original OpenAPI property name for an attribute,
@@ -103,7 +97,7 @@ func InferSensitiveAttributes(obj *ir.ObjectSchemaIR) {
 		attr := &obj.Attributes[i]
 		if !attr.Sensitive && looksSensitive(attrWireName(*attr), attr.Schema) {
 			// AttributeIR is the single source of truth for attribute flags; the
-			// embedded SchemaIR no longer duplicates them (N-49).
+			// embedded SchemaIR no longer duplicates them.
 			attr.Sensitive = true
 		}
 		inferSensitiveRecursive(&attr.Schema)
@@ -168,7 +162,7 @@ func inferSensitiveRecursive(schema *ir.SchemaIR) {
 	}
 }
 
-// WarnUnmarkableSensitive scans obj for string-typed attributes whose names
+// WarnUnmarkableSensitive scans obj for attributes whose names or schemas
 // indicate a secret but whose schema kind cannot render Sensitive (action
 // config attributes per action.go, list resource schema attributes per
 // list.go). It appends one Warning per such attribute so the limitation is
@@ -177,7 +171,7 @@ func inferSensitiveRecursive(schema *ir.SchemaIR) {
 //
 // It returns the wire names of every such attribute so the caller can record
 // them in the IR; the generator renders a doc-page admonition from that record
-// (§3.6: the generation warning reaches the provider author, the docs note
+// (the generation warning reaches the provider author, the docs note
 // reaches the practitioner).
 func WarnUnmarkableSensitive(obj *ir.ObjectSchemaIR, kind, name string, diags *diagnostics.Diagnostics) []string {
 	var found []string
@@ -191,12 +185,12 @@ func warnUnmarkableSensitive(obj *ir.ObjectSchemaIR, kind, name string, diags *d
 	}
 	for i := range obj.Attributes {
 		attr := &obj.Attributes[i]
-		if looksSensitive(attrWireName(*attr), attr.Schema) {
+		if attr.Sensitive || looksSensitive(attrWireName(*attr), attr.Schema) {
 			*diags = append(*diags, diagnostics.Diagnostic{
 				Severity: diagnostics.Warning,
-				Summary:  "Secret-named attribute cannot be marked Sensitive",
-				Detail: kind + " " + name + " has a string attribute " + attrWireName(*attr) +
-					" whose name indicates a secret, but " + kind +
+				Summary:  "Secret attribute cannot be marked Sensitive",
+				Detail: kind + " " + name + " has an attribute " + attrWireName(*attr) +
+					" whose name or schema indicates a secret, but " + kind +
 					" schema attributes do not support Sensitive in the generated provider" +
 					" (see pkg/generator action.go/list.go). The value will appear in state;" +
 					" avoid storing real secrets in this attribute or override the type via generator.yaml.",
