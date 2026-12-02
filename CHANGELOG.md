@@ -7,6 +7,18 @@ from the [Conventional Commits](https://www.conventionalcommits.org/) of each
 release, and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0](https://github.com/signalbreak-labs/eidos/compare/v0.11.0...v0.12.0) (2026-12-02)
+
+
+### Features
+
+* audit fixes ([#87](https://github.com/signalbreak-labs/eidos/issues/87)) ([492df01](https://github.com/signalbreak-labs/eidos/commit/492df0181f2af995f05ad975a6264ddc5fa85e1f))
+
+
+### Bug Fixes
+
+* **specsource:** recognize Windows paths and file URLs as local files ([#93](https://github.com/signalbreak-labs/eidos/issues/93)) ([e266367](https://github.com/signalbreak-labs/eidos/commit/e26636718302fc6ae8c3db1a159df8b1b9db2baa))
+
 ## [0.11.0](https://github.com/signalbreak-labs/eidos/compare/v0.10.1...v0.11.0) (2026-11-10)
 
 
