@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -97,6 +98,8 @@ func TestGenerateCommand_DynamicReleaseIgnoresMachineLocalSpecPath(t *testing.T)
 	root := t.TempDir()
 	spec := writeSpecFile(t, root, readOnlyIDSpec)
 	const warning = "dynamic release workflow cannot find the spec"
+	// The workflow quotes SPEC_PATH, which doubles the backslashes of a Windows
+	// path.
 	for name, tc := range map[string]struct {
 		config      string
 		wantWarning bool
@@ -106,7 +109,7 @@ func TestGenerateCommand_DynamicReleaseIgnoresMachineLocalSpecPath(t *testing.T)
 		"relative spec.path":     {config: "spec: {path: spec.yaml}", wantSpec: `SPEC_PATH: "spec.yaml"`},
 		"no spec path":           {wantWarning: true},
 		"explicit path":          {config: "generation: {dynamic_release: {spec_path: api/spec.yaml}}", wantSpec: `SPEC_PATH: "api/spec.yaml"`},
-		"explicit absolute path": {config: "generation: {dynamic_release: {spec_path: " + spec + "}}", wantWarning: true, wantSpec: spec},
+		"explicit absolute path": {config: "generation: {dynamic_release: {spec_path: " + spec + "}}", wantWarning: true, wantSpec: "SPEC_PATH: " + strconv.Quote(spec)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfgPath := filepath.Join(root, "generator.yaml")
@@ -128,7 +131,8 @@ func TestGenerateCommand_DynamicReleaseIgnoresMachineLocalSpecPath(t *testing.T)
 			if tc.wantSpec != "" && !strings.Contains(string(workflow), tc.wantSpec) {
 				t.Errorf("the workflow does not contain %q", tc.wantSpec)
 			}
-			if tc.wantSpec == "" && strings.Contains(string(workflow), root) {
+			quotedRoot := strings.Trim(strconv.Quote(root), `"`)
+			if tc.wantSpec == "" && (strings.Contains(string(workflow), root) || strings.Contains(string(workflow), quotedRoot)) {
 				t.Errorf("the workflow contains the local directory %s", root)
 			}
 		})

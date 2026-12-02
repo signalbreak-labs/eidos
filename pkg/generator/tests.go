@@ -2,7 +2,6 @@ package generator
 
 import (
 	"go/ast"
-	"path/filepath"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
@@ -11,7 +10,9 @@ import (
 // ProviderTestFile returns the generated internal/provider/provider_test.go file
 // containing unit tests for the generated provider implementation.
 func ProviderTestFile(pir ir.ProviderIR) File {
-	path := filepath.Join("internal", "provider", "provider_test.go")
+	// File paths use forward slashes on every system: filepath.Join would write
+	// backslashes on Windows, and the recorder would not find the file.
+	const path = "internal/provider/provider_test.go"
 	return safeFile(path, func() File { return GoCodeAST(path, generateProviderTestFile(pir)) })
 }
 

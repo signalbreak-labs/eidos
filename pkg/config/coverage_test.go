@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,9 @@ func TestWriteStarterGeneratorConfigBytes_MkdirAllError(t *testing.T) {
 // TestWriteStarterGeneratorConfigBytes_CreateTempError asserts an unwritable
 // output directory surfaces the temp-file creation failure.
 func TestWriteStarterGeneratorConfigBytes_CreateTempError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ignores the permission bits that make the directory read-only")
+	}
 	tmp := t.TempDir()
 	ro := filepath.Join(tmp, "ro")
 	if err := os.MkdirAll(ro, 0o750); err != nil {
