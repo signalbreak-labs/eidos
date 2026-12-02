@@ -51,7 +51,7 @@ func TestLoad_FileURLWithHostIsRejected(t *testing.T) {
 		t.Fatalf("write spec: %v", err)
 	}
 	ctx := context.Background()
-	for _, ref := range []string{"file://specs" + filepath.ToSlash(path), "file://spec.yaml"} {
+	for _, ref := range []string{fileURL("specs", path), "file://spec.yaml"} {
 		if _, _, err := LoadSpec(ctx, ref, Options{}); err == nil || !strings.Contains(err.Error(), "names the host") {
 			t.Errorf("LoadSpec(%q) error = %v, want a host error", ref, err)
 		}
@@ -62,7 +62,7 @@ func TestLoad_FileURLWithHostIsRejected(t *testing.T) {
 			t.Errorf("LocalPath(%q) = %q, want none", ref, got)
 		}
 	}
-	if _, _, err := LoadSpec(ctx, "file://localhost"+filepath.ToSlash(path), Options{}); err != nil {
+	if _, _, err := LoadSpec(ctx, fileURL("localhost", path), Options{}); err != nil {
 		t.Errorf("file://localhost: %v", err)
 	}
 }

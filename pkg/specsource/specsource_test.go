@@ -24,6 +24,16 @@ func writeFile(t *testing.T, name, content string) string {
 	return p
 }
 
+// fileURL returns the file:// URL of an absolute path on host: on Windows,
+// file:///C:/dir/api.yaml rather than file://C:\dir\api.yaml.
+func fileURL(host, path string) string {
+	path = filepath.ToSlash(path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Host: host, Path: path}).String()
+}
+
 func TestLoadSpec_LocalFile(t *testing.T) {
 	p := writeFile(t, "api.yaml", sampleSpec)
 	data, ct, err := LoadSpec(context.Background(), p, Options{})
@@ -70,7 +80,7 @@ func TestLoadSpec_LocalSizeCap(t *testing.T) {
 
 func TestLoadSpec_FileURL(t *testing.T) {
 	p := writeFile(t, "spec.yaml", sampleSpec)
-	data, _, err := LoadSpec(context.Background(), "file://"+p, Options{})
+	data, _, err := LoadSpec(context.Background(), fileURL("", p), Options{})
 	if err != nil {
 		t.Fatalf("LoadSpec file URL: %v", err)
 	}
@@ -113,6 +123,23 @@ func TestLoadSpec_InlineFallbackSentinel(t *testing.T) {
 	}
 }
 
+// An absolute path is a file reference even when the file is missing: with
+// InlineFallback, it must not be parsed as inline content. On Windows, this
+// covers paths like C:\dir\missing.yaml, which also parse as URLs.
+func TestLoad_MissingAbsolutePathIsAFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.yaml")
+	opts := Options{InlineFallback: true}
+	if _, _, err := LoadSpec(context.Background(), missing, opts); err == nil || errors.Is(err, ErrNotASourceRef) {
+		t.Errorf("LoadSpec(%q) error = %v, want a file error", missing, err)
+	}
+	if _, err := LoadConfig(context.Background(), missing, opts); err == nil || errors.Is(err, ErrNotASourceRef) {
+		t.Errorf("LoadConfig(%q) error = %v, want a file error", missing, err)
+	}
+	if IsURL(missing) {
+		t.Errorf("IsURL(%q) = true, want false", missing)
+	}
+}
+
 func TestLoadConfig_FileAndURL(t *testing.T) {
 	p := writeFile(t, "generator.yaml", "provider:\n  name: x\n")
 	data, err := LoadConfig(context.Background(), p, Options{InlineFallback: true})
@@ -122,7 +149,7 @@ func TestLoadConfig_FileAndURL(t *testing.T) {
 	if !strings.Contains(string(data), "name: x") {
 		t.Errorf("got config %q", data)
 	}
-	data, err = LoadConfig(context.Background(), "file://"+p, Options{InlineFallback: true})
+	data, err = LoadConfig(context.Background(), fileURL("", p), Options{InlineFallback: true})
 	if err != nil {
 		t.Fatalf("LoadConfig file URL: %v", err)
 	}
@@ -169,7 +196,7 @@ func TestLocalPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("absolute path: %v", err)
 	}
-	for _, ref := range []string{path, "  " + path + "  ", (&url.URL{Scheme: "file", Path: path}).String()} {
+	for _, ref := range []string{path, "  " + path + "  ", fileURL("", path), fileURL("localhost", path)} {
 		if got, ok := LocalPath(ref); !ok || got != want {
 			t.Errorf("LocalPath(%q) = %q, %v; want %q, true", ref, got, ok, want)
 		}

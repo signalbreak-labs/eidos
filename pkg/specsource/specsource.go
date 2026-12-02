@@ -147,8 +147,8 @@ func (o *Options) ApplyEnv() error {
 // IsURL reports whether ref names a remote http(s) URL rather than a local file
 // path. Non-http(s) schemes (e.g. file://, ftp://) are not treated as remote.
 func IsURL(ref string) bool {
-	u, err := url.Parse(ref)
-	if err != nil {
+	u, ok := parseURL(ref)
+	if !ok {
 		return false
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -166,7 +166,8 @@ func LocalPath(ref string) (string, bool) {
 		return "", false
 	}
 	path := ref
-	if u, err := url.Parse(ref); err == nil {
+	if u, ok := parseURL(ref); ok {
+		var err error
 		switch strings.ToLower(u.Scheme) {
 		case "http", "https":
 			return "", false
@@ -203,7 +204,7 @@ func LoadSpec(ctx context.Context, ref string, opts Options) ([]byte, string, er
 	}
 	opts = opts.withDefaults()
 
-	if u, err := url.Parse(ref); err == nil {
+	if u, ok := parseURL(ref); ok {
 		switch strings.ToLower(u.Scheme) {
 		case "http", "https":
 			return FetchURL(ctx, ref, opts)
@@ -218,9 +219,7 @@ func LoadSpec(ctx context.Context, ref string, opts Options) ([]byte, string, er
 		// path check, then inline content.
 	}
 
-	// Absolute or explicitly relative path references.
-	if strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "./") ||
-		strings.HasPrefix(ref, "../") || strings.HasPrefix(ref, "~/") {
+	if explicitPath(ref) {
 		return readSpecFile(expandHome(ref), opts)
 	}
 
@@ -259,7 +258,7 @@ func LoadConfig(ctx context.Context, ref string, opts Options) ([]byte, error) {
 		return nil, ErrNotASourceRef
 	}
 
-	if u, err := url.Parse(ref); err == nil && strings.EqualFold(u.Scheme, "file") {
+	if u, ok := parseURL(ref); ok && strings.EqualFold(u.Scheme, "file") {
 		path, err := fileURLPath(u)
 		if err != nil {
 			return nil, err
@@ -267,9 +266,7 @@ func LoadConfig(ctx context.Context, ref string, opts Options) ([]byte, error) {
 		return readConfigFile(path, opts)
 	}
 
-	// Absolute or explicitly relative path references.
-	if strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "./") ||
-		strings.HasPrefix(ref, "../") || strings.HasPrefix(ref, "~/") {
+	if explicitPath(ref) {
 		return readConfigFile(expandHome(ref), opts)
 	}
 
@@ -366,5 +363,41 @@ func fileURLPath(u *url.URL) (string, error) {
 	if u.Path == "" {
 		return "", fmt.Errorf("file URL %q has no absolute path; use file:///absolute/path, or a plain path for a relative one", u.Redacted())
 	}
-	return expandHome(u.Path), nil
+	path := u.Path
+	// On Windows, file:///C:/specs/api.yaml has the path /C:/specs/api.yaml,
+	// which names no file until the slash before the drive letter is removed.
+	if rest, ok := strings.CutPrefix(path, "/"); ok && filepath.VolumeName(rest) != "" {
+		path = rest
+	}
+	return filepath.FromSlash(expandHome(path)), nil
+}
+
+// parseURL parses ref as a URL. A Windows path that starts with a drive letter
+// or a share is not one, although C:\specs\api.yaml parses as a URL with the
+// scheme "c".
+func parseURL(ref string) (*url.URL, bool) {
+	if filepath.VolumeName(ref) != "" {
+		return nil, false
+	}
+	u, err := url.Parse(ref)
+	return u, err == nil
+}
+
+// explicitPath reports whether ref can only be a file path: an absolute path,
+// or one relative to the working or home directory. On Windows, this includes
+// C:\specs\api.yaml and .\api.yaml.
+func explicitPath(ref string) bool {
+	if filepath.IsAbs(ref) {
+		return true
+	}
+	prefixes := []string{"/", "./", "../", "~/"}
+	if os.PathSeparator == '\\' {
+		prefixes = append(prefixes, `\`, `.\`, `..\`)
+	}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(ref, prefix) {
+			return true
+		}
+	}
+	return false
 }
