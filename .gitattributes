@@ -2,3 +2,7 @@
 # not change their line endings, as it does by default on Windows.
 /testfixtures/golden/** text eol=lf
 /examples/mycloud-provider/** text eol=lf
+
+# The docs tests compare the samples in these files with the output of the CLI.
+/README.md text eol=lf
+/docs/*.md text eol=lf
