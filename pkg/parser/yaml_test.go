@@ -345,6 +345,13 @@ func TestScalarValueTypes(t *testing.T) {
 // TestLoadersAreLinear loads documents that take minutes if any part of them is
 // read more than a constant number of times.
 func TestLoadersAreLinear(t *testing.T) {
+	// With -race, coverage counters are atomic, and the race detector tracks
+	// every one of them: the parser's loops then take over a minute although
+	// they are linear. Runs without -race (the macOS CI job, local runs) keep
+	// the check.
+	if testing.CoverMode() == "atomic" {
+		t.Skip("the time limit assumes code without atomic coverage counters")
+	}
 	const n = 200_000
 	docs := map[string]string{
 		"unterminated quote":   "a: \"x\n" + strings.Repeat("  some ordinary text line\n", n),

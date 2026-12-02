@@ -315,6 +315,10 @@ func TestPlanOperation_UnknownMediaTypeScaffolds(t *testing.T) {
 // and send a nil body reader.
 func TestBodilessCreateWiresWithoutBody(t *testing.T) {
 	r := sampleResourceIR()
+	r.CRUDMapping.Create.MediaType, r.CRUDMapping.Create.BodySchema = "", nil
+	update := *r.CRUDMapping.Update
+	update.MediaType, update.BodySchema = "", nil
+	r.CRUDMapping.Update = &update
 	plan := planResourceWiring(r)
 	if !plan.wired {
 		t.Fatalf("plan.wired = false, want true (bodiless POST create resolves)")

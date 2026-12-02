@@ -1,6 +1,7 @@
 package live_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -112,9 +113,15 @@ func runLiveProvider(t *testing.T, specName string, cfg liveConnectivityConfig) 
 		t.Fatalf("generate provider module: %v", err)
 	}
 
+	// The connectivity test is this test's own code, not generator output, so
+	// it is written directly: the Harness only accepts Go files built as syntax
+	// trees, and this one is a template.
 	liveFile := liveConnectivityFile(buildCfg, pir, cfg)
-	h := generator.Harness{OutputDir: dir}
-	if err := h.Generate([]generator.File{liveFile}); err != nil {
+	var liveSrc bytes.Buffer
+	if err := liveFile.Render(&liveSrc); err != nil {
+		t.Fatalf("render live connectivity test: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(liveFile.Path)), liveSrc.Bytes(), 0o600); err != nil {
 		t.Fatalf("inject live connectivity test: %v", err)
 	}
 

@@ -248,6 +248,55 @@ func TestResourceFiles_Multiple(t *testing.T) {
 	}
 }
 
+// sampleResourceAttributes returns the attributes of sampleResourceIR.
+func sampleResourceAttributes() []ir.AttributeIR {
+	return []ir.AttributeIR{
+		{
+			Name:     "id",
+			Computed: true,
+			Schema:   ir.SchemaIR{Type: ir.TypeString},
+		},
+		{
+			Name:     "name",
+			Required: true,
+			Schema:   ir.SchemaIR{Type: ir.TypeString},
+		},
+		{
+			Name:     "tag",
+			Optional: true,
+			Schema:   ir.SchemaIR{Type: ir.TypeString},
+		},
+		{
+			Name:     "age",
+			Optional: true,
+			Schema:   ir.SchemaIR{Type: ir.TypeInt},
+		},
+		{
+			Name:     "tags",
+			Optional: true,
+			Schema: ir.SchemaIR{
+				Collection: &ir.CollectionType{
+					Kind:        ir.List,
+					ElementType: ir.SchemaIR{Type: ir.TypeString},
+				},
+			},
+		},
+		{
+			Name:     "owner",
+			Optional: true,
+			Schema: ir.SchemaIR{
+				Attributes: []ir.AttributeIR{
+					{
+						Name:     "email",
+						Required: true,
+						Schema:   ir.SchemaIR{Type: ir.TypeString},
+					},
+				},
+			},
+		},
+	}
+}
+
 // sampleResourceIR returns a ResourceIR covering primitives, collections, and
 // nested object attributes.
 func sampleResourceIR() ir.ResourceIR {
@@ -255,61 +304,30 @@ func sampleResourceIR() ir.ResourceIR {
 		Name:        "pet",
 		TypeName:    "mycloud_pet",
 		Description: "A pet resource.",
-		Schema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{
-					Name:     "id",
-					Computed: true,
-					Schema:   ir.SchemaIR{Type: ir.TypeString},
-				},
-				{
-					Name:     "name",
-					Required: true,
-					Schema:   ir.SchemaIR{Type: ir.TypeString},
-				},
-				{
-					Name:     "tag",
-					Optional: true,
-					Schema:   ir.SchemaIR{Type: ir.TypeString},
-				},
-				{
-					Name:     "age",
-					Optional: true,
-					Schema:   ir.SchemaIR{Type: ir.TypeInt},
-				},
-				{
-					Name:     "tags",
-					Optional: true,
-					Schema: ir.SchemaIR{
-						Collection: &ir.CollectionType{
-							Kind:        ir.List,
-							ElementType: ir.SchemaIR{Type: ir.TypeString},
-						},
-					},
-				},
-				{
-					Name:     "owner",
-					Optional: true,
-					Schema: ir.SchemaIR{
-						Attributes: []ir.AttributeIR{
-							{
-								Name:     "email",
-								Required: true,
-								Schema:   ir.SchemaIR{Type: ir.TypeString},
-							},
-						},
-					},
-				},
-			},
-		},
+		Schema:      ir.ObjectSchemaIR{Attributes: sampleResourceAttributes()},
+		// Create and Update declare a JSON request body like the pipeline's pet
+		// resource does: without one they send nothing, and the mock API of the
+		// acceptance tests has no values for the import step to verify.
 		CRUDMapping: ir.CRUDMappingIR{
-			Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/pets"},
+			Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/pets", MediaType: "application/json", BodySchema: samplePetBodySchema()},
 			Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: "/pets/{id}"},
-			Update: &ir.OperationMappingIR{Method: "PUT", PathTemplate: "/pets/{id}"},
+			Update: &ir.OperationMappingIR{Method: "PUT", PathTemplate: "/pets/{id}", MediaType: "application/json", BodySchema: samplePetBodySchema()},
 			Delete: ir.OperationMappingIR{Method: "DELETE", PathTemplate: "/pets/{id}"},
 		},
 		Importable: true,
 	}
+}
+
+// samplePetBodySchema is the request body of sampleResourceIR's Create and
+// Update: the attributes that the configuration sets.
+func samplePetBodySchema() *ir.SchemaIR {
+	var body ir.SchemaIR
+	for _, attr := range sampleResourceAttributes() {
+		if !attr.Computed {
+			body.Attributes = append(body.Attributes, attr)
+		}
+	}
+	return &body
 }
 
 // sampleProviderWithResourceIR returns a ProviderIR that registers the sample
