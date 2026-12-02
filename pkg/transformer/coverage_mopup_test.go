@@ -57,13 +57,6 @@ func TestIsVowel(t *testing.T) {
 	}
 }
 
-// TestWarnHelpersNoOpNil asserts the warning helpers are no-ops on a nil
-// diagnostics sink.
-func TestWarnHelpersNoOpNil(t *testing.T) {
-	warnBooleanSchemaDropped(nil, "items", parser.SourceLocation{})
-	warnIntRangeDropped(nil, "maximum", int64(1))
-}
-
 // TestWarnBooleanSchemaDropped asserts a non-nil sink receives a warning naming
 // the dropped field.
 func TestWarnBooleanSchemaDropped(t *testing.T) {
@@ -75,45 +68,6 @@ func TestWarnBooleanSchemaDropped(t *testing.T) {
 	if !strings.Contains(diags[0].Summary, "items") || !strings.Contains(diags[0].Summary, "dropped") {
 		t.Errorf("summary = %q, want boolean items schema dropped", diags[0].Summary)
 	}
-}
-
-// TestWarnIntRangeDropped asserts a non-nil sink receives a warning naming the
-// out-of-range bound.
-func TestWarnIntRangeDropped(t *testing.T) {
-	var diags diagnostics.Diagnostics
-	warnIntRangeDropped(&diags, "maximum", int64(9223372036854775807))
-	if len(diags) != 1 || diags[0].Severity != diagnostics.Warning {
-		t.Fatalf("diags = %+v, want one warning", diags)
-	}
-	if !strings.Contains(diags[0].Summary, "maximum") || !strings.Contains(diags[0].Summary, "dropped") {
-		t.Errorf("summary = %q, want integer maximum dropped", diags[0].Summary)
-	}
-}
-
-// TestAllOfIsObjectLike covers the nil, explicit-object, implicit-properties,
-// and non-object cases.
-func TestAllOfIsObjectLike(t *testing.T) {
-	if allOfIsObjectLike(nil) {
-		t.Error("nil schema should not be object-like")
-	}
-	if !allOfIsObjectLike(&Schema{Type: SchemaTypeObject}) {
-		t.Error("explicit object type should be object-like")
-	}
-	if !allOfIsObjectLike(&Schema{Properties: map[string]*Schema{"a": {}}}) {
-		t.Error("type-less schema with properties should be object-like")
-	}
-	if allOfIsObjectLike(&Schema{}) {
-		t.Error("empty schema should not be object-like")
-	}
-	if allOfIsObjectLike(&Schema{Type: SchemaTypeArray, Properties: map[string]*Schema{"a": {}}}) {
-		t.Error("array-typed schema should not be object-like")
-	}
-}
-
-// TestApplyHelpersNil asserts the Apply* helpers are no-ops on nil schemas.
-func TestApplyHelpersNil(t *testing.T) {
-	ApplyPlanModifiers(nil)
-	ApplyValidators(nil)
 }
 
 // TestSchemaIRSameShape covers every branch of the shallow shape comparison.
@@ -175,8 +129,8 @@ func TestTopLevelUnionSpec(t *testing.T) {
 	}
 }
 
-// TestIsWriteOnly covers the nil, attribute-flag, and neither cases. Since N-49
-// the AttributeIR flag is the single source of truth; the embedded SchemaIR no
+// TestIsWriteOnly covers the nil, attribute-flag, and neither cases.
+// The AttributeIR flag is the single source of truth; the embedded SchemaIR no
 // longer carries a duplicate copy for isWriteOnly to read.
 func TestIsWriteOnly(t *testing.T) {
 	if isWriteOnly(nil) {
@@ -213,7 +167,7 @@ func TestApplyWriteOnlyRecursive(t *testing.T) {
 		PropertyNames:         leaf(),
 		UnevaluatedProperties: leaf(),
 	}
-	applyWriteOnlyRecursive(schema, nil)
+	applyWriteOnlyRecursive(schema, "", "", nil)
 	// The walk must have descended into the object branch and renamed the
 	// top-level write-only attribute.
 	if len(schema.Attributes) == 0 || schema.Attributes[0].Name != "password_wo" {

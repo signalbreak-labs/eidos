@@ -1,0 +1,61 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import "github.com/hashicorp/terraform-plugin-framework/action"
+
+// TestCreateDepartmentAction_Invoke_Happy exercises CreateDepartmentAction.invokeRemote against an httptest mock: happy path returns the success status with no errors; the response body is not decoded.
+func TestCreateDepartmentAction_Invoke_Happy(t *testing.T) {
+	r := &CreateDepartmentAction{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/departments"}, 200, "{}"))}
+	m := CreateDepartmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestCreateDepartmentAction_Invoke_NilClient exercises CreateDepartmentAction.invokeRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestCreateDepartmentAction_Invoke_NilClient(t *testing.T) {
+	r := &CreateDepartmentAction{}
+	m := CreateDepartmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestCreateDepartmentAction_Invoke_BuildError exercises CreateDepartmentAction.invokeRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestCreateDepartmentAction_Invoke_BuildError(t *testing.T) {
+	r := &CreateDepartmentAction{client: newMalformedBaseURLClient(t)}
+	m := CreateDepartmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestCreateDepartmentAction_Invoke_SendError exercises CreateDepartmentAction.invokeRemote against an httptest mock: transport error surfaces Could not send request.
+func TestCreateDepartmentAction_Invoke_SendError(t *testing.T) {
+	r := &CreateDepartmentAction{client: newTransportErrorClient(t)}
+	m := CreateDepartmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestCreateDepartmentAction_Invoke_APIError exercises CreateDepartmentAction.invokeRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestCreateDepartmentAction_Invoke_APIError(t *testing.T) {
+	r := &CreateDepartmentAction{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := CreateDepartmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error invoking circular-references-api_create_department")
+}
+
+// TestCreateDepartmentAction_Invoke_APIErrorReadBody exercises CreateDepartmentAction.invokeRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestCreateDepartmentAction_Invoke_APIErrorReadBody(t *testing.T) {
+	r := &CreateDepartmentAction{client: newMockClientReadErrorBody(t, 500)}
+	m := CreateDepartmentActionModel{}
+	resp := &action.InvokeResponse{}
+	r.invokeRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

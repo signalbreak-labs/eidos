@@ -1,0 +1,30 @@
+---
+page_title: "link-example-api_get_user Data Source - link-example-api"
+subcategory: ""
+description: |-
+  Get a user
+---
+
+# link-example-api_get_user Data Source
+
+Get a user
+
+~> **Note:** This data source is not yet wired to a remote API endpoint. Invoking it fails with an explicit "not wired" diagnostic instead of calling the API. The OpenAPI operations it was inferred from could not be resolved into a complete mapping; consult the eidos generation warnings for the exact cause.
+
+## Example Usage
+
+```terraform
+data "link-example-api_get_user" "example" {
+  user_id = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `user_id` (String, required)
+
+

@@ -11,7 +11,6 @@ func TestFunctionIRRoundTrip(t *testing.T) {
 		TypeName:        "format_arn",
 		Description:     "Formats an ARN from parts.",
 		Variadic:        false,
-		Tags:            []string{"utility"},
 		SourceOperation: "formatArn",
 		Arguments: []AttributeIR{
 			{Name: "service", Schema: SchemaIR{Type: TypeString}},

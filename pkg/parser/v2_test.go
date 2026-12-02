@@ -159,7 +159,9 @@ info:
 host: api.example.com
 basePath: /v1
 `,
-			want: []string{"//api.example.com/v1"},
+			want:             []string{"https://api.example.com/v1"},
+			wantDiag:         "uses https",
+			wantDiagSeverity: SeverityWarning,
 		},
 		{
 			name: "host only",
@@ -169,7 +171,9 @@ info:
   version: "1.0.0"
 host: api.example.com
 `,
-			want: []string{"//api.example.com/"},
+			want:             []string{"https://api.example.com/"},
+			wantDiag:         "uses https",
+			wantDiagSeverity: SeverityWarning,
 		},
 		{
 			name: "basePath only",
@@ -179,7 +183,40 @@ info:
   version: "1.0.0"
 basePath: /v1
 `,
-			want: []string{"/v1"},
+			want:             []string{"/v1"},
+			wantDiag:         "host",
+			wantDiagSeverity: SeverityWarning,
+		},
+		{
+			name: "basePath without a leading slash",
+			spec: `swagger: "2.0"
+host: api.example.com
+basePath: v1
+schemes: [https]
+`,
+			want:             []string{"https://api.example.com/v1"},
+			wantDiag:         "must start with a slash",
+			wantDiagSeverity: SeverityWarning,
+		},
+		{
+			name: "host with a scheme",
+			spec: `swagger: "2.0"
+host: http://api.example.com
+`,
+			want:             []string{"http://api.example.com/"},
+			wantDiag:         "must not include a scheme",
+			wantDiagSeverity: SeverityWarning,
+		},
+		{
+			name: "schemes common to every operation replace missing document schemes",
+			spec: `swagger: "2.0"
+host: api.example.com
+paths:
+  /a:
+    get: {schemes: [http, https]}
+    post: {schemes: [https]}
+`,
+			want: []string{"https://api.example.com/"},
 		},
 		{
 			name: "schemes without host degrades to relative basePath",
@@ -836,12 +873,12 @@ info:
 produces: not-a-sequence
 consumes:
   - application/json
-  - 123
+  - [text/plain]
 paths:
   /pets:
     get:
       produces:
-        - 456
+        - [text/plain]
       responses:
         "200":
           description: OK
@@ -1264,7 +1301,7 @@ paths:
 	}{
 		"petId":  {style: "simple", explode: false},
 		"tags":   {style: "form", explode: true},
-		"values": {style: "", explode: false},
+		"values": {style: "tab", explode: false},
 	}
 	for _, p := range params {
 		w, ok := want[p.Name]
@@ -1275,8 +1312,8 @@ paths:
 		if p.Style != w.style {
 			t.Errorf("%s style = %q, want %q", p.Name, p.Style, w.style)
 		}
-		if p.Explode != w.explode {
-			t.Errorf("%s explode = %v, want %v", p.Name, p.Explode, w.explode)
+		if explodes(&p) != w.explode {
+			t.Errorf("%s explode = %v, want %v", p.Name, explodes(&p), w.explode)
 		}
 		if p.Name == "values" {
 			if p.Extensions == nil || p.Extensions["x-collectionFormat"] != "tsv" {
@@ -1495,12 +1532,12 @@ func TestConvertV2ScalarTypeMismatches(t *testing.T) {
 info:
   title: Mismatch API
   version: "1.0.0"
-  description: 42
-host: 123
-basePath: true
+  description: {en: text}
+host: [a, b]
+basePath: null
 schemes:
   - http
-  - 456
+  - [https]
 paths:
   /pets:
     get:
@@ -1521,10 +1558,10 @@ definitions:
     uniqueItems: 1
     required:
       - name
-      - 123
+      - {id: true}
 securityDefinitions:
   apiKey:
-    type: 789
+    type: [apiKey]
     in: header
     name: X-API-Key
 `)
@@ -1578,15 +1615,15 @@ info:
   title: Deep Mismatch API
   version: "1.0.0"
 externalDocs:
-  description: 5
-  url: 7
+  description: [5]
+  url: [7]
 paths:
   /pets:
     get:
       summary: list
       externalDocs:
-        description: 11
-        url: 13
+        description: [11]
+        url: [13]
       parameters:
         - name: tags
           in: query
@@ -1598,8 +1635,8 @@ paths:
         200:
           description: OK
         201:
-          $ref: 123
-          description: 9
+          $ref: [123]
+          description: [9]
         202:
           description: also ok
           schema:
@@ -1700,13 +1737,13 @@ definitions:
 		t.Errorf("example.value not preserved as 2-element slice, got %#v", exFoo.Value)
 	}
 
-	// Non-string collectionFormat must coerce to empty (no panic) and warn; it maps
-	// to Parameter.Style, which must remain unset for the bad value.
+	// A collectionFormat that is not a string is ignored with a warning, which
+	// leaves the Swagger 2.0 default for an array: csv.
 	if len(spec.Paths["/pets"].Get.Parameters) == 0 {
 		t.Fatalf("missing operation parameters")
 	}
-	if style := spec.Paths["/pets"].Get.Parameters[0].Style; style != "" {
-		t.Errorf("non-string collectionFormat should leave Style empty, got %q", style)
+	if style := spec.Paths["/pets"].Get.Parameters[0].Style; style != "form" {
+		t.Errorf("non-string collectionFormat should leave the default style, got %q", style)
 	}
 }
 
@@ -1834,7 +1871,7 @@ definitions:
 }
 
 // TestConvertV2PathItemRef asserts a Swagger 2.0 path-item $ref is preserved
-// rather than silently dropped (N-8).
+// rather than silently dropped.
 func TestConvertV2PathItemRef(t *testing.T) {
 	data := []byte(`swagger: "2.0"
 info:
@@ -1873,7 +1910,7 @@ paths:
 }
 
 // TestConvertV2OperationSchemesWarns asserts an operation-level schemes override
-// that differs from the document schemes is surfaced as a warning (N-9).
+// that differs from the document schemes is surfaced as a warning.
 func TestConvertV2OperationSchemesWarns(t *testing.T) {
 	data := []byte(`swagger: "2.0"
 info:
@@ -1917,7 +1954,7 @@ paths:
 }
 
 // TestConvertV2OperationSchemesMatchingNoWarn asserts an operation-level schemes
-// override that matches the document schemes produces no warning (N-9).
+// override that matches the document schemes produces no warning.
 func TestConvertV2OperationSchemesMatchingNoWarn(t *testing.T) {
 	data := []byte(`swagger: "2.0"
 info:
@@ -1953,7 +1990,7 @@ paths:
 }
 
 // TestValidateNonStringRefErrors asserts a non-string $ref value is reported as
-// an error rather than passing silently (N-10).
+// an error rather than passing silently.
 func TestValidateNonStringRefErrors(t *testing.T) {
 	data := []byte(`openapi: 3.0.3
 info:
@@ -1969,7 +2006,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: 123
+                $ref: [123]
 `)
 	node, err := LoadFile("badref.yaml", data)
 	if err != nil {

@@ -1,0 +1,319 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestGroupResource_Create_Happy exercises GroupResource.createRemote against an httptest mock: happy path returns the success status and an identifier in the body.
+func TestGroupResource_Create_Happy(t *testing.T) {
+	r := &GroupResource{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/v1/groups"}, 201, "{\"name\":\"example-id\"}"))}
+	m := GroupResourceModel{}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGroupResource_Create_NilClient exercises GroupResource.createRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestGroupResource_Create_NilClient(t *testing.T) {
+	r := &GroupResource{}
+	m := GroupResourceModel{}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestGroupResource_Create_BuildError exercises GroupResource.createRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestGroupResource_Create_BuildError(t *testing.T) {
+	r := &GroupResource{client: newMalformedBaseURLClient(t)}
+	m := GroupResourceModel{}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestGroupResource_Create_SendError exercises GroupResource.createRemote against an httptest mock: transport error surfaces Could not send request.
+func TestGroupResource_Create_SendError(t *testing.T) {
+	r := &GroupResource{client: newTransportErrorClient(t)}
+	m := GroupResourceModel{}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestGroupResource_Create_APIError exercises GroupResource.createRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestGroupResource_Create_APIError(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := GroupResourceModel{}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error creating nested-unions_group")
+}
+
+// TestGroupResource_Create_APIErrorReadBody exercises GroupResource.createRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestGroupResource_Create_APIErrorReadBody(t *testing.T) {
+	r := &GroupResource{client: newMockClientReadErrorBody(t, 500)}
+	m := GroupResourceModel{}
+	resp := &resource.CreateResponse{}
+	r.createRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestGroupResource_Create_InvalidJSON exercises GroupResource.createRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestGroupResource_Create_InvalidJSON(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 200, "{{")}
+	m := GroupResourceModel{}
+	resp := &resource.CreateResponse{}
+	created := r.createRemote(context.Background(), &m, resp)
+	if !created {
+		t.Fatalf("the API accepted the request, so created must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestGroupResource_Read_Happy exercises GroupResource.readRemote against an httptest mock: happy path returns the success status and reports removed=false with no errors.
+func TestGroupResource_Read_Happy(t *testing.T) {
+	r := &GroupResource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/v1/groups/example-id"}, 200, "{\"name\":\"example-id\"}"))}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed := r.readRemote(context.Background(), &m, resp)
+	if removed {
+		t.Fatalf("expected removed=false on happy path")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGroupResource_Read_NilClient exercises GroupResource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestGroupResource_Read_NilClient(t *testing.T) {
+	r := &GroupResource{}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestGroupResource_Read_BuildError exercises GroupResource.readRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestGroupResource_Read_BuildError(t *testing.T) {
+	r := &GroupResource{client: newMalformedBaseURLClient(t)}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestGroupResource_Read_SendError exercises GroupResource.readRemote against an httptest mock: transport error surfaces Could not send request.
+func TestGroupResource_Read_SendError(t *testing.T) {
+	r := &GroupResource{client: newTransportErrorClient(t)}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestGroupResource_Read_NotFound exercises GroupResource.readRemote against an httptest mock: 404 reports removed=true with no error so the framework drops the resource from state.
+func TestGroupResource_Read_NotFound(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 404, "")}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	removed := r.readRemote(context.Background(), &m, resp)
+	if !removed {
+		t.Fatalf("expected removed=true on 404")
+	}
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGroupResource_Read_APIError exercises GroupResource.readRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestGroupResource_Read_APIError(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error reading nested-unions_group")
+}
+
+// TestGroupResource_Read_APIErrorReadBody exercises GroupResource.readRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestGroupResource_Read_APIErrorReadBody(t *testing.T) {
+	r := &GroupResource{client: newMockClientReadErrorBody(t, 500)}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestGroupResource_Read_InvalidJSON exercises GroupResource.readRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestGroupResource_Read_InvalidJSON(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 200, "{{")}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestGroupResource_Read_MapError exercises GroupResource.readRemote against an httptest mock: success status with a wrong-typed identifier surfaces Could not map response to state.
+func TestGroupResource_Read_MapError(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 200, "{\"name\":12345}")}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not map response to state")
+}
+
+// TestGroupResource_Read_MissingPathValue exercises GroupResource.readRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestGroupResource_Read_MissingPathValue(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 404, "")}
+	m := GroupResourceModel{}
+	resp := &resource.ReadResponse{}
+	r.readRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestGroupResource_Update_MissingPathValue exercises GroupResource.updateRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestGroupResource_Update_MissingPathValue(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 404, "")}
+	m := GroupResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GroupResourceModel{}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestGroupResource_Update_Happy exercises GroupResource.updateRemote against an httptest mock: happy path returns the success status with no errors.
+func TestGroupResource_Update_Happy(t *testing.T) {
+	r := &GroupResource{client: newMockClient(t, respondTo(t, wantRequest{method: "PUT", path: "/v1/groups/example-id"}, 200, "{\"name\":\"example-id\"}"))}
+	m := GroupResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GroupResourceModel{Name: types.StringValue("example-id")}, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGroupResource_Update_NilClient exercises GroupResource.updateRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestGroupResource_Update_NilClient(t *testing.T) {
+	r := &GroupResource{}
+	m := GroupResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GroupResourceModel{Name: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestGroupResource_Update_BuildError exercises GroupResource.updateRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestGroupResource_Update_BuildError(t *testing.T) {
+	r := &GroupResource{client: newMalformedBaseURLClient(t)}
+	m := GroupResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GroupResourceModel{Name: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestGroupResource_Update_SendError exercises GroupResource.updateRemote against an httptest mock: transport error surfaces Could not send request.
+func TestGroupResource_Update_SendError(t *testing.T) {
+	r := &GroupResource{client: newTransportErrorClient(t)}
+	m := GroupResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GroupResourceModel{Name: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestGroupResource_Update_APIError exercises GroupResource.updateRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestGroupResource_Update_APIError(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := GroupResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GroupResourceModel{Name: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error updating nested-unions_group")
+}
+
+// TestGroupResource_Update_APIErrorReadBody exercises GroupResource.updateRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestGroupResource_Update_APIErrorReadBody(t *testing.T) {
+	r := &GroupResource{client: newMockClientReadErrorBody(t, 500)}
+	m := GroupResourceModel{}
+	resp := &resource.UpdateResponse{}
+	r.updateRemote(context.Background(), &m, &GroupResourceModel{Name: types.StringValue("example-id")}, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestGroupResource_Update_InvalidJSON exercises GroupResource.updateRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestGroupResource_Update_InvalidJSON(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 200, "{{")}
+	m := GroupResourceModel{}
+	resp := &resource.UpdateResponse{}
+	updated := r.updateRemote(context.Background(), &m, &GroupResourceModel{Name: types.StringValue("example-id")}, resp)
+	if !updated {
+		t.Fatalf("the API accepted the request, so updated must be true")
+	}
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}
+
+// TestGroupResource_Delete_MissingPathValue exercises GroupResource.deleteRemote against an httptest mock: a missing value for the request path is reported instead of sending the request.
+func TestGroupResource_Delete_MissingPathValue(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 404, "")}
+	m := GroupResourceModel{}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "so the request path")
+}
+
+// TestGroupResource_Delete_Happy exercises GroupResource.deleteRemote against an httptest mock: happy path returns the success status with no errors.
+func TestGroupResource_Delete_Happy(t *testing.T) {
+	r := &GroupResource{client: newMockClient(t, respondTo(t, wantRequest{method: "DELETE", path: "/v1/groups/example-id"}, 200, "{\"name\":\"example-id\"}"))}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGroupResource_Delete_NilClient exercises GroupResource.deleteRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestGroupResource_Delete_NilClient(t *testing.T) {
+	r := &GroupResource{}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestGroupResource_Delete_BuildError exercises GroupResource.deleteRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestGroupResource_Delete_BuildError(t *testing.T) {
+	r := &GroupResource{client: newMalformedBaseURLClient(t)}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestGroupResource_Delete_SendError exercises GroupResource.deleteRemote against an httptest mock: transport error surfaces Could not send request.
+func TestGroupResource_Delete_SendError(t *testing.T) {
+	r := &GroupResource{client: newTransportErrorClient(t)}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestGroupResource_Delete_NotFoundSuccess exercises GroupResource.deleteRemote against an httptest mock: 404 is treated as already deleted and surfaces no error.
+func TestGroupResource_Delete_NotFoundSuccess(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 404, "")}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+}
+
+// TestGroupResource_Delete_APIError exercises GroupResource.deleteRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestGroupResource_Delete_APIError(t *testing.T) {
+	r := &GroupResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error deleting nested-unions_group")
+}
+
+// TestGroupResource_Delete_APIErrorReadBody exercises GroupResource.deleteRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestGroupResource_Delete_APIErrorReadBody(t *testing.T) {
+	r := &GroupResource{client: newMockClientReadErrorBody(t, 500)}
+	m := GroupResourceModel{Name: types.StringValue("example-id")}
+	resp := &resource.DeleteResponse{}
+	r.deleteRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}

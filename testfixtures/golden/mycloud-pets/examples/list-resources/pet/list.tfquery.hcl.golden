@@ -1,0 +1,7 @@
+list "mycloud-pets_pet" "example" {
+  provider = mycloud-pets
+  limit    = 100
+  config {
+    limit = 0
+  }
+}

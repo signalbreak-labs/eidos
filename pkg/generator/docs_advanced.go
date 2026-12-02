@@ -13,19 +13,23 @@ import (
 // Terraform action.
 func ActionDocsFile(a ir.ActionIR) File {
 	path := fmt.Sprintf("docs/actions/%s.md", naming.SnakeCase(a.Name))
-	arguments, _, blocks, nested := renderDocsSections(a.ConfigSchema.Attributes, a.ConfigSchema.Attributes, a.ConfigSchema.Blocks)
-	data := map[string]any{
-		"ActionName":      actionDocsTypeName(a),
-		"ProviderName":    providerDocsTypeNameFromAction(a),
-		"Description":     escapeDescription(a.Description),
-		"DescriptionBody": bodyDescription(a.Description),
-		"ExampleHCL":      trimTrailingNewline(generateActionExampleHCL(a)),
-		"Arguments":       arguments,
-		"Blocks":          blocks,
-		"NestedSchemas":   nested,
-		"Notes":           actionDocsNotes(a),
-	}
-	return Template(path, actionTemplate, data)
+	return safeFile(path, func() File {
+		attrs := withoutSecrecy(a.ConfigSchema.Attributes)
+		arguments, _, blocks, nested := renderDocsSections(attrs, attrs, a.ConfigSchema.Blocks)
+		data := map[string]any{
+			"ActionName":      actionDocsTypeName(a),
+			"ProviderName":    providerDocsTypeNameFromAction(a),
+			"Description":     plainTextSummary(a.Description),
+			"Subcategory":     docsSubcategory(a.Docs),
+			"DescriptionBody": pageBody(a.Description, a.Docs),
+			"ExampleHCL":      trimTrailingNewline(generateActionExampleHCL(a)),
+			"Arguments":       arguments,
+			"Blocks":          blocks,
+			"NestedSchemas":   nested,
+			"Notes":           actionDocsNotes(a),
+		}
+		return Template(path, actionTemplate, data)
+	})
 }
 
 // ActionDocsFiles returns the generated action documentation files for all
@@ -43,22 +47,25 @@ func ActionDocsFiles(actions []ir.ActionIR) []File {
 // resource.
 func EphemeralResourceDocsFile(er ir.EphemeralResourceIR) File {
 	path := fmt.Sprintf("docs/ephemeral-resources/%s.md", naming.SnakeCase(er.Name))
-	merged := ephemeralMergedAttributes(er)
-	mergedBlocks := ephemeralMergedBlocks(er)
-	arguments, attributes, blocks, nested := renderDocsSections(merged, merged, mergedBlocks)
-	data := map[string]any{
-		"EphemeralResourceName": ephemeralResourceDocsTypeName(er),
-		"ProviderName":          providerDocsTypeNameFromEphemeralResource(er),
-		"Description":           escapeDescription(er.Description),
-		"DescriptionBody":       bodyDescription(er.Description),
-		"ExampleHCL":            trimTrailingNewline(generateEphemeralResourceExampleHCL(er)),
-		"Arguments":             arguments,
-		"Attributes":            attributes,
-		"Blocks":                blocks,
-		"NestedSchemas":         nested,
-		"Notes":                 ephemeralResourceDocsNotes(er),
-	}
-	return Template(path, ephemeralResourceTemplate, data)
+	return safeFile(path, func() File {
+		merged := ephemeralMergedAttributes(er)
+		mergedBlocks := ephemeralMergedBlocks(er)
+		arguments, attributes, blocks, nested := renderDocsSections(merged, merged, mergedBlocks)
+		data := map[string]any{
+			"EphemeralResourceName": ephemeralResourceDocsTypeName(er),
+			"ProviderName":          providerDocsTypeNameFromEphemeralResource(er),
+			"Description":           plainTextSummary(er.Description),
+			"Subcategory":           docsSubcategory(er.Docs),
+			"DescriptionBody":       pageBody(er.Description, er.Docs),
+			"ExampleHCL":            trimTrailingNewline(generateEphemeralResourceExampleHCL(er)),
+			"Arguments":             arguments,
+			"Attributes":            attributes,
+			"Blocks":                blocks,
+			"NestedSchemas":         nested,
+			"Notes":                 ephemeralResourceDocsNotes(er),
+		}
+		return Template(path, ephemeralResourceTemplate, data)
+	})
 }
 
 // EphemeralResourceDocsFiles returns the generated ephemeral resource
@@ -76,20 +83,23 @@ func EphemeralResourceDocsFiles(ers []ir.EphemeralResourceIR) []File {
 // for a single Terraform list resource.
 func ListResourceDocsFile(lr ir.ListResourceIR) File {
 	path := fmt.Sprintf("docs/list-resources/%s.md", naming.SnakeCase(lr.Name))
-	arguments, attributes, blocks, nested := renderDocsSections(lr.ConfigSchema.Attributes, lr.IdentitySchema.Attributes, lr.ConfigSchema.Blocks)
-	data := map[string]any{
-		"ListResourceName": listResourceDocsTypeName(lr),
-		"ProviderName":     providerDocsTypeNameFromListResource(lr),
-		"Description":      escapeDescription(lr.Description),
-		"DescriptionBody":  bodyDescription(lr.Description),
-		"ExampleHCL":       trimTrailingNewline(generateListResourceExampleHCL(lr)),
-		"Arguments":        arguments,
-		"Attributes":       attributes,
-		"Blocks":           blocks,
-		"NestedSchemas":    nested,
-		"Notes":            listResourceDocsNotes(lr),
-	}
-	return Template(path, listResourceTemplate, data)
+	return safeFile(path, func() File {
+		arguments, attributes, blocks, nested := renderDocsSections(withoutSecrecy(lr.ConfigSchema.Attributes), withoutSecrecy(lr.IdentitySchema.Attributes), lr.ConfigSchema.Blocks)
+		data := map[string]any{
+			"ListResourceName": listResourceDocsTypeName(lr),
+			"ProviderName":     providerDocsTypeNameFromListResource(lr),
+			"Description":      plainTextSummary(lr.Description),
+			"Subcategory":      docsSubcategory(lr.Docs),
+			"DescriptionBody":  pageBody(lr.Description, lr.Docs),
+			"ExampleHCL":       trimTrailingNewline(generateListResourceExampleHCL(lr)),
+			"Arguments":        arguments,
+			"Attributes":       attributes,
+			"Blocks":           blocks,
+			"NestedSchemas":    nested,
+			"Notes":            listResourceDocsNotes(lr),
+		}
+		return Template(path, listResourceTemplate, data)
+	})
 }
 
 // ListResourceDocsFiles returns the generated list resource documentation files
@@ -114,19 +124,22 @@ func ListResourceDocsFiles(lrs []ir.ListResourceIR) []File {
 // names are not required to include a provider prefix.
 func FunctionDocsFile(fn ir.FunctionIR, providerName string) File {
 	path := fmt.Sprintf("docs/functions/%s.md", naming.SnakeCase(fn.Name))
-	data := map[string]any{
-		"FunctionName":    functionDocsTypeName(fn),
-		"ProviderName":    strings.TrimSpace(providerName),
-		"Description":     escapeDescription(fn.Description),
-		"DescriptionBody": bodyDescription(fn.Description),
-		"ExampleHCL":      trimTrailingNewline(generateFunctionExampleHCL(fn, providerName)),
-		"SignatureArgs":   renderFunctionSignatureArgs(fn),
-		"ArgumentDetails": renderFunctionParameters(fn),
-		"ReturnType":      schemaTypeName(fn.ReturnType),
-		"Variadic":        fn.Variadic,
-		"Notes":           functionDocsNotes(),
-	}
-	return Template(path, functionTemplate, data)
+	return safeFile(path, func() File {
+		data := map[string]any{
+			"FunctionName":    functionDocsTypeName(fn),
+			"ProviderName":    strings.TrimSpace(providerName),
+			"Description":     plainTextSummary(fn.Description),
+			"Subcategory":     docsSubcategory(fn.Docs),
+			"DescriptionBody": pageBody(fn.Description, fn.Docs),
+			"ExampleHCL":      trimTrailingNewline(generateFunctionExampleHCL(fn, providerName)),
+			"SignatureArgs":   renderFunctionSignatureArgs(fn),
+			"ArgumentDetails": renderFunctionParameters(fn),
+			"ReturnType":      schemaTypeName(fn.ReturnType),
+			"Variadic":        fn.Variadic,
+			"Notes":           functionDocsNotes(),
+		}
+		return Template(path, functionTemplate, data)
+	})
 }
 
 // FunctionDocsFiles returns the generated function documentation files for all
@@ -185,7 +198,7 @@ func functionDocsTypeName(fn ir.FunctionIR) string {
 // a single docs/actions/<name>.md file.
 const actionTemplate = `---
 page_title: "{{.ActionName}} Action - {{.ProviderName}}"
-subcategory: ""
+subcategory: {{.Subcategory}}
 description: |-
   {{.Description}}
 ---
@@ -225,7 +238,7 @@ The following arguments are supported:
 // and body for a single docs/ephemeral-resources/<name>.md file.
 const ephemeralResourceTemplate = `---
 page_title: "{{.EphemeralResourceName}} Ephemeral Resource - {{.ProviderName}}"
-subcategory: ""
+subcategory: {{.Subcategory}}
 description: |-
   {{.Description}}
 ---
@@ -275,7 +288,7 @@ In addition to all arguments above, the following computed attributes are export
 // body for a single docs/list-resources/<name>.md file.
 const listResourceTemplate = `---
 page_title: "{{.ListResourceName}} List Resource - {{.ProviderName}}"
-subcategory: ""
+subcategory: {{.Subcategory}}
 description: |-
   {{.Description}}
 ---
@@ -323,7 +336,7 @@ The following identity attributes are exported for each matching result:
 // for a single docs/functions/<name>.md file.
 const functionTemplate = `---
 page_title: "{{.FunctionName}} Function - {{.ProviderName}}"
-subcategory: ""
+subcategory: {{.Subcategory}}
 description: |-
   {{.Description}}
 ---
@@ -361,7 +374,7 @@ The function returns a value of type ` + "`{{.ReturnType}}`" + `.
 // resource. List resources are queried via `list` blocks in .tfquery.hcl files
 // (see the Terraform `list` block reference), not a top-level `query` block;
 // the previous `query "<type>" "example" { ... }` form was invalid HCL that
-// Terraform would reject (M-17). The provider-specific config arguments live
+// Terraform would reject. The provider-specific config arguments live
 // in a nested `config` block.
 func generateListResourceExampleHCL(lr ir.ListResourceIR) string {
 	var h hclBuilder
@@ -509,7 +522,7 @@ func renderFunctionParameters(fn ir.FunctionIR) string {
 		fmt.Fprintf(&b, "* `%s` (%s)", name, schemaTypeName(arg.Schema))
 		// Prefer MarkdownDescription over Description, matching the precedence
 		// used everywhere else in the generator (e.g. ephemeralAttributeValues).
-		// The prior order preferred plain Description (L-34).
+		// The prior order preferred plain Description.
 		if arg.MarkdownDescription != "" {
 			fmt.Fprintf(&b, " - %s", escapeDescription(arg.MarkdownDescription))
 		} else if arg.Description != "" {

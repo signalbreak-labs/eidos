@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"errors"
-	"os"
 
 	"github.com/signalbreak-labs/eidos/pkg/specsource"
 )
@@ -16,16 +15,11 @@ import (
 // working.
 //
 // The resolution and the hardened remote fetch live in pkg/specsource, shared
-// with the CLI (N-62) so the two entry points cannot drift again (file://
-// support once existed in one and not the other). Remote http(s) fetches are
-// https-only by default (http is opt-in via EIDOS_SPEC_ALLOW_HTTP=1), an SSRF
-// guard rejects private/loopback/link-local hosts (relaxed for the initial host
-// only via EIDOS_SPEC_ALLOW_PRIVATE=1, never on redirect targets) and pins the
-// validated IPs so a DNS rebind cannot redirect the dial (N-55), the fetch runs
-// on the handler's context so a client disconnect aborts it (N-53), a 30s
-// timeout bounds it, and a 10 MiB response cap guards memory. Credentials are
-// never accepted via the spec reference; pass inline content or a local file
-// instead.
+// with the CLI so the two entry points cannot drift apart. A tool argument is
+// model-supplied, so unlike the CLI the tools only read regular files. The
+// EIDOS_SPEC_* environment variables let the operator relax the limits (see
+// specsource.Options.ApplyEnv). Credentials are never accepted via the spec
+// reference; pass inline content or a local file instead.
 
 // errNotASourceRef signals that a string is not a file path or URL and should be
 // treated as inline spec content by the caller. It aliases the shared sentinel
@@ -35,9 +29,13 @@ var errNotASourceRef = specsource.ErrNotASourceRef
 // loadSpecRef loads spec bytes from a local file path, a file:// URL, or an
 // http(s):// URL, returning errNotASourceRef when the string is not a source
 // reference so the caller can fall back to inline-content handling. It runs on
-// ctx so an aborted request cancels an in-flight remote fetch (N-53).
+// ctx so an aborted request cancels an in-flight remote fetch.
 func loadSpecRef(ctx context.Context, ref string) ([]byte, string, string, error) {
-	data, contentType, err := specsource.LoadSpec(ctx, ref, mcpSpecOptions(true))
+	opts, err := mcpSpecOptions()
+	if err != nil {
+		return nil, "", "", err
+	}
+	data, contentType, err := specsource.LoadSpec(ctx, ref, opts)
 	if errors.Is(err, specsource.ErrNotASourceRef) {
 		return nil, "", "", errNotASourceRef
 	}
@@ -60,21 +58,23 @@ func loadSpecRef(ctx context.Context, ref string) ([]byte, string, string, error
 // loadSpecBytes so an LLM can hand the `config` argument the same ways it hands
 // the `spec` argument).
 func loadConfigRef(ctx context.Context, ref string) ([]byte, error) {
-	data, err := specsource.LoadConfig(ctx, ref, mcpSpecOptions(true))
+	opts, err := mcpSpecOptions()
+	if err != nil {
+		return nil, err
+	}
+	data, err := specsource.LoadConfig(ctx, ref, opts)
 	if errors.Is(err, specsource.ErrNotASourceRef) {
 		return nil, errNotASourceRef
 	}
 	return data, err
 }
 
-// mcpSpecOptions builds the shared specsource options for the MCP tools: the
-// https/http and private-host escape hatches come from the same environment
-// variables the CLI honors, and strings that are not source references fall
-// back to inline-content handling.
-func mcpSpecOptions(inlineFallback bool) specsource.Options {
-	return specsource.Options{
-		AllowHTTP:      os.Getenv("EIDOS_SPEC_ALLOW_HTTP") == "1",
-		AllowPrivate:   os.Getenv("EIDOS_SPEC_ALLOW_PRIVATE") == "1",
-		InlineFallback: inlineFallback,
+// mcpSpecOptions builds the shared specsource options for the MCP tools. A
+// string that is not a source reference falls back to inline content.
+func mcpSpecOptions() (specsource.Options, error) {
+	opts := specsource.Options{InlineFallback: true, RegularFilesOnly: true}
+	if err := opts.ApplyEnv(); err != nil {
+		return specsource.Options{}, err
 	}
+	return opts, nil
 }

@@ -1,0 +1,45 @@
+---
+page_title: "mycloud-pets_pet Resource - mycloud-pets"
+subcategory: ""
+description: |-
+  Create a pet
+---
+
+# mycloud-pets_pet Resource
+
+Create a pet
+
+~> **Note:** The update operation for this resource is not wired to a remote API endpoint: the API spec exposes no usable update mapping. Changing any configuration attribute triggers a resource replacement (all config-settable attributes carry a RequiresReplace plan modifier); create, read, and delete remain functional.
+
+## Example Usage
+
+```terraform
+resource "mycloud-pets_pet" "example" {
+  name = "example"
+  tag  = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `name` (String, required) - Display name of the pet.
+* `tag` (String, optional) - Free-form tag used to group pets.
+
+### Attributes
+
+In addition to all arguments above, the following computed attributes are exported:
+
+* `id` (Number, computed) - Server-assigned identifier for the pet.
+
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import mycloud-pets_pet.example {id}
+```

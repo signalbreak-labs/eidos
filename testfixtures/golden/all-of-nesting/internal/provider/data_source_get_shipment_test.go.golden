@@ -1,0 +1,28 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import tfframeworkdatasource "github.com/hashicorp/terraform-plugin-framework/datasource"
+
+// TestGetShipmentDataSourceSchemaValidation verifies that the generated data source schema is valid.
+func TestGetShipmentDataSourceSchemaValidation(t *testing.T) {
+	d := NewGetShipmentDataSource()
+	var resp tfframeworkdatasource.SchemaResponse
+	d.Schema(context.Background(), tfframeworkdatasource.SchemaRequest{}, &resp)
+	diags := resp.Schema.ValidateImplementation(context.Background())
+	if diags.HasError() {
+		t.Fatalf("schema validation failed: %s", diags)
+	}
+}
+
+// TestGetShipmentDataSourceMetadata verifies that the generated data source reports the expected type name.
+func TestGetShipmentDataSourceMetadata(t *testing.T) {
+	d := NewGetShipmentDataSource()
+	var resp tfframeworkdatasource.MetadataResponse
+	d.Metadata(context.Background(), tfframeworkdatasource.MetadataRequest{}, &resp)
+	if resp.TypeName != "all-of-nesting-api_get_shipment" {
+		t.Fatalf("TypeName = %q, want %q", resp.TypeName, "all-of-nesting-api_get_shipment")
+	}
+}

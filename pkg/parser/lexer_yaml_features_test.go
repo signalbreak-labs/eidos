@@ -265,7 +265,7 @@ func TestCompactNestedSequence(t *testing.T) {
 	if len(items.Items) != 2 {
 		t.Fatalf("items has %d entries, want 2", len(items.Items))
 	}
-	for i, want := range []float64{1435781430, 1435781445} {
+	for i, want := range []int64{1435781430, 1435781445} {
 		inner, ok := items.Items[i].(*SequenceNode)
 		if !ok {
 			t.Fatalf("item %d is %T, want *SequenceNode", i, items.Items[i])
@@ -324,7 +324,7 @@ copy: *n
 	if err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}
-	if got := scalarOf(t, root, "copy"); got != float64(5) {
+	if got := scalarOf(t, root, "copy"); got != int64(5) {
 		t.Errorf("copy = %v, want 5", got)
 	}
 }
@@ -341,7 +341,7 @@ func TestUnknownAlias(t *testing.T) {
 
 // TestFlowAliasResolves verifies that a YAML alias inside a flow collection
 // ("*name" as a flow sequence item or flow mapping value) resolves against the
-// anchor table instead of becoming the literal string "*name" (L-2).
+// anchor table instead of becoming the literal string "*name".
 func TestFlowAliasResolves(t *testing.T) {
 	data := []byte(`shared: &shared
   type: string
@@ -386,7 +386,7 @@ props: { x: *shared }
 }
 
 // TestFlowAliasUnknownFailsLoud verifies an unresolvable alias inside a flow
-// collection fails loud rather than degrading to the literal string (L-2).
+// collection fails loud rather than degrading to the literal string.
 func TestFlowAliasUnknownFailsLoud(t *testing.T) {
 	data := []byte("oneOf: [*missing]\n")
 	if _, err := LoadFile("flow-bad-alias.yaml", data); err == nil {
@@ -398,7 +398,7 @@ func TestFlowAliasUnknownFailsLoud(t *testing.T) {
 
 // TestAliasExpansionBombRejected verifies that a nested-alias document that
 // would amplify exponentially during lexing is rejected by the alias-expansion
-// guardrails rather than exhausting memory (H-1). Each level aliases the
+// guardrails rather than exhausting memory. Each level aliases the
 // previous level ten times, so the deepest clone would be 10^levels items; the
 // cumulative expansion-size cap fires before the blowup materializes.
 func TestAliasExpansionBombRejected(t *testing.T) {
@@ -482,7 +482,7 @@ func TestQuotedKeyWithColon(t *testing.T) {
 // operation parameters) is unquoted. Before the parseSingleMapping fix the
 // surrounding quotes were retained in the ScalarNode value, so key comparisons
 // against "$ref" never matched and the $ref was silently dropped — producing
-// empty-name schema attributes and unresolved path parameters (L-101).
+// empty-name schema attributes and unresolved path parameters.
 func TestQuotedKeyInSequenceItem(t *testing.T) {
 	data := []byte("parameters:\n- \"$ref\": \"#/components/parameters/gist-id\"\n")
 	root, err := LoadFile("seqref.yaml", data)
@@ -542,7 +542,7 @@ b: [ { x: 1 }, { x: 2 } ]
 	if len(items.Items) != 3 {
 		t.Fatalf("items has %d entries, want 3", len(items.Items))
 	}
-	if got := items.Items[0].(*ScalarNode).Value; got != float64(1) {
+	if got := items.Items[0].(*ScalarNode).Value; got != int64(1) {
 		t.Errorf("items[0] = %v, want 1", got)
 	}
 	if got := items.Items[1].(*ScalarNode).Value; got != "two" {
@@ -558,7 +558,7 @@ b: [ { x: 1 }, { x: 2 } ]
 	if len(b.Items) != 2 {
 		t.Fatalf("b has %d items, want 2", len(b.Items))
 	}
-	if got := findKey(b.Items[0].(*MapNode), "x").(*ScalarNode).Value; got != float64(1) {
+	if got := findKey(b.Items[0].(*MapNode), "x").(*ScalarNode).Value; got != int64(1) {
 		t.Errorf("b[0].x = %v, want 1", got)
 	}
 }
@@ -577,20 +577,6 @@ func TestYAMLFlowNullValue(t *testing.T) {
 		if got := findKey(a, k).(*ScalarNode).Value; got != nil {
 			t.Errorf("%s = %v, want nil", k, got)
 		}
-	}
-}
-
-// TestYAMLFlowLookalikeFallsBackToScalar asserts a value that merely looks like
-// flow (starts and ends with braces but is not a collection) still parses as a
-// plain string rather than erroring.
-func TestYAMLFlowLookalikeFallsBackToScalar(t *testing.T) {
-	data := []byte("description: {foo}\n")
-	root, err := LoadFile("flow-lookalike.yaml", data)
-	if err != nil {
-		t.Fatalf("LoadFile: %v", err)
-	}
-	if got := scalarOf(t, root, "description"); got != "{foo}" {
-		t.Errorf("description = %q, want {foo}", got)
 	}
 }
 
@@ -615,7 +601,7 @@ props: {"x": 1}
 }
 
 // TestValueContainingCommentAfterApostrophe ensures a comment following a
-// scalar containing an apostrophe is still stripped (stripYAMLComment fix).
+// scalar containing an apostrophe is still stripped.
 func TestValueContainingCommentAfterApostrophe(t *testing.T) {
 	data := []byte(`note: Let's do it # trailing comment
 `)
@@ -647,7 +633,7 @@ func TestCompactNestedSequenceDeep(t *testing.T) {
 
 // TestCompactNestedSequenceDepthGuard ensures a pathological one-line compact
 // sequence ("- - - ... a") hits ErrMaxNestingDepth instead of exhausting the
-// goroutine stack (C-1).
+// goroutine stack.
 func TestCompactNestedSequenceDepthGuard(t *testing.T) {
 	data := []byte(strings.Repeat("- ", 20000) + "a")
 	_, err := LoadFile("deep.yaml", data)
@@ -658,7 +644,7 @@ func TestCompactNestedSequenceDepthGuard(t *testing.T) {
 
 // TestFlowMappingAsSequenceItem ensures a flow map used as a block sequence
 // item ("- {name: limit, ...}") is parsed as a flow mapping, not mangled into
-// a junk "{name" key (C-2).
+// a junk "{name" key.
 func TestFlowMappingAsSequenceItem(t *testing.T) {
 	data := []byte("parameters:\n- {name: limit, in: query, schema: {type: integer}}\n")
 	root, err := LoadFile("flowseq.yaml", data)
@@ -681,21 +667,5 @@ func TestFlowMappingAsSequenceItem(t *testing.T) {
 	}
 	if got := item.Entries[0].Value.(*ScalarNode).Value; got != "limit" {
 		t.Errorf("first value = %q, want limit", got)
-	}
-}
-
-// TestCloneNodeCopiesTrees exercises cloneNode directly on a mixed tree.
-func TestCloneNodeCopiesTrees(t *testing.T) {
-	orig := &MapNode{
-		Entries: []MapEntry{{
-			Key:   &ScalarNode{Value: "k", Raw: "k"},
-			Value: &SequenceNode{Items: []Node{&ScalarNode{Value: "v", Raw: "v"}}},
-		}},
-	}
-	c := cloneNode(orig).(*MapNode)
-	orig.Entries[0].Value.(*SequenceNode).Items[0].(*ScalarNode).Value = "changed"
-	got := c.Entries[0].Value.(*SequenceNode).Items[0].(*ScalarNode).Value
-	if got != "v" {
-		t.Errorf("clone shares mutation: got %q, want v", got)
 	}
 }

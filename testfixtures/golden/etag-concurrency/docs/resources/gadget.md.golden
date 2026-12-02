@@ -1,0 +1,44 @@
+---
+page_title: "inventory-api_gadget Resource - inventory-api"
+subcategory: ""
+description: |-
+  Manages the gadget resource.
+---
+
+# inventory-api_gadget Resource
+
+Manages the gadget resource.
+
+-> **Note:** This resource uses optimistic concurrency: the provider records the ETag the API returns (in private state, not in the schema) and sends it as `If-Match` on updates and deletes, so a change made outside Terraform since the last refresh fails with `412 Precondition Failed` instead of being overwritten. Run `terraform apply -refresh-only` to accept the remote changes, then apply again.
+
+## Example Usage
+
+```terraform
+resource "inventory-api_gadget" "example" {
+  label = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `label` (String, required)
+
+### Attributes
+
+In addition to all arguments above, the following computed attributes are exported:
+
+* `etag` (String, computed) - Version tag; send it back as If-Match.
+* `id` (String, computed)
+
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import inventory-api_gadget.example {id}
+```

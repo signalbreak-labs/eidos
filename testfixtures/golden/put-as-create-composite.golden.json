@@ -3,142 +3,185 @@
     {
       "path": ".github/workflows/release.yml",
       "reason": "GitHub Actions release workflow",
-      "body_hash": "4bb3d114789296fc"
+      "sha256": "4e55ff7e322846f14aead65102182cfb72936a80cf71a67a4ce745b6ac6b0420",
+      "same_as": "mycloud"
     },
     {
       "path": ".goreleaser.yml",
       "reason": "GoReleaser release configuration",
-      "body_hash": "3e1e0169ad427fdb"
+      "sha256": "12a8c596cf7434bc3d833bc1f7734113073a5d1ab7e68b5184e09166c8909a33",
+      "same_as": "mycloud"
     },
     {
       "path": "GNUmakefile",
       "reason": "build and test automation",
-      "body_hash": "771e0e9e2aefba94"
+      "sha256": "8ff8104d8cb16d7fd5f80861ce1f11f55241c54eb8361fb59f2f04912f7d2e88",
+      "same_as": "mycloud"
     },
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "99e52705b9e1b7d3"
+      "sha256": "91c74dd9d9a3fda1c4c0e1a1346fa2ed78f440799013a2871d0cf81044024e9a"
     },
     {
       "path": "docs/index.md",
       "reason": "provider overview and authentication guide",
-      "body_hash": "e2bae6653c656f9d"
+      "sha256": "ddc53035c2410f9b8956ce4de487523a43f1a04dbf9c813337d4082a28619804"
     },
     {
       "path": "docs/resources/notif_meta_config.md",
       "reason": "documentation for resource notif_meta_config",
-      "body_hash": "9108db96a222875b"
+      "sha256": "afd758f9a76ca936972e3c58855ba0372f61d2de948e944e0d360b5cd555fc99"
     },
     {
       "path": "examples/resources/notif_meta_config/resource.tf",
       "reason": "example for resource notif_meta_config",
-      "body_hash": "bcff07e53d12baef"
+      "sha256": "b45476e7c4a4462f9fe25afd12c4aabc3a01aa476f97725dddf60b9a45bdcb68"
     },
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "3d6216fa00be6b95"
+      "sha256": "be552ec1921c1ad7853635eea5420b4875b6dd9f64161fc74eda590e103f9e9c"
     },
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "edec343dde49e64e"
+      "sha256": "0d1cafcaa338f51d09fdd0f4f93ce8caf1c9f58f78691ac94a954e566a91b544",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/client.go",
       "reason": "generated HTTP client",
-      "body_hash": "8466bc77a7903a21"
+      "sha256": "5b271096654f0ba13d6907116b6e5e6f1878f3d52cf058ecbbec6048b79d9a49",
+      "same_as": "put-as-create"
     },
     {
       "path": "internal/client/client_test.go",
       "reason": "generated HTTP client unit tests",
-      "body_hash": "778bb16ecee55735"
+      "sha256": "f383bed9e07eb92eb906f418e1bd864ed4f1fb949bbd024effffd99c7edb520b",
+      "same_as": "put-as-create"
     },
     {
       "path": "internal/client/errors.go",
       "reason": "typed API error helpers",
-      "body_hash": "7b69b0dda148a6d5"
+      "sha256": "0150e7fcdcb9e12c7e4106bf1a6ff6f33c20ea4f091d8038b1d63fc6777c2182",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging.go",
       "reason": "request/response trace logging",
-      "body_hash": "9defaf534cc08195"
+      "sha256": "b30898112ee5f5bad6513b73f2f13552b4036363b26b378b7e400922fa1605e1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging_test.go",
       "reason": "trace logging unit tests",
-      "body_hash": "3d1b897c8a09d762"
-    },
-    {
-      "path": "internal/client/models.go",
-      "reason": "request/response model structs",
-      "body_hash": "1efd23827e83c14f"
+      "sha256": "8551156e0f55dd5a9de7a2847cac35d26845989c2afbca4c5ab022a405554af2",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/pagination.go",
       "reason": "pagination helpers",
-      "body_hash": "6c9d24e71e7e339c"
+      "sha256": "efc5d309b5451f0d50fb6a8193ba51e9bf706033543dd64cc9a31beb73a9a1ae",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/retry.go",
       "reason": "retry logic with exponential backoff",
-      "body_hash": "bf53c919903fb008"
+      "sha256": "f5a0f1f5fd588e018cd4d2059e962a0a2bea581fb5f4e70849feedb088336252",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/field_rules.go",
+      "reason": "attributes with special treatment in requests and state",
+      "sha256": "debabbf13a00c4a47ffd2be80291650d4487d1b827d1d452e2dbc632710d30cd"
     },
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "e4cf2b1efa824e36"
+      "sha256": "8d93f3d0c343b447e49a6999236d95680add653ff1942cd52f422bc34dc6b6b4",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/json_state.go",
+      "reason": "request and state helpers for wired resources",
+      "sha256": "9b1a37b6ba7d0f31da9d177bb9b05b8bcbf35dd9bfa83c1a69096dfe014a9d13",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/mock_server_test.go",
+      "reason": "API that the acceptance tests run against",
+      "sha256": "8ff2c8411317333e7c04809b00f49bebd177bc14e31636f4af32c969199fda46",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/provider.go",
       "reason": "provider schema and registration",
-      "body_hash": "95831a9dc3b5a978"
+      "sha256": "8fcd370dcfaa249f916b52c6b332a39a421020bc14217b5b3db2708365147541"
     },
     {
       "path": "internal/provider/provider_test.go",
       "reason": "provider-level unit tests",
-      "body_hash": "c04f2d420256aa99"
+      "sha256": "acb711753ddb0a3dfcb949762d831d0b31228462816eb0ea1a904530c98849a3",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/request_check_test.go",
+      "reason": "checks of the requests in coverage tests",
+      "sha256": "58965a9e721b98f830ef83c37afeaf18da405a25bc90579e9900e49675f1fe25",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/resource_notif_meta_config.go",
       "reason": "resource composite-upsert-api_notif_meta_config",
-      "body_hash": "4c22c9cde88c9a12"
+      "sha256": "a7cca4b8713bad2b2e52b795d805ac65be58313816453a3b44aaf1004d0641a8"
     },
     {
       "path": "internal/provider/resource_notif_meta_config_acceptance_test.go",
       "reason": "acceptance tests for resource notif_meta_config",
-      "body_hash": "74a3faeeb245c18a"
+      "sha256": "550ae9bc8336380d7a9017b9a04249cb7b376c6e8baaab5dd48146c244be9fbf"
     },
     {
       "path": "internal/provider/resource_notif_meta_config_remote_test.go",
       "reason": "coverage tests for resource notif_meta_config remote helpers",
-      "body_hash": "91e46707f6f4930f"
+      "sha256": "25af954e7245434a2914156e00008f0bcd0241492cc25efba72c74daaa75778f"
     },
     {
       "path": "internal/provider/resource_notif_meta_config_test.go",
       "reason": "unit tests for resource notif_meta_config",
-      "body_hash": "99e9a2f16d31174d"
+      "sha256": "cf3aef6d6519bee5a4d79c3ff89fc2f10db0e8c70c58d2058b3e467a0f18cff6"
     },
     {
       "path": "internal/provider/testing_helpers_test.go",
       "reason": "shared httptest helpers for coverage tests",
-      "body_hash": "c06768ba872f4a92"
+      "sha256": "a483ce2e4ebe2b366620d50e04fe6f023f2a4aeccf83214a38d12823ef7e6c18",
+      "same_as": "complex-polymorphism"
     },
     {
       "path": "internal/provider/validators.go",
       "reason": "custom schema validators",
-      "body_hash": "94a192299dab9088"
+      "sha256": "783c0b154279a6e9ef28c94686e5fdc3bea0b7ab4f64646a40ebbb3c20146f16",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/wire_names.go",
+      "reason": "API names of nested attributes",
+      "sha256": "4c406b92efcbde167e7bc66ce6e10e4e5ce694cc45b3549a7f529653ad7a4864"
     },
     {
       "path": "main.go",
       "reason": "provider server entrypoint",
-      "body_hash": "0d6899bb5f0a5084"
+      "sha256": "12cc682b038fa1b2df0907fb8793e90c2960f9d96d81942cbc7848985d5341a6",
+      "same_as": "complex-polymorphism"
     },
     {
       "path": "terraform-registry-manifest.json",
       "reason": "Terraform Registry manifest",
-      "body_hash": "76ac85aa7f3a523b"
+      "sha256": "f809ab383cca0a5f83072981c64208cbd7fa67e986a86ee02dd2c82333221e32",
+      "same_as": "mycloud"
     }
+  ],
+  "warnings": [
+    "The generated provider has no default base URL"
   ]
 }

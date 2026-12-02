@@ -1,0 +1,4 @@
+data "parameter-types-api_list_items" "example" {
+  page     = 0
+  per_page = 0
+}

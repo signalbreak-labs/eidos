@@ -3,1027 +3,1012 @@
     {
       "path": ".github/workflows/release.yml",
       "reason": "GitHub Actions release workflow",
-      "body_hash": "0c17b10fc57196ff"
+      "sha256": "0dd0bbcda1b956bdb52d14c8cdfd2a01977b5ead79a79de6f4b44b7835a493b2"
     },
     {
       "path": ".goreleaser.yml",
       "reason": "GoReleaser release configuration",
-      "body_hash": "19f66476cb393ebc"
+      "sha256": "c69311cc16966de2c1847ea51717e15efdd798d20ef8fa5e29d45e8866c9eadb"
     },
     {
       "path": "GNUmakefile",
       "reason": "build and test automation",
-      "body_hash": "771e0e9e2aefba94"
+      "sha256": "8ff8104d8cb16d7fd5f80861ce1f11f55241c54eb8361fb59f2f04912f7d2e88"
     },
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "92446bcdeab39edb"
+      "sha256": "1ab1547a645e18a627fc0a917029bf807002232c55f04b4964f55445ef85fdfa"
     },
     {
       "path": "docs/actions/create_pull_request.md",
       "reason": "documentation for action create_pull_request",
-      "body_hash": "15e01acaf6fa4e02"
+      "sha256": "7a9fcdd73a9f184aabce2cc0199ce23df78ad1726a877a66b82fa284968aecdd"
     },
     {
       "path": "docs/actions/create_task.md",
       "reason": "documentation for action create_task",
-      "body_hash": "dcd49c8bc06be006"
+      "sha256": "a269dda20d9be3620900b9185ed543093379a5e74356b5e8ef52cfbb2d407f3f"
     },
     {
       "path": "docs/actions/update_pull_request.md",
       "reason": "documentation for action update_pull_request",
-      "body_hash": "d7696061aa361c2d"
+      "sha256": "ad6feca925c9f033c9c8f6a5bd6e5540d77f314a26c523b225838c0cfd9b707d"
     },
     {
       "path": "docs/actions/update_task.md",
       "reason": "documentation for action update_task",
-      "body_hash": "49d2b7a98dba5d73"
+      "sha256": "460b44138625aa532f90f0f52ab433c75c1d29658a329c0f7ee0f423c1ca0cc4"
     },
     {
       "path": "docs/data-sources/get_branch.md",
       "reason": "documentation for data source get_branch",
-      "body_hash": "6e9b71ffe2b73e6c"
+      "sha256": "350652771f4c7c1a5424de201cc07817120126499a35934ca152bd526fd5901b"
     },
     {
       "path": "docs/data-sources/get_commit.md",
       "reason": "documentation for data source get_commit",
-      "body_hash": "661dc15508567cc8"
+      "sha256": "a9a0688369d949fc2f46ceee2ddfe8274061b9648c87dd4a4a43f73c26a9f235"
     },
     {
       "path": "docs/data-sources/get_member.md",
       "reason": "documentation for data source get_member",
-      "body_hash": "c0532e638ae89a08"
+      "sha256": "cfebc138da067b02790d9eeb485c59e8d95b98afdba0328c85d04086a9725d3a"
     },
     {
       "path": "docs/data-sources/get_pull_request.md",
       "reason": "documentation for data source get_pull_request",
-      "body_hash": "e7f0f31f967f1266"
+      "sha256": "f40930c1f0d97b91dcdf8e07a188f74aa67cf833e200f87fdfaa575f6b150b13"
     },
     {
       "path": "docs/data-sources/get_task.md",
       "reason": "documentation for data source get_task",
-      "body_hash": "085f068263d0c81c"
+      "sha256": "ac90939606e06e3c51395f649a7d6a282277f99a6febe7631fb2eb8963c65383"
     },
     {
       "path": "docs/data-sources/list_branches.md",
       "reason": "documentation for data source list_branches",
-      "body_hash": "fea2cfb7e7b7be01"
+      "sha256": "5201b45e8f3f86ce1a39e4e3fd1456de75d4e525ce79d7957d10ddd890cd47c2"
     },
     {
       "path": "docs/data-sources/list_commits.md",
       "reason": "documentation for data source list_commits",
-      "body_hash": "f0be3dcab0531361"
+      "sha256": "f84d95b172a938f1c667c13bdcdf1dc1e8c1de001c9163f2317bed0bd47f48a3"
     },
     {
       "path": "docs/data-sources/list_configs.md",
       "reason": "documentation for data source list_configs",
-      "body_hash": "760883798b3c472b"
+      "sha256": "7c8f191c36394f99e640820fa6f5013d46c7b3c41c09013a0ecb1b35aa7df22d"
     },
     {
       "path": "docs/data-sources/list_instances.md",
       "reason": "documentation for data source list_instances",
-      "body_hash": "346caadbf4adb835"
+      "sha256": "52402a1e74b62f566e1daaf0dd28f9f8142f68ee893d1762aa23ab7e6419d10a"
     },
     {
       "path": "docs/data-sources/list_members.md",
       "reason": "documentation for data source list_members",
-      "body_hash": "f9c21688616c78e2"
+      "sha256": "79ea0c55098e9edf0c6bb9b5ac93c7074dd510bfd9990963e19d65fd751b9aba"
     },
     {
       "path": "docs/data-sources/list_networks.md",
       "reason": "documentation for data source list_networks",
-      "body_hash": "2ce570b7a3560312"
+      "sha256": "2a6b45764a41caec811a0e9e75fa2a4b6bf1508dbdc5e6f3d5cea2eafed2cd55"
     },
     {
       "path": "docs/data-sources/list_projects_for_organization.md",
       "reason": "documentation for data source list_projects_for_organization",
-      "body_hash": "5c05ad5722f412c4"
+      "sha256": "e93cb68d58aaec65782abcc7040a56a5bcb122e70dd8f02611b1c8de1201a397"
     },
     {
       "path": "docs/data-sources/list_pull_requests.md",
       "reason": "documentation for data source list_pull_requests",
-      "body_hash": "385cfcacfb372c94"
+      "sha256": "77aa055ef1c01dbabb28c2d64a394a5d31ede035b5ca113c3230bac248d3b718"
     },
     {
       "path": "docs/data-sources/list_secrets.md",
       "reason": "documentation for data source list_secrets",
-      "body_hash": "bd54465b34339e49"
+      "sha256": "72bc93f4ac6742a547db2588eafa0e316663049d391053f2c879098391610764"
     },
     {
       "path": "docs/data-sources/list_stacks.md",
       "reason": "documentation for data source list_stacks",
-      "body_hash": "5649606ba49ae652"
+      "sha256": "9ab88deb252aa432712048ab03d95cd122286dd0b6c13c7e38399b9d08f81c9c"
     },
     {
       "path": "docs/data-sources/list_tasks.md",
       "reason": "documentation for data source list_tasks",
-      "body_hash": "0d881886cbbe3ac5"
+      "sha256": "8029838ccee073d622d30fca40eb1431628230bb5f167782aa44e671fcd08016"
     },
     {
       "path": "docs/data-sources/list_workspaces.md",
       "reason": "documentation for data source list_workspaces",
-      "body_hash": "b3231ac33e029bea"
+      "sha256": "6c53a39f6464d10fb2f000bad501f53e878185b0eb73b119c86200c6eb26f91d"
     },
     {
       "path": "docs/index.md",
       "reason": "provider overview and authentication guide",
-      "body_hash": "38364396a2ccdf14"
+      "sha256": "2d877b60ac7306ebac48d7337384fa2598d9ad6cff47f087b4be8cd828a76de7"
     },
     {
       "path": "docs/list-resources/config.md",
       "reason": "documentation for list resource config",
-      "body_hash": "fb962da3cb74e912"
+      "sha256": "d0cfa3ddd2a72008ae29f833732b5f7ebeeb78d70b7df986fa6d52e37774aa29"
     },
     {
       "path": "docs/list-resources/instance.md",
       "reason": "documentation for list resource instance",
-      "body_hash": "cb60706d28000adf"
+      "sha256": "879df4bcd6d4d73a6f28362afd49bb99c4bf35385fbdbad668559f0dab48dea0"
     },
     {
       "path": "docs/list-resources/network.md",
       "reason": "documentation for list resource network",
-      "body_hash": "4102dcdd37715a2c"
+      "sha256": "dc529daceed3f31ae9230129ba271bae7e142d14e4e9bbfb81138814efdf82b2"
     },
     {
       "path": "docs/list-resources/project.md",
       "reason": "documentation for list resource project",
-      "body_hash": "29968b4f7734d2c7"
+      "sha256": "7c74906f107c6c2c621f37fb856afa75e452a91c7158c419574dd61993937d3d"
     },
     {
       "path": "docs/list-resources/secret.md",
       "reason": "documentation for list resource secret",
-      "body_hash": "cb3457d7a050cc34"
+      "sha256": "52e32c89bbd562e33533f4a75a2814a827cd860a2edb27bf91b9171794b7b544"
     },
     {
       "path": "docs/list-resources/stack.md",
       "reason": "documentation for list resource stack",
-      "body_hash": "5488f98c45467986"
+      "sha256": "d7c10fd811dba39f598667423c920670dfe686546edcf737ed375ab50cc6fcca"
     },
     {
       "path": "docs/list-resources/workspace.md",
       "reason": "documentation for list resource workspace",
-      "body_hash": "c137991a7e950b58"
+      "sha256": "5acf54a412f76c36de2b5b370026a14a1330a0aeedc1742eb72fa134aed7fec1"
     },
     {
       "path": "docs/resources/config.md",
       "reason": "documentation for resource config",
-      "body_hash": "931f0ddf10535042"
+      "sha256": "ca2f1bda2f8fa99f74d3db8a2ec38d917080a4bada33369db28f351f50a048af"
     },
     {
       "path": "docs/resources/instance.md",
       "reason": "documentation for resource instance",
-      "body_hash": "525997ca76bffc20"
+      "sha256": "7203a3c029a52fa01bc221758248aeff7bc628407d1235eabed1c11292b4d8cb"
     },
     {
       "path": "docs/resources/network.md",
       "reason": "documentation for resource network",
-      "body_hash": "57e3f050a20e31ac"
+      "sha256": "1e363615be57a767681c9940ff0709e62ae2cf81ac1da1f9f5942a33f5eebe30"
     },
     {
       "path": "docs/resources/project.md",
       "reason": "documentation for resource project",
-      "body_hash": "3f977531e6cb8ed8"
+      "sha256": "2c877fdd9b20d2dd3695969a112c808a8385e7bd03780a5f24dc83fcb5134a5f"
     },
     {
       "path": "docs/resources/secret.md",
       "reason": "documentation for resource secret",
-      "body_hash": "a9f47c536e78db03"
+      "sha256": "bdec7b7ef335c4c66e970509ae75bb5eb3e03ecb78bb0a30f310ca9db914ac14"
     },
     {
       "path": "docs/resources/stack.md",
       "reason": "documentation for resource stack",
-      "body_hash": "89d3d9a63e680152"
+      "sha256": "1c71b2d34add6538470e4584b6ceb160b49c55407a5bd6e6b8933446d0bd09b0"
     },
     {
       "path": "docs/resources/workspace.md",
       "reason": "documentation for resource workspace",
-      "body_hash": "cf46eeb79810596a"
+      "sha256": "d326c6ac10525fdd946a5fc53d439534e427f9c6005d4212db032ce5804990c6"
     },
     {
       "path": "examples/actions/create_pull_request/action.tf",
       "reason": "example for action create_pull_request",
-      "body_hash": "ea45f8fc33c36aae"
+      "sha256": "74dee7b9283658920a4c12e13263a7dff102c825e49119e057777e4663e15e19"
     },
     {
       "path": "examples/actions/create_task/action.tf",
       "reason": "example for action create_task",
-      "body_hash": "1e693d92921b5cbd"
+      "sha256": "6f3320507aba4592d3f082b6274a1457c37baf35d614ddc5a05c454c2c1825aa"
     },
     {
       "path": "examples/actions/update_pull_request/action.tf",
       "reason": "example for action update_pull_request",
-      "body_hash": "13262503633a1c1e"
+      "sha256": "9bb7c3b1f5baeff2df43f7930cdd654c5b9fd30f57b1541fcce93cc9f64be342"
     },
     {
       "path": "examples/actions/update_task/action.tf",
       "reason": "example for action update_task",
-      "body_hash": "e933586e75c55847"
+      "sha256": "dda8a6134f66cfa2fc59f92330ef6c1606ef2142a3c9258aa6032e0c084b5c43"
     },
     {
       "path": "examples/data-sources/get_branch/data-source.tf",
       "reason": "example for data source get_branch",
-      "body_hash": "014bc2d19536de43"
+      "sha256": "0f7ad4ce93ef02bcab0ca8e59a6557156c7133365451caeb12ac76950fd9097d"
     },
     {
       "path": "examples/data-sources/get_commit/data-source.tf",
       "reason": "example for data source get_commit",
-      "body_hash": "d24da42ac835124d"
+      "sha256": "daee0ac66b65001c24ce122c3da1cf81db6d1a2ee1244ad38d36f7d3391f5480"
     },
     {
       "path": "examples/data-sources/get_member/data-source.tf",
       "reason": "example for data source get_member",
-      "body_hash": "3b5c08eb0cde1c77"
+      "sha256": "668ee18042231d734f79b7ea18f102f927b413f7b76feddf89bb94e89793532b"
     },
     {
       "path": "examples/data-sources/get_pull_request/data-source.tf",
       "reason": "example for data source get_pull_request",
-      "body_hash": "b19967017bfe7c87"
+      "sha256": "3a34022ef77e1ab3ed9d663b18951017fd912ddc4e4f8833c6da7e31745dcfcf"
     },
     {
       "path": "examples/data-sources/get_task/data-source.tf",
       "reason": "example for data source get_task",
-      "body_hash": "6bc4e7d746180dd9"
+      "sha256": "26c2d010550ec169cb1171c15c11c7964968c9f5f4b5ddcf4ea5fe257a5bc3be"
     },
     {
       "path": "examples/data-sources/list_branches/data-source.tf",
       "reason": "example for data source list_branches",
-      "body_hash": "9f043c93346644fa"
+      "sha256": "11f6afe8ccd0ad812c4c93c96a765ea1e77be45f14a746ea3e78e6b694ea0d8b"
     },
     {
       "path": "examples/data-sources/list_commits/data-source.tf",
       "reason": "example for data source list_commits",
-      "body_hash": "b91999b1eee833cc"
+      "sha256": "d7f67ec465e3f8703459f27bba36d03d6ae6c74e69851756d2986772333adc02"
     },
     {
       "path": "examples/data-sources/list_configs/data-source.tf",
       "reason": "example for data source list_configs",
-      "body_hash": "dcae1633aea128ff"
+      "sha256": "7b8a477418574d7460f7e4389e95f39273b707c338bb6bd65c11ee2237014601"
     },
     {
       "path": "examples/data-sources/list_instances/data-source.tf",
       "reason": "example for data source list_instances",
-      "body_hash": "dabf93f07f4d4b48"
+      "sha256": "8a6afdbd66da8c8711c1e8849ceb362891e653e59373659fcc01bcf144917c07"
     },
     {
       "path": "examples/data-sources/list_members/data-source.tf",
       "reason": "example for data source list_members",
-      "body_hash": "61efb34a596b2151"
+      "sha256": "91fc42e349ea7db8f1c77a315a3b2960d92bd51ea13f915d3695bc13ffb4479a"
     },
     {
       "path": "examples/data-sources/list_networks/data-source.tf",
       "reason": "example for data source list_networks",
-      "body_hash": "8d33d14ebf859597"
+      "sha256": "14dea9619f30e388f7375cad5bcb77c7d198d63ae1f3f16dc112a87a7938afba"
     },
     {
       "path": "examples/data-sources/list_projects_for_organization/data-source.tf",
       "reason": "example for data source list_projects_for_organization",
-      "body_hash": "16c8dcea18b0718c"
+      "sha256": "b5375d281b043c9ec9a34adc5add2a6b747e36ef41cff72b04dbc7d1a8d9cc89"
     },
     {
       "path": "examples/data-sources/list_pull_requests/data-source.tf",
       "reason": "example for data source list_pull_requests",
-      "body_hash": "d091db61d3bd4158"
+      "sha256": "3923a18ab936ea1823d881953eb6ea07b832a231a9f074169833f208841067dc"
     },
     {
       "path": "examples/data-sources/list_secrets/data-source.tf",
       "reason": "example for data source list_secrets",
-      "body_hash": "a9ea79751d131a41"
+      "sha256": "3ce5928a6e17a87ee4fe1f5eb0ae3d86bb1cae4bd6b4ab5fa0573a66ca5e3db2"
     },
     {
       "path": "examples/data-sources/list_stacks/data-source.tf",
       "reason": "example for data source list_stacks",
-      "body_hash": "ffe863090a65c8a5"
+      "sha256": "093b6072998e4a5c7f96fbd1a9a4037fd353ed74d1b1fddd600ab6d3a3f36ec2"
     },
     {
       "path": "examples/data-sources/list_tasks/data-source.tf",
       "reason": "example for data source list_tasks",
-      "body_hash": "217e02d7aad40b2c"
+      "sha256": "0737ae1f6e58dfef6f839ac85a75b106f2f455e92ff114af331ceedfb1f82e81"
     },
     {
       "path": "examples/data-sources/list_workspaces/data-source.tf",
       "reason": "example for data source list_workspaces",
-      "body_hash": "32ec7e4f14549d6c"
+      "sha256": "c11a8f008adb146ad606a4f2cf3b8ee9193f18fdbe7c9903626b5df68ea913c3"
     },
     {
       "path": "examples/list-resources/config/list.tfquery.hcl",
       "reason": "example for list resource config",
-      "body_hash": "11360f3f81808dff"
+      "sha256": "b9d1901fb2cd302d2927ba421c8deea248e026f80061f32e1bbf18d29f5317df"
     },
     {
       "path": "examples/list-resources/instance/list.tfquery.hcl",
       "reason": "example for list resource instance",
-      "body_hash": "3451fb250245a748"
+      "sha256": "c8f08039eb0523ba0ac8f079ce449887e87bbaae17670a70879fedc52407b749"
     },
     {
       "path": "examples/list-resources/network/list.tfquery.hcl",
       "reason": "example for list resource network",
-      "body_hash": "49f5825cccbeb2d1"
+      "sha256": "f22cbb3947e1baeb90840591d189fba7687248ee38f66bdfe24a403a80c5b005"
     },
     {
       "path": "examples/list-resources/project/list.tfquery.hcl",
       "reason": "example for list resource project",
-      "body_hash": "3423bd1439b519fa"
+      "sha256": "7350d61504bc39cf93bbd994fab02d31dda9697986cb105c83f36400abf783ab"
     },
     {
       "path": "examples/list-resources/secret/list.tfquery.hcl",
       "reason": "example for list resource secret",
-      "body_hash": "c33544c1dd0d5951"
+      "sha256": "464ff7b66458df630935c8192331980cad9a565f1f1c724d54ec6721e97127f1"
     },
     {
       "path": "examples/list-resources/stack/list.tfquery.hcl",
       "reason": "example for list resource stack",
-      "body_hash": "95f239623047a01b"
+      "sha256": "c457cab3ea2c82b15635dd344032f13706aec5bae2aaff3d11cd003146e7d1fb"
     },
     {
       "path": "examples/list-resources/workspace/list.tfquery.hcl",
       "reason": "example for list resource workspace",
-      "body_hash": "fb915f9067b4cb58"
+      "sha256": "a6850efb1636961913ec18510d16268a8816b6013495518cb5b3d0c8239f2f5f"
     },
     {
       "path": "examples/resources/config/resource.tf",
       "reason": "example for resource config",
-      "body_hash": "3908919a2aec584e"
+      "sha256": "7d06c974ded3dc60f8e883dcd4e51467237748138e330d734fe940260adf5420"
     },
     {
       "path": "examples/resources/instance/resource.tf",
       "reason": "example for resource instance",
-      "body_hash": "8f3ae8cec11ae3ee"
+      "sha256": "d5b61b97951db4c4dfb03cc0beb542c6c92f82ca811a298310e3f4fc30842700"
     },
     {
       "path": "examples/resources/network/resource.tf",
       "reason": "example for resource network",
-      "body_hash": "1d9007d7f3ebe70a"
+      "sha256": "953ec657e947e254bb8548e4dfe5543e9bb221edd0137c5a9eb4115b8de844af"
     },
     {
       "path": "examples/resources/project/resource.tf",
       "reason": "example for resource project",
-      "body_hash": "dae8d60becaa36bc"
+      "sha256": "ca9a7432b97771c36254c6839e849579617406e7c761cf209b311e515be0746d"
     },
     {
       "path": "examples/resources/secret/resource.tf",
       "reason": "example for resource secret",
-      "body_hash": "5133dacb44aab7b1"
+      "sha256": "6c0771a9c05f058b8bbb37b903b892edf3e3b42cf989b757d35291a60b36fb6b"
     },
     {
       "path": "examples/resources/stack/resource.tf",
       "reason": "example for resource stack",
-      "body_hash": "46da297cc76b671b"
+      "sha256": "c8b312673a848343dcb2b2d2a193b807f78b3a24a2ed45151d52bce25ba0c166"
     },
     {
       "path": "examples/resources/workspace/resource.tf",
       "reason": "example for resource workspace",
-      "body_hash": "d8abe4fa4561088a"
+      "sha256": "601caba0d921ff8867cee2308f51a0d6145b5bcff229fadb9dd1bef50b862a7c"
     },
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "93d3f567b0a6aef6"
+      "sha256": "319d83f1aab5a4ea33202120269f62fe7626095fcada4f3ea5da47005e9e29d8"
     },
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "3899011828f6d920"
+      "sha256": "997b3825cfbe2c4426fb9e3cbe99f575358bfab11fbef3092142e441b36eab02"
     },
     {
       "path": "internal/client/auth.go",
       "reason": "authentication middleware",
-      "body_hash": "0beee19e2c55a414"
+      "sha256": "c27a33f2760cce0d27ac0233e97bb0e21c6ddd139662d722a7e33e3d170a2fcc"
     },
     {
       "path": "internal/client/auth_test.go",
       "reason": "authentication middleware unit tests",
-      "body_hash": "e7953227ea13b9b9"
+      "sha256": "6def06b8aad8709f52f71de62628dad7c8a5dbaade97a8127bf9718399f514b4"
     },
     {
       "path": "internal/client/client.go",
       "reason": "generated HTTP client",
-      "body_hash": "80700c09e56d74f9"
+      "sha256": "3fdfef486ad448ea1a24d60ce369e99ab0944b6d2dd7d86e2f7ebfe0f62207bb"
     },
     {
       "path": "internal/client/client_test.go",
       "reason": "generated HTTP client unit tests",
-      "body_hash": "280a30177d7634d1"
+      "sha256": "bc45581237be02a5666aa3460d06bcf28688417492e3df5b7098077507f3ff6f"
     },
     {
       "path": "internal/client/errors.go",
       "reason": "typed API error helpers",
-      "body_hash": "7b69b0dda148a6d5"
+      "sha256": "0150e7fcdcb9e12c7e4106bf1a6ff6f33c20ea4f091d8038b1d63fc6777c2182"
     },
     {
       "path": "internal/client/logging.go",
       "reason": "request/response trace logging",
-      "body_hash": "9defaf534cc08195"
+      "sha256": "b30898112ee5f5bad6513b73f2f13552b4036363b26b378b7e400922fa1605e1"
     },
     {
       "path": "internal/client/logging_test.go",
       "reason": "trace logging unit tests",
-      "body_hash": "3d1b897c8a09d762"
-    },
-    {
-      "path": "internal/client/models.go",
-      "reason": "request/response model structs",
-      "body_hash": "1efd23827e83c14f"
+      "sha256": "8551156e0f55dd5a9de7a2847cac35d26845989c2afbca4c5ab022a405554af2"
     },
     {
       "path": "internal/client/pagination.go",
       "reason": "pagination helpers",
-      "body_hash": "6c9d24e71e7e339c"
+      "sha256": "efc5d309b5451f0d50fb6a8193ba51e9bf706033543dd64cc9a31beb73a9a1ae"
     },
     {
       "path": "internal/client/retry.go",
       "reason": "retry logic with exponential backoff",
-      "body_hash": "bf53c919903fb008"
+      "sha256": "f5a0f1f5fd588e018cd4d2059e962a0a2bea581fb5f4e70849feedb088336252"
     },
     {
       "path": "internal/provider/action_create_pull_request.go",
       "reason": "action mycloud_create_pull_request",
-      "body_hash": "db87711264999f83"
+      "sha256": "3a7037cb4b7ba3d93fc0a13d41c9a9f976a10195510c3933099b9e04ce961060"
     },
     {
       "path": "internal/provider/action_create_pull_request_remote_test.go",
       "reason": "coverage tests for action create_pull_request remote helper",
-      "body_hash": "f2d0fd3cf7ab5948"
+      "sha256": "c07961e8d11d47245dd7b024a9d59d60c88ad191137cd9bf8d2ce619d5486ded"
     },
     {
       "path": "internal/provider/action_create_task.go",
       "reason": "action mycloud_create_task",
-      "body_hash": "1a71424da26065b3"
+      "sha256": "cc4ec92441455555aea319fe1d332727ac97671c257faacd55e1c38101e83f97"
     },
     {
       "path": "internal/provider/action_create_task_remote_test.go",
       "reason": "coverage tests for action create_task remote helper",
-      "body_hash": "87424f94af7c244a"
+      "sha256": "1ce038de1753f4dcfa0a2f9b6213d143565ee2945c4a0512b96fa59c8af4efea"
     },
     {
       "path": "internal/provider/action_update_pull_request.go",
       "reason": "action mycloud_update_pull_request",
-      "body_hash": "fe334cdc792dd8a0"
+      "sha256": "b846e18bbdda75307fae669eacb0cbd52eb161486aa7a454852d2d96f15e4c53"
     },
     {
       "path": "internal/provider/action_update_pull_request_remote_test.go",
       "reason": "coverage tests for action update_pull_request remote helper",
-      "body_hash": "73176b020f5310cc"
+      "sha256": "12c902a10d8a0ba599e62575e4b19f8a6ad128afb6c0e1255ef14e6c0f409ed1"
     },
     {
       "path": "internal/provider/action_update_task.go",
       "reason": "action mycloud_update_task",
-      "body_hash": "9c72b1d04c39df66"
+      "sha256": "056c6431dbca78aa7742684a1e41ad2b9625dcce16f5bf969402254fcfd5ff9e"
     },
     {
       "path": "internal/provider/action_update_task_remote_test.go",
       "reason": "coverage tests for action update_task remote helper",
-      "body_hash": "a7828b98d9072aca"
+      "sha256": "1073f11e350a593a0fea3a33f027190a74244fe7a2306aa3d41b719df8c65be4"
     },
     {
       "path": "internal/provider/data_source_get_branch.go",
       "reason": "data source mycloud_get_branch",
-      "body_hash": "a58f1aed5aa84253"
+      "sha256": "3cf8c45750442bd140785883eb8a2a285644d32a14bd1c72ddf5011bd0bfe8da"
     },
     {
       "path": "internal/provider/data_source_get_branch_remote_test.go",
       "reason": "coverage tests for data source get_branch remote helpers",
-      "body_hash": "435d7b084ff33211"
+      "sha256": "272a4a9b40eb2bdc873171e5555271a44708fdf80a5094e0f213d060be5865a8"
     },
     {
       "path": "internal/provider/data_source_get_branch_test.go",
       "reason": "unit tests for data source get_branch",
-      "body_hash": "1355bab2d26edbd7"
+      "sha256": "4677bb593e858a614825a93af8cee4aa1637edfe721e699a9c2bf3908f02823d"
     },
     {
       "path": "internal/provider/data_source_get_commit.go",
       "reason": "data source mycloud_get_commit",
-      "body_hash": "0fdfd5241020ee5c"
+      "sha256": "8ee665d7c8312bcb068228284bb98e0af37de2dad081af9d750b3870241bf322"
     },
     {
       "path": "internal/provider/data_source_get_commit_remote_test.go",
       "reason": "coverage tests for data source get_commit remote helpers",
-      "body_hash": "484be85682d731cc"
+      "sha256": "f02ddb3a187405520cc48f6c94eecf3df953968cfd0b485554b47e5e0a12e60f"
     },
     {
       "path": "internal/provider/data_source_get_commit_test.go",
       "reason": "unit tests for data source get_commit",
-      "body_hash": "b6732bdfba2ae28f"
+      "sha256": "bfee8ed49beabe309c01e08d4011a4e5679d5853fd8d7d18367179443765c9c4"
     },
     {
       "path": "internal/provider/data_source_get_member.go",
       "reason": "data source mycloud_get_member",
-      "body_hash": "dde52bb2f2d84e50"
+      "sha256": "2e2ead76a0c4716a8ee251fa5704396a6219f2fbe40dbb6df9cc14f559a65754"
     },
     {
       "path": "internal/provider/data_source_get_member_remote_test.go",
       "reason": "coverage tests for data source get_member remote helpers",
-      "body_hash": "b04e67e7e7d0283b"
+      "sha256": "18d3a9797191c02288fed15485500876611e5d0c4196975abce0736933846ec5"
     },
     {
       "path": "internal/provider/data_source_get_member_test.go",
       "reason": "unit tests for data source get_member",
-      "body_hash": "765f81372af8b25f"
+      "sha256": "16103a8b38bbc5496529fc23822c7c59f5429e5a1854022ebcd6df614a75f8f1"
     },
     {
       "path": "internal/provider/data_source_get_pull_request.go",
       "reason": "data source mycloud_get_pull_request",
-      "body_hash": "e1782f6da83ab971"
+      "sha256": "6c66a8fd6963832dfcaa47c7295dd18b192bdfcecdad43642b3930cdc147ef7a"
     },
     {
       "path": "internal/provider/data_source_get_pull_request_remote_test.go",
       "reason": "coverage tests for data source get_pull_request remote helpers",
-      "body_hash": "d4c9466bf6f1b076"
+      "sha256": "b8fd44300279cd7a52fbfde4d9952b12f357d6d19f730cc051634d2b06195140"
     },
     {
       "path": "internal/provider/data_source_get_pull_request_test.go",
       "reason": "unit tests for data source get_pull_request",
-      "body_hash": "462d771be6099e77"
+      "sha256": "71fce9e32554212fbc684a3ebe8339630a3634d420067346f97e95bbdaafc4a2"
     },
     {
       "path": "internal/provider/data_source_get_task.go",
       "reason": "data source mycloud_get_task",
-      "body_hash": "a221f3860aef18c0"
+      "sha256": "a6cb8fe8c579f81a70c827980077ca9914ba6074c5502392373fe83ce28fada5"
     },
     {
       "path": "internal/provider/data_source_get_task_remote_test.go",
       "reason": "coverage tests for data source get_task remote helpers",
-      "body_hash": "0aca2abba9a5569c"
+      "sha256": "4406e2f270247d3d0da390595a1bc758751c43a17c424b2218bcbaf9ff82ee9e"
     },
     {
       "path": "internal/provider/data_source_get_task_test.go",
       "reason": "unit tests for data source get_task",
-      "body_hash": "39405048c4531cf7"
+      "sha256": "2b839a390eaf1440d66fad44a5704a5514651e7bca3882051f7abbdbc02f1f9b"
     },
     {
       "path": "internal/provider/data_source_list_branches.go",
       "reason": "data source mycloud_list_branches",
-      "body_hash": "f85a509c407e613b"
+      "sha256": "b38da9003910aae320b4a0559f9a0868b49bcb417ca619e1275fbf62151c3526"
     },
     {
       "path": "internal/provider/data_source_list_branches_remote_test.go",
       "reason": "coverage tests for data source list_branches remote helpers",
-      "body_hash": "8af4886a8f05de81"
+      "sha256": "65c3e69ad68d6e68304eac5280cc511f5053baf25f9353c12b716bdaaaf18108"
     },
     {
       "path": "internal/provider/data_source_list_branches_test.go",
       "reason": "unit tests for data source list_branches",
-      "body_hash": "aaffcd54b44be70f"
+      "sha256": "10f1a341bbf1aef608d9c01b16cab0021972871a55ee2069ce330705912d0351"
     },
     {
       "path": "internal/provider/data_source_list_commits.go",
       "reason": "data source mycloud_list_commits",
-      "body_hash": "38fcc6608fbf78bd"
+      "sha256": "428a9fad19d6ef6d4eadb1357893275f1346c2390b7be2c0d429ed5070e724ea"
     },
     {
       "path": "internal/provider/data_source_list_commits_remote_test.go",
       "reason": "coverage tests for data source list_commits remote helpers",
-      "body_hash": "ce2a32b958792685"
+      "sha256": "1f3ee2df369c5b7eca001c000cc9e4ef51a376f9144015464de6b64d595bb1a6"
     },
     {
       "path": "internal/provider/data_source_list_commits_test.go",
       "reason": "unit tests for data source list_commits",
-      "body_hash": "17980ee32206806b"
+      "sha256": "51f16fc8e917bee5ec40a089e10d1a680a0c2d15757d77e4590b389f6483cda0"
     },
     {
       "path": "internal/provider/data_source_list_configs.go",
       "reason": "data source mycloud_list_configs",
-      "body_hash": "4b3e9eb1c7a1cc81"
+      "sha256": "18036ec833d993938f77e38297ee1df2df4665f1300d5ad98316fca3e67b5970"
     },
     {
       "path": "internal/provider/data_source_list_configs_remote_test.go",
       "reason": "coverage tests for data source list_configs remote helpers",
-      "body_hash": "e42863883df1dfe5"
+      "sha256": "d68e18bad5cbb8b512aebea8aabca669b12cc648b61aeb448a6ac085b4fef270"
     },
     {
       "path": "internal/provider/data_source_list_configs_test.go",
       "reason": "unit tests for data source list_configs",
-      "body_hash": "480c5791add71afb"
+      "sha256": "7b5c8dc3bb461f8ac622113ecb0fb7e722878a540e4032104821ace45335b370"
     },
     {
       "path": "internal/provider/data_source_list_instances.go",
       "reason": "data source mycloud_list_instances",
-      "body_hash": "d59ea11678366b85"
+      "sha256": "984be3f66da234b3a2137998cb63e9bcb2f1cf5a8b69b97ba7a5a5654b4d13e6"
     },
     {
       "path": "internal/provider/data_source_list_instances_remote_test.go",
       "reason": "coverage tests for data source list_instances remote helpers",
-      "body_hash": "c35133c8311613e9"
+      "sha256": "56c07b7e549b0a6d59355c22882d86e417cd034f24ddf098235610516bd03321"
     },
     {
       "path": "internal/provider/data_source_list_instances_test.go",
       "reason": "unit tests for data source list_instances",
-      "body_hash": "c51ee18471021d0b"
+      "sha256": "deb848e9939bfa2c2ee0c783190803e10a87e8fcd4e7cc16296908ab78103cfe"
     },
     {
       "path": "internal/provider/data_source_list_members.go",
       "reason": "data source mycloud_list_members",
-      "body_hash": "6b198f24d9e75f08"
+      "sha256": "a85d8e635114517f8b3bbfa9f2f910e5f467dd787058665462a4fd211032b76d"
     },
     {
       "path": "internal/provider/data_source_list_members_remote_test.go",
       "reason": "coverage tests for data source list_members remote helpers",
-      "body_hash": "9643c74f755be4a1"
+      "sha256": "82cfd1068b06d277e7d3e9390008bc742cad5565d62be5a4e71c2dc257c1c42e"
     },
     {
       "path": "internal/provider/data_source_list_members_test.go",
       "reason": "unit tests for data source list_members",
-      "body_hash": "a8fe508cab7f001b"
+      "sha256": "a51bc889d29d7cfe0e85e11658317aa59dc23e15acd9bc6d37678199080949e4"
     },
     {
       "path": "internal/provider/data_source_list_networks.go",
       "reason": "data source mycloud_list_networks",
-      "body_hash": "e238ebdadcb009df"
+      "sha256": "d821a8e39f0be3243e1bc1a3906eba11ef8054f48afab1a8147b6c1e050b53e3"
     },
     {
       "path": "internal/provider/data_source_list_networks_remote_test.go",
       "reason": "coverage tests for data source list_networks remote helpers",
-      "body_hash": "9513dc879b0183d7"
+      "sha256": "60fab51e549f39c63759e56dacbf547d18831ec1c8e7117aeb048caee77a7cf0"
     },
     {
       "path": "internal/provider/data_source_list_networks_test.go",
       "reason": "unit tests for data source list_networks",
-      "body_hash": "6830a8a78a6d17c3"
+      "sha256": "05e4be40ff488c780aa9f17358355627f8aed4147977e4a501da82b5320b7d85"
     },
     {
       "path": "internal/provider/data_source_list_projects_for_organization.go",
       "reason": "data source mycloud_list_projects_for_organization",
-      "body_hash": "60240c4035e692fe"
+      "sha256": "ee79bfbe238e4c55db871897d875cdbe95f2cc3261808e7ac5c5a0ac4fdfb2f5"
     },
     {
       "path": "internal/provider/data_source_list_projects_for_organization_remote_test.go",
       "reason": "coverage tests for data source list_projects_for_organization remote helpers",
-      "body_hash": "d9264ecfe36ec4c5"
+      "sha256": "e094e6bf6161614939d73b7e29a56cc093b62ae40fb3685453f85f19a249aca8"
     },
     {
       "path": "internal/provider/data_source_list_projects_for_organization_test.go",
       "reason": "unit tests for data source list_projects_for_organization",
-      "body_hash": "cea620afd24e9a2b"
+      "sha256": "1151f53d9cdb2e3ecb78250d7e7badae6e02e8292cf3c9dc595bcded3f94afed"
     },
     {
       "path": "internal/provider/data_source_list_pull_requests.go",
       "reason": "data source mycloud_list_pull_requests",
-      "body_hash": "dbc116715e25d570"
+      "sha256": "5368595489877e44550b5fa3c4940e122281f04963c0dd8869fa07b035df750e"
     },
     {
       "path": "internal/provider/data_source_list_pull_requests_remote_test.go",
       "reason": "coverage tests for data source list_pull_requests remote helpers",
-      "body_hash": "dc992529545e9f5f"
+      "sha256": "c1bddf6a844ac3fa7d61aab5590c62fafd7671ae895c7810860d0b3b48a55e59"
     },
     {
       "path": "internal/provider/data_source_list_pull_requests_test.go",
       "reason": "unit tests for data source list_pull_requests",
-      "body_hash": "9a65350ac6066085"
+      "sha256": "60f5076be0f98bd57fa2ceeb16c7e7a59ccc99f711d7357ebb5e741bbd4dc711"
     },
     {
       "path": "internal/provider/data_source_list_secrets.go",
       "reason": "data source mycloud_list_secrets",
-      "body_hash": "ebdff3c65f17dc66"
+      "sha256": "9c4961a0077d2674467e0eb27e531e51bc4c2cb1bad1de028e8053b11cb62053"
     },
     {
       "path": "internal/provider/data_source_list_secrets_remote_test.go",
       "reason": "coverage tests for data source list_secrets remote helpers",
-      "body_hash": "3b14015d0eb11e19"
+      "sha256": "eaff4acfe268a930103e5dc3a14e911251e009a5ebf99b1ec8cd1eac9e7d1592"
     },
     {
       "path": "internal/provider/data_source_list_secrets_test.go",
       "reason": "unit tests for data source list_secrets",
-      "body_hash": "4d6be571acb4b8eb"
+      "sha256": "f00df9eb66f57d50264dfeff81cf2c9aa6daae0edcc45f91b878591d5001cb7f"
     },
     {
       "path": "internal/provider/data_source_list_stacks.go",
       "reason": "data source mycloud_list_stacks",
-      "body_hash": "0e5b48808de9061f"
+      "sha256": "941b758caa623a6b323a416a4bcb7e692badf778d014ea840f0a8a97aa9de276"
     },
     {
       "path": "internal/provider/data_source_list_stacks_remote_test.go",
       "reason": "coverage tests for data source list_stacks remote helpers",
-      "body_hash": "fceb3ccb1302c113"
+      "sha256": "e0fd82df4debe3160b0e11fc9aec17a54b9fd57da9b1c114071de92fdcd0c27b"
     },
     {
       "path": "internal/provider/data_source_list_stacks_test.go",
       "reason": "unit tests for data source list_stacks",
-      "body_hash": "5988c7fa7231d1eb"
+      "sha256": "a9aef26671b032edb9be7c354d15349340d60fea8b1b677175f96eebe31d28e4"
     },
     {
       "path": "internal/provider/data_source_list_tasks.go",
       "reason": "data source mycloud_list_tasks",
-      "body_hash": "88061781579714f8"
+      "sha256": "3bef723b0bd32081c720170552fd485f4c6e9b9dd637b963c64acb83ce32fc58"
     },
     {
       "path": "internal/provider/data_source_list_tasks_remote_test.go",
       "reason": "coverage tests for data source list_tasks remote helpers",
-      "body_hash": "db56a1533e7d7955"
+      "sha256": "ede6ad92e2f0eeba3063fb53fab4167a27e4ae56a50914bcdd942a93fa49bf77"
     },
     {
       "path": "internal/provider/data_source_list_tasks_test.go",
       "reason": "unit tests for data source list_tasks",
-      "body_hash": "db0c4a7676feea9b"
+      "sha256": "202a969c5140d0e97b7e057121bfc5e34ba178a1e261e261ad45c6bf1f58c1a1"
     },
     {
       "path": "internal/provider/data_source_list_workspaces.go",
       "reason": "data source mycloud_list_workspaces",
-      "body_hash": "0c5e855eb1def9de"
+      "sha256": "e66fa095922d6db379e6ba8f2ab791f8a846838bd690a1a6a257694db484ccf9"
     },
     {
       "path": "internal/provider/data_source_list_workspaces_remote_test.go",
       "reason": "coverage tests for data source list_workspaces remote helpers",
-      "body_hash": "067e07dd338a2b41"
+      "sha256": "e5deaaaa62bff509ec3f1a2a15cd42902690c2e6b0d8666fcc5010111ac90fa8"
     },
     {
       "path": "internal/provider/data_source_list_workspaces_test.go",
       "reason": "unit tests for data source list_workspaces",
-      "body_hash": "255f7aded2b87447"
+      "sha256": "14ab63dda289529612a8ba2f42acd25b805d64aaa5e29b060d02e97dff335a1c"
+    },
+    {
+      "path": "internal/provider/field_rules.go",
+      "reason": "attributes with special treatment in requests and state",
+      "sha256": "649be6d11bd3656a867f8ea0ed5dac828b23c9e2ff7549d04dbd5fd31622786d"
     },
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "3f5379635c7fd2f4"
+      "sha256": "8d93f3d0c343b447e49a6999236d95680add653ff1942cd52f422bc34dc6b6b4"
+    },
+    {
+      "path": "internal/provider/json_state.go",
+      "reason": "request and state helpers for wired resources",
+      "sha256": "9b1a37b6ba7d0f31da9d177bb9b05b8bcbf35dd9bfa83c1a69096dfe014a9d13"
     },
     {
       "path": "internal/provider/list_config.go",
       "reason": "list resource mycloud_config",
-      "body_hash": "933b57638e3c588b"
+      "sha256": "60279d965c7982d43a01ccf19a8c6f8168a6476db77053c539e407433be3fa0c"
     },
     {
       "path": "internal/provider/list_config_remote_test.go",
       "reason": "coverage tests for list resource config remote helper",
-      "body_hash": "40e799023caa8e72"
+      "sha256": "75e5dddd858c4bf68e3f40cb0a294bdb5442d1ff1db2b175d4e236772c3abf8c"
     },
     {
       "path": "internal/provider/list_instance.go",
       "reason": "list resource mycloud_instance",
-      "body_hash": "73ba3602508be12f"
+      "sha256": "074f5066776876876ccddcf259d53abf82dfd6eec6c4a22350803e5387683be4"
     },
     {
       "path": "internal/provider/list_instance_remote_test.go",
       "reason": "coverage tests for list resource instance remote helper",
-      "body_hash": "07ba0ef9d8dab2f4"
-    },
-    {
-      "path": "internal/provider/list_list_branches.go",
-      "reason": "list resource mycloud_list_branches",
-      "body_hash": "c2197567b70808ff"
-    },
-    {
-      "path": "internal/provider/list_list_branches_remote_test.go",
-      "reason": "coverage tests for list resource list_branches remote helper",
-      "body_hash": "0c9077b028e275a2"
-    },
-    {
-      "path": "internal/provider/list_list_commits.go",
-      "reason": "list resource mycloud_list_commits",
-      "body_hash": "ed31d645ccb46e89"
-    },
-    {
-      "path": "internal/provider/list_list_commits_remote_test.go",
-      "reason": "coverage tests for list resource list_commits remote helper",
-      "body_hash": "a57a7dabb12f75cc"
-    },
-    {
-      "path": "internal/provider/list_list_members.go",
-      "reason": "list resource mycloud_list_members",
-      "body_hash": "3fc2ed911fa771a8"
-    },
-    {
-      "path": "internal/provider/list_list_members_remote_test.go",
-      "reason": "coverage tests for list resource list_members remote helper",
-      "body_hash": "bc83508b8b9ee978"
-    },
-    {
-      "path": "internal/provider/list_list_pull_requests.go",
-      "reason": "list resource mycloud_list_pull_requests",
-      "body_hash": "e57c04f92b8486a8"
-    },
-    {
-      "path": "internal/provider/list_list_pull_requests_remote_test.go",
-      "reason": "coverage tests for list resource list_pull_requests remote helper",
-      "body_hash": "89d0d31ace8245f8"
-    },
-    {
-      "path": "internal/provider/list_list_tasks.go",
-      "reason": "list resource mycloud_list_tasks",
-      "body_hash": "0fc0608f2b12d952"
-    },
-    {
-      "path": "internal/provider/list_list_tasks_remote_test.go",
-      "reason": "coverage tests for list resource list_tasks remote helper",
-      "body_hash": "87304f57b6f1314c"
+      "sha256": "32e6edf7306869044363aec19a2c5ee9eccd1865696645fb3d7e827cc70702eb"
     },
     {
       "path": "internal/provider/list_network.go",
       "reason": "list resource mycloud_network",
-      "body_hash": "4b443bbacd512b3f"
+      "sha256": "933dc17895e9cd94a5775173cc5a0836c2a42b7dbefa81ac9020760c7ae887e0"
     },
     {
       "path": "internal/provider/list_network_remote_test.go",
       "reason": "coverage tests for list resource network remote helper",
-      "body_hash": "10d1bd81e8dc36b4"
+      "sha256": "8b4db849b6742eab5b9611c214d93673f76c4a680d5cd5c89e1e68a9fac87693"
     },
     {
       "path": "internal/provider/list_project.go",
       "reason": "list resource mycloud_project",
-      "body_hash": "f06b12060ab00960"
+      "sha256": "7f4fa50cc2ee793a0d752eb66190941adb17f43968f406c3d269adab0df08922"
     },
     {
       "path": "internal/provider/list_project_remote_test.go",
       "reason": "coverage tests for list resource project remote helper",
-      "body_hash": "7abe578eea46ad40"
+      "sha256": "752529542ecf7f23f0680b6ec7148b5b9f0516556cf2ae35d3696e73ab76f751"
     },
     {
       "path": "internal/provider/list_secret.go",
       "reason": "list resource mycloud_secret",
-      "body_hash": "eab158bff60f9097"
+      "sha256": "c6f883feed5a7623c9f401500a54bb4199ce19bb8dc7108172dae74e6756fcf5"
     },
     {
       "path": "internal/provider/list_secret_remote_test.go",
       "reason": "coverage tests for list resource secret remote helper",
-      "body_hash": "2a84263dfc96960e"
+      "sha256": "fad6b4adae3509e2df3db3852e0563ba03b74faecf62d2d41f83c5a4983d3007"
     },
     {
       "path": "internal/provider/list_stack.go",
       "reason": "list resource mycloud_stack",
-      "body_hash": "53c1ba3c638fa99b"
+      "sha256": "beeb01c4187ace0d0474d9dc9fcd2564fbf780ce08613df9b2afcb9f58ea1212"
     },
     {
       "path": "internal/provider/list_stack_remote_test.go",
       "reason": "coverage tests for list resource stack remote helper",
-      "body_hash": "2ef71761b455cb50"
+      "sha256": "75ee3dbbe50a80dc21b4cb8169017091b85598a31d52a97ac992a79363244eb0"
     },
     {
       "path": "internal/provider/list_workspace.go",
       "reason": "list resource mycloud_workspace",
-      "body_hash": "f4ff0eebb215f9b0"
+      "sha256": "69e7752b052379e275ab157be44cdc4dae457a27d2b1e855042cc6e29fb4641c"
     },
     {
       "path": "internal/provider/list_workspace_remote_test.go",
       "reason": "coverage tests for list resource workspace remote helper",
-      "body_hash": "f5bd2d6eaabcb108"
+      "sha256": "197f8cc35268b1e41c5645e7692813e2e24a8f2901a1aef87200e82f8ccbf2a5"
+    },
+    {
+      "path": "internal/provider/listed_objects.go",
+      "reason": "conversion of API objects to list results",
+      "sha256": "aefa81119e83a83a50c58ed3d96c22ce50e3fb5c157499deeed3233a9c93ff80"
+    },
+    {
+      "path": "internal/provider/mock_server_test.go",
+      "reason": "API that the acceptance tests run against",
+      "sha256": "8ff2c8411317333e7c04809b00f49bebd177bc14e31636f4af32c969199fda46"
+    },
+    {
+      "path": "internal/provider/model_values.go",
+      "reason": "conversion of single model attributes to JSON",
+      "sha256": "95cf12ca712d40d86156ccab5ba74d532238e6de0e965ff5c85debdf2fd9e05e"
     },
     {
       "path": "internal/provider/provider.go",
       "reason": "provider schema and registration",
-      "body_hash": "81cd97b816885495"
+      "sha256": "917ecede41cbb99100855217275be22cf774c531939d46a94b70b08b17971ac2"
     },
     {
       "path": "internal/provider/provider_test.go",
       "reason": "provider-level unit tests",
-      "body_hash": "594daf3b2db5d06d"
+      "sha256": "3c429b4e8d21dad635baf2d85b39573026cd595a2b62b9dcbc21fee2536265ea"
+    },
+    {
+      "path": "internal/provider/request_check_test.go",
+      "reason": "checks of the requests in coverage tests",
+      "sha256": "58965a9e721b98f830ef83c37afeaf18da405a25bc90579e9900e49675f1fe25"
     },
     {
       "path": "internal/provider/resource_config.go",
       "reason": "resource mycloud_config",
-      "body_hash": "dd238c89c3dcbdfe"
+      "sha256": "b34686013c3e142faccee94b25474cac9bedfe5fe7f7168a6b74e909391d184f"
     },
     {
       "path": "internal/provider/resource_config_acceptance_test.go",
       "reason": "acceptance tests for resource config",
-      "body_hash": "31f294c64fc69d24"
+      "sha256": "cdacfd39788f33cac282ac5adb1aab1f087362a2d81f3703d707b1c656a2b568"
     },
     {
       "path": "internal/provider/resource_config_remote_test.go",
       "reason": "coverage tests for resource config remote helpers",
-      "body_hash": "87eb67d9e15bc616"
+      "sha256": "588341e736ed4bbef012aa5b87d3b1a0edf43805785e43fa55fb04d9144478d3"
     },
     {
       "path": "internal/provider/resource_config_test.go",
       "reason": "unit tests for resource config",
-      "body_hash": "cfedc28b9db4a7fd"
+      "sha256": "fc31d76ee63c9402ea632a93025bef233646551ea17a01ba9612358cff866e42"
     },
     {
       "path": "internal/provider/resource_instance.go",
       "reason": "resource mycloud_instance",
-      "body_hash": "c566891de5f118e2"
+      "sha256": "f50ba6be1582698be4625ca1f58fe7595630f29edf38788146860bb8e90b3fb9"
     },
     {
       "path": "internal/provider/resource_instance_acceptance_test.go",
       "reason": "acceptance tests for resource instance",
-      "body_hash": "b2a4a8f82f5fae25"
+      "sha256": "32f3d89aa4ce5fc987ebcc2404bfe2e0bd317b68a4e0cc97b08d80382c5cc606"
     },
     {
       "path": "internal/provider/resource_instance_remote_test.go",
       "reason": "coverage tests for resource instance remote helpers",
-      "body_hash": "e61b38f379e82328"
+      "sha256": "f22cb8209b7c6046ddeb975c6c3064d179f66a45d9e992ed8ba4982e33f0f55b"
     },
     {
       "path": "internal/provider/resource_instance_test.go",
       "reason": "unit tests for resource instance",
-      "body_hash": "0e22de48b7eefce1"
+      "sha256": "4c477a09b7b75a657fd5cac6109a552e060e8e37c105a9a48d79bd9eec530019"
     },
     {
       "path": "internal/provider/resource_network.go",
       "reason": "resource mycloud_network",
-      "body_hash": "54ab8cda82a3d549"
+      "sha256": "f40e5ee65bf7672cea6bea99bc793e8c019356cda95a717a5ab9679d13972cba"
     },
     {
       "path": "internal/provider/resource_network_acceptance_test.go",
       "reason": "acceptance tests for resource network",
-      "body_hash": "24f1259622e7ca06"
+      "sha256": "64e36f5ef9b2d48dc4f632b8465a900a6e22aba01a222732e034523b04c31cac"
     },
     {
       "path": "internal/provider/resource_network_remote_test.go",
       "reason": "coverage tests for resource network remote helpers",
-      "body_hash": "297cf4a4395c14c8"
+      "sha256": "bcebf61914bcf6bfaf41d974794c3ab43a8cdc0505963c99c84341f2823359cb"
     },
     {
       "path": "internal/provider/resource_network_test.go",
       "reason": "unit tests for resource network",
-      "body_hash": "85be35a295b16d89"
+      "sha256": "4753a1a4bebb239bfc8e067e30ffcf0f480659ff19a58f36fa31d46e4a01a08c"
     },
     {
       "path": "internal/provider/resource_project.go",
       "reason": "resource mycloud_project",
-      "body_hash": "3269ebe1b9a3598e"
+      "sha256": "7db14e63e5df53ec3dd0f154f113791e4c9fbb8c5701f76cfcd8461a4fab84b3"
     },
     {
       "path": "internal/provider/resource_project_acceptance_test.go",
       "reason": "acceptance tests for resource project",
-      "body_hash": "5822ba81006d8120"
+      "sha256": "1625f12c7e007c7c96dfa582904df7f0cd1e10847758c01a9854fd68e141ea95"
     },
     {
       "path": "internal/provider/resource_project_remote_test.go",
       "reason": "coverage tests for resource project remote helpers",
-      "body_hash": "fd581676d01f22c5"
+      "sha256": "732f342626d1cba0b0cc4f30d89abaecf4f4816fc9e7080439f5b94b33f2761a"
     },
     {
       "path": "internal/provider/resource_project_test.go",
       "reason": "unit tests for resource project",
-      "body_hash": "2f209b1e5d8dc1b9"
+      "sha256": "797e1cc026a7b45a1f7d348f4a0947f5bccf2b504a8a40be42fd45b84c6f8e0c"
     },
     {
       "path": "internal/provider/resource_secret.go",
       "reason": "resource mycloud_secret",
-      "body_hash": "ee28ca6e269fa9d8"
+      "sha256": "782225f8a0ad1b6b3f33e4d18ad9bc1eb920bf3a5ab05f676e2e481d70f0797a"
     },
     {
       "path": "internal/provider/resource_secret_acceptance_test.go",
       "reason": "acceptance tests for resource secret",
-      "body_hash": "8ae4eb919da4f605"
+      "sha256": "ec40aaadb2ca55a73736d47f5fa261f5fc32b07b8cb2edce49a845505b559327"
     },
     {
       "path": "internal/provider/resource_secret_remote_test.go",
       "reason": "coverage tests for resource secret remote helpers",
-      "body_hash": "5f101d02310933a6"
+      "sha256": "4aae664494856e872e331d80aed1fd80c657e6b4fd3ab43272c48c71b31c6b2a"
     },
     {
       "path": "internal/provider/resource_secret_test.go",
       "reason": "unit tests for resource secret",
-      "body_hash": "43582ffb7521a0f1"
+      "sha256": "b736474533e15fbc14f3872e378a282d99f12bb310cd241f44b80cc6a97cfdd6"
     },
     {
       "path": "internal/provider/resource_stack.go",
       "reason": "resource mycloud_stack",
-      "body_hash": "16ab7442aeae893c"
+      "sha256": "da089b0cb86d0f6384f80425339f23c778c87afba70aff4fab9c49f348d03192"
     },
     {
       "path": "internal/provider/resource_stack_acceptance_test.go",
       "reason": "acceptance tests for resource stack",
-      "body_hash": "fd589fbb3192a010"
+      "sha256": "c518c195a2b263d61a0aea6feb2848dc93a6eeff025e12ff5af99741e624182c"
     },
     {
       "path": "internal/provider/resource_stack_remote_test.go",
       "reason": "coverage tests for resource stack remote helpers",
-      "body_hash": "cfe94c34dab508c8"
+      "sha256": "6f3accebdcc5cd0e165c0e9e47addfa3d5b7c3ef8fc951891d3472dd4e745f85"
     },
     {
       "path": "internal/provider/resource_stack_test.go",
       "reason": "unit tests for resource stack",
-      "body_hash": "7f7eb978423ebd1d"
+      "sha256": "726d9727bf63db28b1c5d8c2a9191629478dcfd44283ef0699a45a2d56395b70"
     },
     {
       "path": "internal/provider/resource_workspace.go",
       "reason": "resource mycloud_workspace",
-      "body_hash": "88033c54a6df7bca"
+      "sha256": "f17fdc07cd1cbb1d2b9d6b496193a5f3e412ce31de56c535901fa2453072e51e"
     },
     {
       "path": "internal/provider/resource_workspace_acceptance_test.go",
       "reason": "acceptance tests for resource workspace",
-      "body_hash": "5c818e2129e6afb3"
+      "sha256": "e63824ab6d7101499c99827aa5e4bc6976befd2eca9b3fecea35e21681adf6ad"
     },
     {
       "path": "internal/provider/resource_workspace_remote_test.go",
       "reason": "coverage tests for resource workspace remote helpers",
-      "body_hash": "a8c7c2f48ef261bc"
+      "sha256": "027a7f8b1a17284d2e0fe2bc8ee81709b2a2453384d67d0af5871e7571d76072"
     },
     {
       "path": "internal/provider/resource_workspace_test.go",
       "reason": "unit tests for resource workspace",
-      "body_hash": "9ee1a147de38cd41"
+      "sha256": "045ccda07a4c85033c5136f6b0a4297ae5337fb3d97b97f8bf6b3dffcc8d0707"
+    },
+    {
+      "path": "internal/provider/response.go",
+      "reason": "decoding of API responses",
+      "sha256": "7225d452a0a4ea7ff90a831f9bab0eec20a805c005d82bdf08963aba09bc2f75"
     },
     {
       "path": "internal/provider/testing_helpers_test.go",
       "reason": "shared httptest helpers for coverage tests",
-      "body_hash": "9e672d1fd10f2460"
+      "sha256": "ce0987424b95be213493cddac6a297e839f430693b7c81a038bf1747c0ee5f08"
     },
     {
       "path": "internal/provider/validators.go",
       "reason": "custom schema validators",
-      "body_hash": "94a192299dab9088"
+      "sha256": "783c0b154279a6e9ef28c94686e5fdc3bea0b7ab4f64646a40ebbb3c20146f16"
+    },
+    {
+      "path": "internal/provider/wire_names.go",
+      "reason": "API names of nested attributes",
+      "sha256": "3293f8bec8c74ecc842dd8c430cac3867d4802d74f7633fba457315db8481db1"
     },
     {
       "path": "main.go",
       "reason": "provider server entrypoint",
-      "body_hash": "3f4120fbb7591f3c"
+      "sha256": "d72c633a5f6b3c4853a148470693f253919c3e5d44c4298f5fbefba4a1c41841"
     },
     {
       "path": "terraform-registry-manifest.json",
       "reason": "Terraform Registry manifest",
-      "body_hash": "76ac85aa7f3a523b"
+      "sha256": "f809ab383cca0a5f83072981c64208cbd7fa67e986a86ee02dd2c82333221e32"
     }
   ],
   "warnings": [
@@ -1038,10 +1023,10 @@
     "request-body property collides with a path parameter name",
     "request-body property collides with a path parameter name",
     "request-body property collides with a path parameter name",
-    "list resource \"list_members\" cannot be registered; terraform query will not expose it",
-    "list resource \"list_branches\" cannot be registered; terraform query will not expose it",
-    "list resource \"list_commits\" cannot be registered; terraform query will not expose it",
-    "list resource \"list_pull_requests\" cannot be registered; terraform query will not expose it",
-    "list resource \"list_tasks\" cannot be registered; terraform query will not expose it"
+    "no list resource is generated for GET /members",
+    "no list resource is generated for GET /organizations/{organization}/projects/{project}/branches",
+    "no list resource is generated for GET /organizations/{organization}/projects/{project}/commits",
+    "no list resource is generated for GET /organizations/{organization}/projects/{project}/pull_requests",
+    "no list resource is generated for GET /organizations/{organization}/projects/{project}/tasks"
   ]
 }

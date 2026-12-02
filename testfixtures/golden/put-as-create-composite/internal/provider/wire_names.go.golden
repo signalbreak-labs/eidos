@@ -1,0 +1,13 @@
+package provider
+
+// wireNames maps each generated model struct's nested attribute paths to the
+// API's original property names when they differ from the snake_case Terraform
+// attribute names. Paths are dot-joined tfsdk attribute names; collection
+// elements are denoted with a "*" segment (e.g. "modules.*.symbol"). Request
+// bodies and responses use the API's names for nested objects through this map.
+var wireNames = map[string]map[string]string{
+	"NotifMetaConfigResourceModel": {
+		"notif_type": "notifType",
+		"task_id":    "taskId",
+	},
+}

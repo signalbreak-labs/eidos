@@ -1,0 +1,102 @@
+---
+page_title: "nested-unions_group Resource - nested-unions"
+subcategory: ""
+description: |-
+  Manages the group resource.
+---
+
+# nested-unions_group Resource
+
+Manages the group resource.
+
+## Example Usage
+
+```terraform
+resource "nested-unions_group" "example" {
+  items = [{
+    items = [{
+      match = {
+        string = "example"
+      }
+      name = "example"
+    }]
+    match = {
+      string = "example"
+    }
+    name = "example"
+  }]
+  name = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `items` (Attributes List, optional) (see [below for nested schema](#nestedatt--items))
+* `name` (String, required)
+
+<a id="nestedatt--items"></a>
+### Nested Schema for `items`
+
+Optional:
+
+* `items` (Attributes List) (see [below for nested schema](#nestedatt--items--items))
+* `match` (Attributes) (see [below for nested schema](#nestedatt--items--match))
+* `name` (String)
+
+<a id="nestedatt--items--items"></a>
+### Nested Schema for `items.items`
+
+Optional:
+
+* `match` (Attributes) (see [below for nested schema](#nestedatt--items--items--match))
+* `name` (String)
+
+<a id="nestedatt--items--items--match"></a>
+### Nested Schema for `items.items.match`
+
+Optional:
+
+* `string` (String)
+* `match_rule` (Attributes) (see [below for nested schema](#nestedatt--items--items--match--match_rule))
+
+<a id="nestedatt--items--items--match--match_rule"></a>
+### Nested Schema for `items.items.match.match_rule`
+
+Required:
+
+* `field` (String)
+
+Optional:
+
+* `value` (String)
+
+<a id="nestedatt--items--match"></a>
+### Nested Schema for `items.match`
+
+Optional:
+
+* `string` (String)
+* `match_rule` (Attributes) (see [below for nested schema](#nestedatt--items--match--match_rule))
+
+<a id="nestedatt--items--match--match_rule"></a>
+### Nested Schema for `items.match.match_rule`
+
+Required:
+
+* `field` (String)
+
+Optional:
+
+* `value` (String)
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import nested-unions_group.example {name}
+```

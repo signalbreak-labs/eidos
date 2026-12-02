@@ -1,0 +1,305 @@
+openapi: 3.0.3
+info: {title: bodies, version: "1"}
+servers: [{url: "http://127.0.0.1:1"}]
+paths:
+  # Opened by role; renew and close use the configured role.
+  /roles/{role}/credentials:
+    parameters: [{name: role, in: path, required: true, schema: {type: string}}]
+    post:
+      operationId: createCredentials
+      responses:
+        "201":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accessKey: {type: string}
+                  expires_in: {type: integer, description: Validity in seconds (default one hour)}
+  /roles/{role}/credentials/renew:
+    parameters: [{name: role, in: path, required: true, schema: {type: string}}]
+    post:
+      operationId: renewCredentials
+      parameters: [{name: role, in: query, schema: {type: string}}]
+      responses: {"204": {description: renewed}}
+  /roles/{role}/credentials/close:
+    parameters: [{name: role, in: path, required: true, schema: {type: string}}]
+    delete:
+      operationId: closeCredentials
+      parameters: [{name: X-Reason, in: header, schema: {type: string}}]
+      responses: {"204": {description: closed}}
+
+  # Renew and close use the ID that the API assigns.
+  /leases:
+    post:
+      operationId: createLease
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: {type: string}
+                ttl: {type: integer}
+                tags: {type: array, items: {type: string}}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Lease'}
+  /leases/renew:
+    post:
+      operationId: renewLease
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [leaseId]
+              properties:
+                leaseId: {type: string}
+                tags: {type: array, items: {type: string}}
+                comment: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Lease'}
+  /leases/revoke:
+    delete:
+      operationId: revokeLease
+      parameters:
+        - {name: lease_id, in: query, required: true, schema: {type: string}}
+        - {name: tags, in: query, explode: false, schema: {type: array, items: {type: string}}}
+      responses: {"204": {description: revoked}}
+
+  # Nothing supplies the reason that closing it takes.
+  /tickets:
+    post:
+      operationId: createTicket
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {type: object, properties: {number: {type: integer}}}
+  /tickets/renew:
+    post: {operationId: renewTicket, responses: {"204": {description: renewed}}}
+  /tickets/close:
+    delete:
+      operationId: closeTicket
+      parameters: [{name: reason, in: query, required: true, schema: {type: string}}]
+      responses: {"204": {description: closed}}
+
+  # Responses that are not objects.
+  /session:
+    post:
+      operationId: createSession
+      x-terraform-ephemeral: true
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: string}}}}}
+  /plain-token:
+    post:
+      operationId: createPlainToken
+      x-terraform-ephemeral: true
+      responses: {"200": {description: ok, content: {text/plain: {schema: {type: string}}}}}
+  /backup-tokens:
+    post:
+      operationId: createBackupTokens
+      x-terraform-ephemeral: true
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: array, items: {type: string}}}}}}
+
+  /settings/session:
+    post:
+      operationId: createSettingsSession
+      x-terraform-ephemeral: true
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Settings'}}}}}
+
+  # A body with properties named after parameters.
+  /orgs/{name}/access-tokens:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    post:
+      operationId: createOrgToken
+      x-terraform-ephemeral: true
+      parameters: [{name: level, in: query, schema: {type: integer}}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: {name: {type: string}, level: {type: string}, note: {type: string}}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {type: object, properties: {value: {type: string}}}
+
+  # A child collection: the listed items do not say which team they are in, and
+  # their own ID is the only property that ends in "id".
+  /teams/{team_id}/widgets:
+    parameters: [{name: team_id, in: path, required: true, schema: {type: integer}}]
+    get:
+      operationId: listWidgets
+      parameters: [{name: cursor, in: query, schema: {type: string}}]
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  widgets: {type: array, items: {$ref: '#/components/schemas/WidgetSummary'}}
+                  next_cursor: {type: string}
+      x-pagination: {style: cursor, cursor_param: cursor, cursor_field: next_cursor}
+    post:
+      operationId: createWidget
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Widget'}}}}
+      responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Widget'}}}}}
+  /teams/{team_id}/widgets/{id}:
+    parameters:
+      - {name: team_id, in: path, required: true, schema: {type: integer}}
+      - {name: id, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getWidget
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Widget'}}}}}
+    delete: {operationId: deleteWidget, responses: {"204": {description: gone}}}
+
+  # The parent's path parameter has the name of the member's own ID.
+  /projects/{id}/members:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get:
+      operationId: listMembers
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Member'}}}}}
+    post:
+      operationId: createMember
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}
+      responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}}
+  /projects/{id}/members/{user_id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+      - {name: user_id, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getMember
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}}
+    delete: {operationId: deleteMember, responses: {"204": {description: gone}}}
+
+  # A list without a managed resource.
+  /events:
+    get:
+      operationId: listEvents
+      x-terraform-list: true
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Member'}}}}}
+
+  # Actions.
+  /teams/{team_id}/widgets/{widget_id}/restart:
+    parameters:
+      - {name: team_id, in: path, required: true, schema: {type: integer}}
+      - {name: widget_id, in: path, required: true, schema: {type: string}}
+    post:
+      operationId: restartWidget
+      parameters: [{name: force, in: query, schema: {type: boolean}}]
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, properties: {restartMode: {type: string}}}
+      responses: {"202": {description: accepted}, "409": {description: The widget is busy}}
+  /teams/{team_id}/notify:
+    parameters: [{name: team_id, in: path, required: true, schema: {type: integer}}]
+    post:
+      operationId: notifyTeam
+      requestBody:
+        content:
+          application/json:
+            schema: {type: array, items: {type: string}}
+      responses: {"204": {description: sent}}
+
+  # Data sources.
+  /reports/{report_id}:
+    get:
+      operationId: getReport
+      parameters:
+        - {name: report_id, in: path, required: true, schema: {type: string}}
+        - {name: created_after, in: query, schema: {type: string}}
+        - {name: page_size, in: query, schema: {type: integer}}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {type: object, properties: {title: {type: string}}}
+  /versions/{version_id}:
+    get:
+      operationId: getVersion
+      parameters: [{name: version_id, in: path, required: true, schema: {type: string}}]
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: string}}}}}
+  /quota:
+    get:
+      operationId: getQuota
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: object, additionalProperties: {type: integer}}}}}}
+  /settings:
+    get:
+      operationId: getSettings
+      responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Settings'}}}}}
+  /status:
+    get: {operationId: getStatus, responses: {"200": {description: ok}}}
+  /lookup/values:
+    get:
+      operationId: lookupValues
+      x-terraform-function: true
+      parameters: [{name: q, in: query, schema: {type: string}}]
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: string}}}}}
+components:
+  schemas:
+    # Free-form values can be attributes of nested objects, but not of the
+    # elements of a collection.
+    Settings:
+      type: object
+      properties:
+        nested:
+          type: object
+          properties:
+            label: {type: string}
+            blob: {}
+            deeper: {type: object, properties: {anyList: {type: array, items: {}}}}
+        rules:
+          type: array
+          items: {type: object, properties: {name: {type: string}, value: {}}}
+    WidgetSummary:
+      type: object
+      properties:
+        id: {type: string}
+        displayName: {type: string}
+        team: {type: object, properties: {ownerName: {type: string}}}
+        ports: {type: array, items: {type: integer}}
+    Widget:
+      type: object
+      required: [displayName, team_id]
+      properties:
+        id: {type: string, readOnly: true}
+        team_id: {type: integer}
+        displayName: {type: string}
+        team: {type: object, properties: {ownerName: {type: string}}}
+        ports: {type: array, items: {type: integer}}
+    Member:
+      type: object
+      required: [user_id]
+      properties:
+        id: {type: string, readOnly: true}
+        user_id: {type: string}
+        level: {type: integer}
+    Lease:
+      type: object
+      properties:
+        leaseId: {type: string}
+        role: {type: string}
+        ttl: {type: integer}
+        secret: {type: string}

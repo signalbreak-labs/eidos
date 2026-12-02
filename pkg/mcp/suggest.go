@@ -8,20 +8,22 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"gopkg.in/yaml.v3"
 
 	"github.com/signalbreak-labs/eidos/pkg/api"
 	"github.com/signalbreak-labs/eidos/pkg/config"
+	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 	"github.com/signalbreak-labs/eidos/pkg/transformer"
 )
 
 // ---------------------------------------------------------------------------
-// eidos/suggest-resources — propose non-inferred CRUD groupings as overrides
+// eidos_suggest_resources — propose non-inferred CRUD groupings as overrides
 // ---------------------------------------------------------------------------
 
-// SuggestResourcesArgs is the input to eidos/suggest-resources.
+// SuggestResourcesArgs is the input to eidos_suggest_resources.
 type SuggestResourcesArgs struct {
-	Spec   string `json:"spec"`
+	Spec   any    `json:"spec"`
 	Config string `json:"config,omitempty"`
 }
 
@@ -42,29 +44,29 @@ type Suggestion struct {
 	OverrideYAML    string `json:"override_yaml"`
 }
 
-// SuggestResourcesResult is the JSON shape returned by eidos/suggest-resources.
+// SuggestResourcesResult is the JSON shape returned by eidos_suggest_resources.
 type SuggestResourcesResult struct {
 	Valid       bool                 `json:"valid"`
 	Diagnostics []api.DiagnosticJSON `json:"diagnostics"`
 	Suggestions []Suggestion         `json:"suggestions"`
 }
 
-// SuggestResourcesTool returns the eidos/suggest-resources MCP tool definition.
+// SuggestResourcesTool returns the eidos_suggest_resources MCP tool definition.
 func SuggestResourcesTool() *sdkmcp.Tool {
 	return &sdkmcp.Tool{
-		Name:        "eidos/suggest-resources",
+		Name:        "eidos_suggest_resources",
 		Description: "Propose OpenAPI CRUD groupings that Terraform resource inference dropped (a collection POST + instance GET with no DELETE-method delete on the instance) as ready-to-paste resource_overrides entries. Scans for a near-miss delete — a non-DELETE verb operation on a sub-path of the instance (e.g. POST /my/ships/{id}/scrap, operationId scrap-ship) — and wires it as delete_operation with delete_via_action=true. A config declaring the resource suppresses its suggestion. Output is deterministic (sorted by resource name).",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
-				"spec":   {Type: "string", Description: "OpenAPI spec as inline JSON/YAML content, a local file path, a file:// URL, or an http(s):// URL (https-only; http requires EIDOS_SPEC_ALLOW_HTTP=1)"},
-				"config": {Type: "string", Description: "Optional generator.yaml content. Resources already declared here (inferred or via resource_overrides) are excluded from suggestions, and use_put_as_create is honored."},
+				"spec":   specInputSchema(),
+				"config": {Type: "string", Description: "Optional generator.yaml as inline YAML/JSON content, a local file path, or a file:// URL. Resources already declared here (inferred or via resource_overrides) are excluded from suggestions, and use_put_as_create is honored."},
 			},
 			Required: []string{"spec"},
 		},
 		OutputSchema: &jsonschema.Schema{
 			Type:        "object",
-			Description: "Result of the eidos/suggest-resources tool call",
+			Description: "Result of the eidos_suggest_resources tool call",
 			Required:    []string{"valid", "diagnostics", "suggestions"},
 			Properties: map[string]*jsonschema.Schema{
 				"valid":       {Type: "boolean"},
@@ -75,111 +77,61 @@ func SuggestResourcesTool() *sdkmcp.Tool {
 	}
 }
 
-// HandleSuggestResources implements eidos/suggest-resources.
-func HandleSuggestResources(ctx context.Context, req *sdkmcp.CallToolRequest, args SuggestResourcesArgs) (res *sdkmcp.CallToolResult, out SuggestResourcesResult, err error) {
-	defer recoverHandler("eidos/suggest-resources", suggestResourcesErrorResult, &res, &out)
-	result := SuggestResourcesResult{
-		Diagnostics: []api.DiagnosticJSON{},
-		Suggestions: []Suggestion{},
-	}
+// HandleSuggestResources implements eidos_suggest_resources.
+func HandleSuggestResources(ctx context.Context, req *sdkmcp.CallToolRequest, args SuggestResourcesArgs) (*sdkmcp.CallToolResult, SuggestResourcesResult, error) {
+	return runTool(ctx, "eidos_suggest_resources", suggestResourcesErrorResult, func(func()) (SuggestResourcesResult, bool, error) {
+		in, err := loadToolInput(ctx, req, args.Spec, args.Config)
+		if err != nil {
+			return SuggestResourcesResult{}, true, err
+		}
+		resp := in.validate(ctx)
+		// The groups come from the unfiltered operations, so overrides never
+		// change what is grouped. This second pass repeats the diagnostics of
+		// the first one, so they are dropped.
+		spec, _, err := in.spec.Parse()
+		if err != nil {
+			return SuggestResourcesResult{}, true, err
+		}
+		pathOps, _, err := transformer.OperationsFromSpecWithOptions(ctx, spec, transformer.SchemaOptions{})
+		if err != nil {
+			return SuggestResourcesResult{}, true, err
+		}
+		result := SuggestResourcesResult{
+			Valid:       resp.Valid,
+			Diagnostics: nonNilDiags(resp.Diagnostics),
+			Suggestions: []Suggestion{},
+		}
 
-	specSource, err := normalizeSpecSource(ctx, args.Spec, rawArguments(req))
-	if err != nil {
-		out = suggestResourcesErrorResult(err)
-		res, err = marshalToolResult(out)
-		return res, out, err
-	}
-
-	// Resolve a path/file:// config reference before merging, matching every
-	// other config-taking MCP tool; otherwise a `config` that names a file on
-	// disk would be embedded as a literal path string and silently ignored
-	// (N-60).
-	configYAML, err := normalizeConfig(ctx, args.Config)
-	if err != nil {
-		out = suggestResourcesErrorResult(err)
-		res, err = marshalToolResult(out)
-		return res, out, err
-	}
-
-	// Merge config into a copy for the config-aware IR preview (consumed set).
-	// The raw pathOps come from the un-merged spec so overrides never change the
-	// operations/schemas we group.
-	mergedSource := specSource
-	mergedSource.data, err = mergeConfigIntoSpec(specSource.data, configYAML)
-	if err != nil {
-		out = suggestResourcesErrorResult(err)
-		res, err = marshalToolResult(out)
-		return res, out, err
-	}
-	resp := validateSpecContext(ctx, mergedSource)
-	result.Diagnostics = append(result.Diagnostics, nonNilDiags(resp.Diagnostics)...)
-
-	// usePutAsCreate mirrors the real pipeline so candidate grouping matches
-	// what was (or was not) inferred.
-	usePutAsCreate := true
-	if strings.TrimSpace(configYAML) != "" {
-		if cfg, cfgErr := config.LoadBytes([]byte(configYAML)); cfgErr == nil && cfg != nil {
-			usePutAsCreate = cfg.UsePutAsCreate == nil || *cfg.UsePutAsCreate
-			// Surface config validation warnings (both schema and operation set on
-			// an override, env-var collisions). cfg.Warnings carries yaml:"-" so the
-			// generator.yaml round-trip cannot hold them; without this they would be
-			// written by config.Validate and immediately lost (M-16).
-			for _, w := range cfg.Warnings {
-				result.Diagnostics = append(result.Diagnostics, api.DiagnosticJSON{
-					Severity: "warning",
-					Summary:  w,
-				})
+		// Group the same way as the pipeline, so the candidates match what it
+		// did or did not infer.
+		usePutAsCreate := in.config == nil || in.config.UsePutAsCreate == nil || *in.config.UsePutAsCreate
+		consumed := consumedFromPreview(resp.IRPreview)
+		refs := newOperationRefs(pathOps)
+		var repeated diagnostics.Diagnostics
+		for _, g := range transformer.InferResourceCRUDWithDiagnostics(pathOps, usePutAsCreate, &repeated) {
+			if g.Create == nil || g.Read == nil || g.Delete != nil {
+				continue // only the inference gap: create+read present, no DELETE-method delete
 			}
-		} else if cfgErr != nil {
-			result.Diagnostics = append(result.Diagnostics, api.DiagnosticJSON{
-				Severity: "warning", Summary: "could not parse config; use_put_as_create defaulted to true", Detail: cfgErr.Error(),
-			})
+			if consumed[opKey(string(g.Create.Method), g.Create.Path)] {
+				continue // already a resource (inferred or overridden); don't re-propose
+			}
+			suggestion, err := buildSuggestion(g, pathOps, refs)
+			if err != nil {
+				return SuggestResourcesResult{}, true, err
+			}
+			result.Suggestions = append(result.Suggestions, suggestion)
 		}
-	}
-
-	spec, parseDiags, err := parseNormalizedSpec(specSource)
-	if err != nil {
-		out = suggestResourcesErrorResult(err)
-		res, err = marshalToolResult(out)
-		return res, out, err
-	}
-	result.Diagnostics = append(result.Diagnostics, apiDiags(parseDiags)...)
-	pathOps, opDiags := transformer.OperationsFromSpecWithDiagnostics(spec)
-
-	consumed := consumedFromPreview(resp.IRPreview)
-	// CRUD inference appends any name-collision dedup warnings to opDiags; the
-	// combined parse + dedup diagnostics are surfaced below.
-	groups := transformer.InferResourceCRUDWithDiagnostics(pathOps, usePutAsCreate, &opDiags)
-	result.Diagnostics = append(result.Diagnostics, apiDiags(opDiags)...)
-
-	for _, g := range groups {
-		if g.Create == nil || g.Read == nil || g.Delete != nil {
-			continue // only the inference gap: create+read present, no DELETE-method delete
-		}
-		createKey := opKey(string(g.Create.Method), g.Create.Path)
-		if consumed[createKey] {
-			continue // already a resource (inferred or overridden); don't re-propose
-		}
-		result.Suggestions = append(result.Suggestions, buildSuggestion(g, pathOps))
-	}
-
-	// InferResourceCRUD already sorts by name, but re-sort defensively.
-	sort.Slice(result.Suggestions, func(i, j int) bool {
-		return result.Suggestions[i].ResourceName < result.Suggestions[j].ResourceName
+		sort.Slice(result.Suggestions, func(i, j int) bool {
+			return result.Suggestions[i].ResourceName < result.Suggestions[j].ResourceName
+		})
+		return result, in.configErr != nil, nil
 	})
-
-	result.Valid = !hasErrorDiags(result.Diagnostics)
-	out = result
-	res, err = marshalToolResult(result)
-	return res, out, err
 }
 
 // buildSuggestion turns one dropped CRUD group into a Suggestion with a
 // ready-to-paste override, searching pathOps for a near-miss delete.
-func buildSuggestion(g transformer.ResourceCRUD, pathOps map[string]map[transformer.HTTPMethod]transformer.Operation) Suggestion {
+func buildSuggestion(g transformer.ResourceCRUD, pathOps map[string]map[transformer.HTTPMethod]transformer.Operation, refs operationRefs) (Suggestion, error) {
 	name := transformer.ToSnakeCase(g.Name)
-	createID := g.Create.OperationID
-	readID := g.Read.OperationID
 
 	parts := []string{"create", "read"}
 	if g.Update != nil {
@@ -194,7 +146,7 @@ func buildSuggestion(g transformer.ResourceCRUD, pathOps map[string]map[transfor
 		parts = append(parts, "delete")
 		reason = fmt.Sprintf(
 			"no DELETE-method delete on %s; %s (%s) proposed as delete_operation (delete via action)",
-			g.InstancePath, near.OperationID, string(near.Method))
+			g.InstancePath, refs.ref(near), string(near.Method))
 	}
 	completeness := strings.Join(parts, "+")
 
@@ -202,20 +154,43 @@ func buildSuggestion(g transformer.ResourceCRUD, pathOps map[string]map[transfor
 		ResourceName:    name,
 		CollectionPath:  g.CollectionPath,
 		InstancePath:    g.InstancePath,
-		CreateOperation: createID,
-		ReadOperation:   readID,
+		CreateOperation: refs.ref(g.Create),
+		ReadOperation:   refs.ref(g.Read),
 		Completeness:    completeness,
 		Reason:          reason,
 	}
 	if g.Update != nil {
-		s.UpdateOperation = g.Update.OperationID
+		s.UpdateOperation = refs.ref(g.Update)
 	}
 	if near != nil {
-		s.DeleteOperation = near.OperationID
+		s.DeleteOperation = refs.ref(near)
 		s.DeleteViaAction = string(near.Method) != "DELETE"
 	}
-	s.OverrideYAML = buildOverrideYAML(s)
-	return s
+	var err error
+	s.OverrideYAML, err = buildOverrideYAML(s)
+	return s, err
+}
+
+// operationRefs counts how many operations have each operationId.
+type operationRefs map[string]int
+
+func newOperationRefs(pathOps map[string]map[transformer.HTTPMethod]transformer.Operation) operationRefs {
+	refs := operationRefs{}
+	for _, ops := range pathOps {
+		for _, op := range ops {
+			refs[op.OperationID]++
+		}
+	}
+	return refs
+}
+
+// ref returns how generator.yaml can refer to op: with its operationId or, if
+// it has none of its own, with its method and path.
+func (refs operationRefs) ref(op *transformer.Operation) string {
+	if op.OperationID != "" && refs[op.OperationID] == 1 {
+		return op.OperationID
+	}
+	return opKey(string(op.Method), op.Path)
 }
 
 // findNearMissDelete searches pathOps for an operation that can serve as the
@@ -226,11 +201,11 @@ func buildSuggestion(g transformer.ResourceCRUD, pathOps map[string]map[transfor
 // result is the first match in deterministic (path, method) order, or nil.
 func findNearMissDelete(g transformer.ResourceCRUD, pathOps map[string]map[transformer.HTTPMethod]transformer.Operation) *transformer.Operation {
 	own := map[string]bool{
-		g.Create.OperationID: true,
-		g.Read.OperationID:   true,
+		opKey(string(g.Create.Method), g.Create.Path): true,
+		opKey(string(g.Read.Method), g.Read.Path):     true,
 	}
 	if g.Update != nil {
-		own[g.Update.OperationID] = true
+		own[opKey(string(g.Update.Method), g.Update.Path)] = true
 	}
 
 	var best *transformer.Operation
@@ -240,10 +215,10 @@ func findNearMissDelete(g transformer.ResourceCRUD, pathOps map[string]map[trans
 		methods := sortedMethodKeys(ops)
 		for _, method := range methods {
 			op := ops[method]
-			if op.OperationID == "" || own[op.OperationID] {
+			if own[opKey(string(op.Method), op.Path)] {
 				continue
 			}
-			if !isNearMissDelete(op, g.InstancePath) {
+			if !isNearMissDelete(op, g) {
 				continue
 			}
 			best = &op
@@ -256,27 +231,28 @@ func findNearMissDelete(g transformer.ResourceCRUD, pathOps map[string]map[trans
 	return best
 }
 
-// isNearMissDelete reports whether op can serve as a delete for a resource
-// whose instance path is instancePath. It requires either a trailing static
-// verb segment on a sub-path of the instance, or a delete-verb-led operationId,
-// so it does not greedily claim unrelated operations.
-func isNearMissDelete(op transformer.Operation, instancePath string) bool {
+// isNearMissDelete reports whether op can serve as a delete for the resource of
+// g. It must be on the instance path and have an operationId that starts with a
+// delete verb, or be one static segment below it. In that case, either the
+// segment is a delete verb (POST /ships/{id}/scrap), or the operationId is a
+// delete verb followed by the resource's own name. Otherwise the operation
+// deletes something else: DELETE /ships/{id}/cargo (removeCargo) does not
+// delete the ship.
+func isNearMissDelete(op transformer.Operation, g transformer.ResourceCRUD) bool {
 	verb := leadingVerb(op.OperationID)
-	deleteVerb := isDeleteVerb(verb)
-	if op.Path == instancePath {
-		// Same path: only a delete-verb operationId qualifies (e.g. a POST
-		// /my/ships/{id} whose operationId is retireShip).
-		return deleteVerb
+	if op.Path == g.InstancePath {
+		return isDeleteVerb(verb)
 	}
-	if !strings.HasPrefix(op.Path, instancePath+"/") {
-		return false
-	}
-	remainder := op.Path[len(instancePath)+1:]
-	if strings.Contains(remainder, "/") || strings.HasPrefix(remainder, "{") {
+	segment, below := strings.CutPrefix(op.Path, g.InstancePath+"/")
+	if !below || strings.Contains(segment, "/") || strings.HasPrefix(segment, "{") {
 		return false // multi-segment or parameterized tail is not a clean verb
 	}
-	// Trailing static verb segment (e.g. "scrap") or a delete-verb operationId.
-	return isDeleteVerb(remainder) || deleteVerb
+	if isDeleteVerb(leadingVerb(segment)) {
+		return true
+	}
+	object, _ := strings.CutPrefix(transformer.ToSnakeCase(op.OperationID), verb)
+	object = strings.Trim(object, "_")
+	return isDeleteVerb(verb) && object == transformer.ToSnakeCase(g.Name)
 }
 
 // leadingVerb extracts the leading word of an operationId, lowercased. It
@@ -324,25 +300,25 @@ func isDeleteVerb(v string) bool {
 // buildOverrideYAML renders a ready-to-paste resource_overrides entry for s.
 // `operation` is the required seed/match operation (the create); the explicit
 // read/update/delete operations wire the rest. The create is resolved from the
-// seed, so create_operation is omitted to avoid a redundant ignored field.
-func buildOverrideYAML(s Suggestion) string {
-	var b strings.Builder
-	b.WriteString("resource_overrides:\n  - operation: ")
-	b.WriteString(s.CreateOperation)
-	b.WriteString("\n    generate_resource: true\n    resource_name: ")
-	b.WriteString(s.ResourceName)
-	b.WriteString("\n    read_operation: ")
-	b.WriteString(s.ReadOperation)
-	if s.UpdateOperation != "" {
-		b.WriteString("\n    update_operation: ")
-		b.WriteString(s.UpdateOperation)
+// seed, so create_operation is omitted to avoid a redundant ignored field. The
+// references come from the spec, so the entry is built by the YAML encoder,
+// which quotes them: text in one must not become structure.
+func buildOverrideYAML(s Suggestion) (string, error) {
+	generate := true
+	data, err := yaml.Marshal(struct {
+		ResourceOverrides []config.ResourceOverride `yaml:"resource_overrides"`
+	}{[]config.ResourceOverride{{
+		Operation:        s.CreateOperation,
+		GenerateResource: &generate,
+		ResourceName:     s.ResourceName,
+		ReadOperation:    s.ReadOperation,
+		UpdateOperation:  s.UpdateOperation,
+		DeleteOperation:  s.DeleteOperation,
+	}}})
+	if err != nil {
+		return "", fmt.Errorf("failed to serialize the suggested override: %w", err)
 	}
-	if s.DeleteOperation != "" {
-		b.WriteString("\n    delete_operation: ")
-		b.WriteString(s.DeleteOperation)
-	}
-	b.WriteString("\n")
-	return b.String()
+	return string(data), nil
 }
 
 // consumedFromPreview builds the set of "METHOD path" pairs already claimed by
@@ -376,7 +352,7 @@ func addConsumed(consumed map[string]bool, method, path string) {
 
 func opKey(method, path string) string { return method + " " + path }
 
-// suggestResourcesErrorResult builds an eidos/suggest-resources error/panic
+// suggestResourcesErrorResult builds an eidos_suggest_resources error/panic
 // result with non-nil required arrays.
 func suggestResourcesErrorResult(err error) SuggestResourcesResult {
 	return SuggestResourcesResult{

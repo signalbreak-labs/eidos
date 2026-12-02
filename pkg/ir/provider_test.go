@@ -12,7 +12,6 @@ func TestProviderIRRoundTrip(t *testing.T) {
 		TypeName:          "mycloud",
 		Version:           "1.0.0",
 		Description:       "Generated provider for MyCloud.",
-		SourceSpec:        "spec.yaml",
 		SourceSpecVersion: "3.1.0",
 		ConfigSchema: ObjectSchemaIR{
 			Attributes: []AttributeIR{
@@ -66,12 +65,12 @@ func TestProviderIRRoundTrip(t *testing.T) {
 			},
 		},
 		ClientIR: ClientIR{
-			BaseURLTemplate: "https://api.mycloud.example.com/v1",
-			UserAgent:       "terraform-provider-mycloud/1.0.0",
-			RetryMax:        3,
-			RetryWaitMin:    time.Second,
-			RetryWaitMax:    30 * time.Second,
-			Timeout:         2 * time.Minute,
+			BaseURL:      "https://api.mycloud.example.com/v1",
+			UserAgent:    "terraform-provider-mycloud/1.0.0",
+			RetryMax:     intPtr(3),
+			RetryWaitMin: time.Second,
+			RetryWaitMax: 30 * time.Second,
+			Timeout:      durationPtr(2 * time.Minute),
 			Pagination: &PaginationIR{
 				Style:        "offset",
 				PageParam:    "page",

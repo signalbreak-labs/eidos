@@ -1,0 +1,5 @@
+resource "inventory-api_widget" "example" {
+  color      = "example"
+  name       = "example"
+  x_trace_id = "example"
+}

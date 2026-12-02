@@ -29,7 +29,7 @@ func TestToSnakeCase(t *testing.T) {
 		{"__mixed--Case__", "mixed_case"},
 		{" already_snake ", "already_snake"},
 		// Leading-digit inputs must not produce an identifier starting with a
-		// digit (invalid in Go and HCL); an "x" prefix is added (L-99).
+		// digit (invalid in Go and HCL); an "x" prefix is added.
 		{"2fa", "x2_fa"},
 		{"2FA", "x2_fa"},
 		{"2024_report", "x2024_report"},
@@ -71,7 +71,7 @@ func TestToProviderTypeName(t *testing.T) {
 		{"Mycloud Pets", "mycloud-pets"},
 		{"AllOf Nesting API", "all-of-nesting-api"},
 		// Leading-digit inputs must not produce an identifier starting with a
-		// digit (invalid in Go and HCL); an "x" prefix is added (L-99).
+		// digit (invalid in Go and HCL); an "x" prefix is added.
 		{"2fa", "x2-fa"},
 		{"2FA", "x2-fa"},
 		{"2024_report", "x2024-report"},
@@ -87,35 +87,6 @@ func TestToProviderTypeName(t *testing.T) {
 	}
 }
 
-func TestToPascalCase(t *testing.T) {
-	cases := []struct {
-		input string
-		want  string
-	}{
-		{"getPet", "GetPet"},
-		{"get_pet", "GetPet"},
-		{"get-pet", "GetPet"},
-		{"get pet", "GetPet"},
-		{"get.pet", "GetPet"},
-		{"GetPet", "GetPet"},
-		{"HTTPResponse", "HttpResponse"},
-		{"getHTTPResponse", "GetHttpResponse"},
-		{"petID", "PetId"},
-		{"pet_v2", "PetV2"},
-		{"", ""},
-		{"__mixed--Case__", "MixedCase"},
-		{" already_snake ", "AlreadySnake"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.input, func(t *testing.T) {
-			if got := ToPascalCase(tc.input); got != tc.want {
-				t.Fatalf("ToPascalCase(%q) = %q, want %q", tc.input, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestDeriveOperationID(t *testing.T) {
 	cases := []struct {
 		method string
@@ -124,9 +95,9 @@ func TestDeriveOperationID(t *testing.T) {
 	}{
 		{"GET", "/pets", "get_pets"},
 		{"POST", "/pets", "post_pets"},
-		{"GET", "/pets/{petId}", "get_pets"},
+		{"GET", "/pets/{petId}", "get_pets_by_pet_id"},
 		{"POST", "/pets/{petId}/reboot", "post_pets_reboot"},
-		{"GET", "/pets/{petId}/owner/{ownerId}", "get_pets_owner"},
+		{"GET", "/pets/{petId}/owner/{ownerId}", "get_pets_owner_by_owner_id"},
 		{"GET", "pets", "get_pets"},
 		{"", "/pets", "pets"},
 		{"DELETE", "", "delete"},

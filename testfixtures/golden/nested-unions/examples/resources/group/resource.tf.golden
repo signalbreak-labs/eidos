@@ -1,0 +1,15 @@
+resource "nested-unions_group" "example" {
+  items = [{
+    items = [{
+      match = {
+        string = "example"
+      }
+      name = "example"
+    }]
+    match = {
+      string = "example"
+    }
+    name = "example"
+  }]
+  name = "example"
+}

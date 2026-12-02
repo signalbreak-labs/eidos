@@ -1,11 +1,39 @@
 # mycloud Terraform Provider
 
-The `mycloud` Terraform provider is used to manage resources on `registry.terraform.io/mycloud/mycloud`.
+A Terraform provider that [eidos](https://github.com/signalbreak-labs/eidos) generated from an API description.
+
+Trimmed MyCloud API reference spec for golden file regression tests. The compute schemas keep path parameters (name, workspace) at the top level as a stable baseline; focused transformer and...
 
 ## Requirements
 
 - [Terraform](https://www.terraform.io/downloads.html) >= 1.14
 - [Go](https://golang.org/doc/install) >= 1.26.0
+
+## Using the provider
+
+Its source address is `registry.terraform.io/mycloud/mycloud`.
+
+```terraform
+terraform {
+  required_providers {
+    mycloud = {
+      source = "mycloud/mycloud"
+    }
+  }
+}
+
+provider "mycloud" {
+  bearer_token = "example"
+}
+```
+
+### Configuration
+
+These arguments configure the API and the credentials for it:
+
+* `endpoint` (String, optional) - Overrides the default API base URL derived from the OpenAPI servers. Useful for directing the provider at a test or mock server.
+* `bearer_token` (String, optional, sensitive) - Bearer token used for HTTP bearer authentication.
+
 
 ## Development
 

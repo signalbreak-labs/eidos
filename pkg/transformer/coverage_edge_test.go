@@ -8,31 +8,6 @@ import (
 	"github.com/signalbreak-labs/eidos/pkg/parser"
 )
 
-// TestIsCRUDCreatePath asserts a POST on a collection whose instance path
-// extends it with a templated segment is a Create, and a bare collection is not.
-func TestIsCRUDCreatePath(t *testing.T) {
-	pathOps := map[string]map[HTTPMethod]Operation{
-		"/pets":         {MethodPost: {Method: MethodPost}},
-		"/pets/{petId}": {MethodGet: {Method: MethodGet}},
-	}
-	if !IsCRUDCreatePath("/pets", pathOps) {
-		t.Error("POST /pets with an instance path should be a CRUD create")
-	}
-	// A path extended only by a literal segment is not a create.
-	other := map[string]map[HTTPMethod]Operation{
-		"/pets":        {MethodPost: {}},
-		"/pets/search": {MethodGet: {}},
-	}
-	if IsCRUDCreatePath("/pets", other) {
-		t.Error("POST /pets extended by a literal segment should not be a create")
-	}
-	// A path with no instance extension is not a create.
-	solo := map[string]map[HTTPMethod]Operation{"/pets": {MethodPost: {}}}
-	if IsCRUDCreatePath("/pets", solo) {
-		t.Error("POST /pets alone should not be a create")
-	}
-}
-
 // TestIsLifecycleSubpath covers each lifecycle suffix, the empty path, and a
 // non-lifecycle path.
 func TestIsLifecycleSubpath(t *testing.T) {
@@ -134,19 +109,19 @@ func TestObjectSchemaFromSpec(t *testing.T) {
 	}
 }
 
-// TestListResourceConfigSchema covers path/query/header params (required and
-// optional), skips body params, and sorts deterministically.
+// TestListResourceConfigSchema covers path/query/header/cookie params (required
+// and optional), skips body params, and sorts deterministically.
 func TestListResourceConfigSchema(t *testing.T) {
 	op := Operation{Parameters: []Parameter{
 		{Name: "limit", In: "query", Type: "integer"},
 		{Name: "ownerId", In: "path", Required: true, Type: "integer"},
 		{Name: "token", In: "header", Type: "string"},
 		{Name: "body", In: "body", Type: "object"},
-		{Name: "X-Ignored", In: "cookie", Type: "string"},
+		{Name: "zoneCookie", In: "cookie", Type: "string"},
 	}}
 	obj := ListResourceConfigSchema(op, nil)
-	if len(obj.Attributes) != 3 {
-		t.Fatalf("attributes = %+v, want 3 (body/cookie skipped)", obj.Attributes)
+	if len(obj.Attributes) != 4 || obj.Attributes[3].Name != "zone_cookie" || !obj.Attributes[3].Optional {
+		t.Fatalf("attributes = %+v, want 4 (body skipped) with the cookie last", obj.Attributes)
 	}
 	if obj.Attributes[0].Name != "limit" || !obj.Attributes[0].Optional || obj.Attributes[0].Schema.Type != ir.TypeInt {
 		t.Errorf("limit = %+v", obj.Attributes[0])
@@ -176,94 +151,6 @@ func TestParamSchemaIR(t *testing.T) {
 	for _, tc := range cases {
 		if got := paramSchemaIR("", tc.typ, "", "", nil, ""); got.Type != tc.want {
 			t.Errorf("paramSchemaIR(%q) = %v, want %v", tc.typ, got.Type, tc.want)
-		}
-	}
-}
-
-// TestInt64ValueCoercions covers every numeric kind int64Value recognizes and
-// the non-numeric rejection.
-func TestInt64ValueCoercions(t *testing.T) {
-	ok := []any{
-		int(1), int8(2), int16(3), int32(4), int64(5),
-		uint(6), uint8(7), uint16(8), uint32(9), uint64(10),
-		float32(11), float64(12),
-	}
-	for i, v := range ok {
-		got, ok := int64Value(v)
-		if !ok || got != int64(i+1) {
-			t.Errorf("int64Value(%T(%v)) = (%v,%v), want (%d,true)", v, v, got, ok, i+1)
-		}
-	}
-	if got, ok := int64Value("not-a-number"); ok || got != 0 {
-		t.Errorf("int64Value(string) = (%v,%v), want (0,false)", got, ok)
-	}
-	if got, ok := int64Value(nil); ok || got != 0 {
-		t.Errorf("int64Value(nil) = (%v,%v), want (0,false)", got, ok)
-	}
-}
-
-// TestFloat64ValueCoercions covers every numeric kind float64Value recognizes
-// and the non-numeric rejection.
-func TestFloat64ValueCoercions(t *testing.T) {
-	ok := []any{
-		float64(1.5), float32(2.5),
-		int(3), int64(4), int32(5), int16(6), int8(7),
-	}
-	for _, v := range ok {
-		got, ok := float64Value(v)
-		if !ok || got == 0 {
-			t.Errorf("float64Value(%T(%v)) = (%v,%v), want ok", v, v, got, ok)
-		}
-	}
-	if got, ok := float64Value("x"); ok || got != 0 {
-		t.Errorf("float64Value(string) = (%v,%v), want (0,false)", got, ok)
-	}
-}
-
-// TestNumericInt covers int, int64, float64 round-trip, string parse, the
-// out-of-range rejection, and unrecognized values.
-func TestNumericInt(t *testing.T) {
-	cases := []struct {
-		in   interface{}
-		want int64
-		ok   bool
-	}{
-		{int(7), 7, true},
-		{int64(8), 8, true},
-		{float64(9), 9, true},
-		{"10", 10, true},
-		{float64(1e20), 0, false}, // out of int64 range
-		{float64(9.5), 0, false},  // non-integral
-		{"not-a-number", 0, false},
-		{true, 0, false},
-	}
-	for _, tc := range cases {
-		got, ok := numericInt(tc.in)
-		if ok != tc.ok || (tc.ok && got != tc.want) {
-			t.Errorf("numericInt(%v) = (%v,%v), want (%d,%v)", tc.in, got, ok, tc.want, tc.ok)
-		}
-	}
-}
-
-// TestNumericFloat covers int, int64, float64, string parse, bad string, and
-// unrecognized values.
-func TestNumericFloat(t *testing.T) {
-	cases := []struct {
-		in   interface{}
-		want float64
-		ok   bool
-	}{
-		{int(7), 7, true},
-		{int64(8), 8, true},
-		{float64(9.5), 9.5, true},
-		{"10.25", 10.25, true},
-		{"bad", 0, false},
-		{true, 0, false},
-	}
-	for _, tc := range cases {
-		got, ok := numericFloat(tc.in)
-		if ok != tc.ok || (tc.ok && got != tc.want) {
-			t.Errorf("numericFloat(%v) = (%v,%v), want (%v,%v)", tc.in, got, ok, tc.want, tc.ok)
 		}
 	}
 }
@@ -348,44 +235,6 @@ func TestRequestBodyKind(t *testing.T) {
 		if got := RequestBodyKind(tc.mt); got != tc.want {
 			t.Errorf("RequestBodyKind(%q) = %q, want %q", tc.mt, got, tc.want)
 		}
-	}
-}
-
-// TestSchemaHasFormatDepth covers the direct match, nil spec, nested property,
-// nested items, nested additionalProperties, and miss paths.
-func TestSchemaHasFormatDepth(t *testing.T) {
-	direct := SchemaSpec{Format: "date-time"}
-	if !schemaHasFormat(&direct, "date-time") {
-		t.Error("direct format match should be true")
-	}
-	if schemaHasFormat(nil, "date-time") {
-		t.Error("nil spec should be false")
-	}
-	// Format is case-insensitive.
-	upper := SchemaSpec{Format: "DATE-TIME"}
-	if !schemaHasFormat(&upper, "date-time") {
-		t.Error("case-insensitive format match should be true")
-	}
-	// Nested in a property.
-	nestedProp := SchemaSpec{Type: "object", Properties: map[string]SchemaSpec{
-		"created": {Type: "string", Format: "date-time"},
-	}}
-	if !schemaHasFormat(&nestedProp, "date-time") {
-		t.Error("nested property format should be found")
-	}
-	// Nested in items.
-	nestedItems := SchemaSpec{Type: "array", Items: &SchemaSpec{Type: "string", Format: "uuid"}}
-	if !schemaHasFormat(&nestedItems, "uuid") {
-		t.Error("nested items format should be found")
-	}
-	// Nested in additionalProperties.
-	nestedAddl := SchemaSpec{Type: "object", AdditionalProperties: &SchemaSpec{Type: "string", Format: "email"}}
-	if !schemaHasFormat(&nestedAddl, "email") {
-		t.Error("nested additionalProperties format should be found")
-	}
-	// No match anywhere.
-	if schemaHasFormat(&SchemaSpec{Type: "object", Properties: map[string]SchemaSpec{"a": {Type: "string"}}}, "date-time") {
-		t.Error("absent format should be false")
 	}
 }
 

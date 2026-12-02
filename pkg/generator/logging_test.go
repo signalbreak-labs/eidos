@@ -137,7 +137,7 @@ func TestLoggingRoundTripperLogsRequestAndResponse(t *testing.T) {
 		t.Fatalf("NewRequest error: %v", err)
 	}
 	// Attach a query string that may carry credentials so the trace log's
-	// URL-redaction behavior is exercised (M-20).
+	// URL-redaction behavior is exercised.
 	req.URL.RawQuery = "api_key=secret-value&filter=active"
 	req.Header.Set("Authorization", "Bearer secret-token")
 	req.Header.Set("X-API-Key", "super-secret")
@@ -169,7 +169,7 @@ func TestLoggingRoundTripperLogsRequestAndResponse(t *testing.T) {
 		t.Errorf("request url = %q, want suffix /things", reqEntry.URL)
 	}
 	// Query parameters that may carry credentials (api_key, sig, etc.) must be
-	// redacted from the trace log so secrets are not written to disk (M-20).
+	// redacted from the trace log so secrets are not written to disk.
 	if strings.Contains(reqEntry.URL, "secret-value") {
 		t.Errorf("request url leaks query secret %q: %q", "secret-value", reqEntry.URL)
 	}
@@ -435,7 +435,7 @@ func TestLoggingRoundTripper_RetryLogsEachAttempt(t *testing.T) {
 	defer ts.Close()
 
 	cfg := LoggingConfig{LogFile: logFile, CaptureRequestHeaders: true}
-	retryPolicy := func(resp *http.Response, err error) bool {
+	retryPolicy := func(_ *http.Request, resp *http.Response, err error) bool {
 		return err != nil || resp.StatusCode >= 500
 	}
 	c := New(

@@ -2,74 +2,83 @@ package specsource
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 )
 
+// maxRedirects is the number of redirects a spec fetch follows, the same limit
+// net/http applies by default.
+const maxRedirects = 10
+
 // FetchURL downloads a remote spec URL through a hardened HTTP client: an
-// https-only scheme allowlist (http is opt-in via Options.AllowHTTP), an SSRF
-// guard that rejects private/loopback/link-local hosts, a timeout, and a
-// response size cap. Credentials are never accepted via the URL (userinfo is
-// rejected); use Options.Auth.
+// https-only scheme allowlist (http is opt-in via Options.AllowHTTP), a guard
+// that rejects hosts outside the public internet, a timeout, and a response
+// size cap. Credentials are never accepted via the URL (userinfo is rejected);
+// use Options.Auth.
 //
-// The request runs on ctx so cancellation propagates (N-53), and the transport
-// dials the exact IP addresses the guard validated rather than re-resolving the
-// hostname at connect time, closing the DNS-rebinding TOCTOU (N-55).
+// The request runs on ctx, and Options.Timeout bounds the whole operation,
+// including DNS resolution and the OAuth2 token request. See guard for how
+// hosts are validated and dialed.
 func FetchURL(ctx context.Context, rawURL string, opts Options) ([]byte, string, error) {
 	opts = opts.withDefaults()
+	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to parse spec URL: %w", err)
 	}
-	if u.User != nil {
-		return nil, "", fmt.Errorf("spec URL must not embed credentials; pass inline spec content or a local file path instead")
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if allowed := scheme == "https" || (scheme == "http" && opts.AllowHTTP); !allowed {
-		return nil, "", fmt.Errorf("spec URL scheme %q is not allowed: https is required for remote specs (set EIDOS_SPEC_ALLOW_HTTP=1 to permit http, or download the spec and pass a local path or inline content)", u.Scheme)
+	g := newGuard(opts)
+	if err := g.checkURL(ctx, "spec URL", u, opts.AllowPrivate); err != nil {
+		return nil, "", err
 	}
 
-	pin := &pinner{dialer: &net.Dialer{Timeout: opts.Timeout}}
-	if !opts.SkipHostCheck {
-		if err := guardHost(ctx, u, opts.AllowPrivate, pin); err != nil {
-			return nil, "", err
-		}
-	}
-
-	client := &http.Client{
-		Timeout: opts.Timeout,
-		Transport: &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
-			DialContext:         pin.dialContext,
-			TLSHandshakeTimeout: opts.Timeout,
-			MaxIdleConns:        1,
-			DisableKeepAlives:   true, // one-shot fetch; no connection reuse
-		},
-		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-			return pin.checkRedirect(req, opts)
-		},
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to build spec request: %w", err)
 	}
-	if err := ApplyAuth(req, opts.Auth); err != nil {
+	authHeader, err := applyAuth(req, opts)
+	if err != nil {
 		return nil, "", err
 	}
 
+	// credentialsDropped is the redirect target that ended credential sending.
+	var credentialsDropped string
+	client := g.client(func(next *http.Request, via []*http.Request) error {
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		}
+		if err := g.checkURL(next.Context(), "redirect target", next.URL, false); err != nil {
+			return err
+		}
+		// net/http only drops the standard credential headers, and keeps them
+		// when a redirect goes from https to http on the same host. The spec
+		// credentials belong to one origin, so any hop away from it drops them
+		// for the rest of the chain.
+		if authHeader != "" && leftOrigin(via, next) {
+			next.Header.Del(authHeader)
+			if credentialsDropped == "" {
+				credentialsDropped = next.URL.Scheme + "://" + next.URL.Host
+			}
+		}
+		return nil
+	})
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to fetch spec URL: %w (download the spec and pass a local path or inline content)", err)
+		return nil, "", fmt.Errorf("failed to fetch spec URL: %w (you can download the spec and use a local file)", err)
 	}
 	defer func() { _ = resp.Body.Close() }() //nolint:errcheck // best-effort response body close
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("failed to fetch spec URL: server returned %s; download the spec and pass a local path or inline content", resp.Status)
+		hint := ""
+		if credentialsDropped != "" {
+			hint = fmt.Sprintf(" (the request was redirected to %s, and credentials are only sent to the original host)", credentialsDropped)
+		}
+		return nil, "", fmt.Errorf("failed to fetch spec URL: server returned %s%s; you can download the spec and use a local file", resp.Status, hint)
 	}
 
 	// Read one byte past the limit so truncation is reported, not silently used.
@@ -78,141 +87,47 @@ func FetchURL(ctx context.Context, rawURL string, opts Options) ([]byte, string,
 		return nil, "", fmt.Errorf("failed to read spec URL response: %w", err)
 	}
 	if int64(len(data)) > opts.MaxBytes {
-		return nil, "", fmt.Errorf("spec URL response exceeds the %d-byte maximum; download the spec and pass a local path or inline content", opts.MaxBytes)
+		return nil, "", fmt.Errorf("spec URL response exceeds the %d-byte maximum; %s", opts.MaxBytes, maxBytesHint)
 	}
 	return data, resp.Header.Get("Content-Type"), nil
 }
 
-// CheckHost validates u's host against the SSRF policy: a literal private/
-// loopback/link-local IP is rejected, and a hostname that resolves to any such
-// address is rejected. allowPrivate relaxes the guard (operator escape hatch
-// for local mock servers). It is the standalone form of the guard used by
-// FetchURL, exported so tests can exercise the policy without a fetch. The
-// connection-pinning variant is internal to FetchURL.
-func CheckHost(ctx context.Context, u *url.URL, allowPrivate bool) error {
-	return guardHost(ctx, u, allowPrivate, nil)
-}
-
-// guardHost enforces the scheme-independent SSRF policy on u. When pin is
-// non-nil, it records the validated IP addresses for the hostname so the
-// transport can dial exactly those (N-55). Redirect targets are never exempted
-// (allowPrivate=false) — a 302 is the classic SSRF vector.
-func guardHost(ctx context.Context, u *url.URL, allowPrivate bool, pin *pinner) error {
-	host := u.Hostname()
-	if host == "" {
-		return fmt.Errorf("spec URL has no host")
-	}
-	if allowPrivate {
-		// Escape hatch: no rejection, but still record the resolved IPs so the
-		// connection goes to exactly the addresses seen here (defense in depth).
-		if pin != nil {
-			pin.resolveAndRecord(ctx, host)
-		}
-		return nil
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateOrLocalIP(ip) {
-			return fmt.Errorf("spec URL host %q is a private/local IP %s, which is blocked (SSRF guard); set EIDOS_SPEC_ALLOW_PRIVATE=1 for a local mock server, or download the spec and pass a local path", host, ip)
-		}
-		return nil
-	}
-	ips, err := lookupIP(ctx, host)
-	if err != nil {
-		return fmt.Errorf("failed to resolve spec URL host %q: %w", host, err)
-	}
-	for _, ip := range ips {
-		if isPrivateOrLocalIP(ip.IP) {
-			return fmt.Errorf("spec URL host %q resolves to private/local IP %s, which is blocked (SSRF guard); set EIDOS_SPEC_ALLOW_PRIVATE=1 for a local mock server, or download the spec and pass a local path", host, ip.IP)
+// leftOrigin reports whether the redirect chain via, followed by next, contains
+// a request to a different origin than the first one.
+func leftOrigin(via []*http.Request, next *http.Request) bool {
+	origin := via[0].URL
+	for _, req := range via[1:] {
+		if !sameOrigin(origin, req.URL) {
+			return true
 		}
 	}
-	if pin != nil {
-		pin.record(host, ips)
-	}
-	return nil
+	return !sameOrigin(origin, next.URL)
 }
 
-// lookupIP resolves host, honoring the caller's cancellation context.
-func lookupIP(ctx context.Context, host string) ([]net.IPAddr, error) {
-	return net.DefaultResolver.LookupIPAddr(ctx, host)
+// sameOrigin reports whether target has the same scheme, host and port as
+// origin. An upgrade from http to https between the default ports also counts:
+// it reaches the same host and only makes the request safer.
+func sameOrigin(origin, target *url.URL) bool {
+	if !strings.EqualFold(origin.Hostname(), target.Hostname()) {
+		return false
+	}
+	from, to := effectivePort(origin), effectivePort(target)
+	if strings.EqualFold(origin.Scheme, target.Scheme) {
+		return from == to
+	}
+	return strings.EqualFold(origin.Scheme, "http") && from == "80" && to == "443"
 }
 
-// pinner validates a hostname once and pins the connection to exactly the IPs
-// the guard saw, so a DNS rebind after validation cannot redirect the dial to an
-// internal address (N-55). The pin map is keyed by lowercased hostname; literal
-// IPs need no pinning and are dialed directly.
-type pinner struct {
-	mu     sync.Mutex
-	ips    map[string][]net.IP // validated hostname → IP set
-	dialer *net.Dialer
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }
 
-// resolveAndRecord resolves hostname and records the result regardless of
-// private/loopback status — used by the allowPrivate escape hatch, which skips
-// rejection but still pins the resolved addresses.
-func (p *pinner) resolveAndRecord(ctx context.Context, host string) {
-	if net.ParseIP(host) != nil {
-		return // literal IP: nothing to pin
-	}
-	ips, err := lookupIP(ctx, host)
-	if err != nil {
-		return // resolution failure is surfaced by the fetch itself
-	}
-	p.record(host, ips)
-}
-
-func (p *pinner) record(host string, ips []net.IPAddr) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.ips == nil {
-		p.ips = make(map[string][]net.IP)
-	}
-	key := strings.ToLower(host)
-	// Record a fresh slice rather than appending into a previously-exposed
-	// backing array: dialContext ranges the recorded slice outside the lock, so
-	// the underlying array must never be mutated after it is published.
-	rec := make([]net.IP, 0, len(ips))
-	for _, ip := range ips {
-		rec = append(rec, ip.IP)
-	}
-	p.ips[key] = rec
-}
-
-// dialContext dials addr, substituting a pinned validated IP for a hostname so
-// no fresh DNS resolution happens at connect time. A hostname that was never
-// validated is refused outright rather than dialed.
-func (p *pinner) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	if net.ParseIP(host) != nil {
-		// Literal IP — no DNS involved, no TOCTOU to close.
-		return p.dialer.DialContext(ctx, network, addr)
-	}
-	p.mu.Lock()
-	ips, ok := p.ips[strings.ToLower(host)]
-	p.mu.Unlock()
-	if !ok {
-		return nil, fmt.Errorf("refusing to dial unvalidated spec host %q (SSRF guard)", host)
-	}
-	var lastErr error
-	for _, ip := range ips {
-		conn, err := p.dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-// checkRedirect enforces the scheme allowlist and SSRF policy on HTTP redirect
-// targets. Redirect targets are never exempted from the private-IP guard, and
-// the redirect host is pinned the same way the initial host is.
-func (p *pinner) checkRedirect(req *http.Request, opts Options) error {
-	scheme := strings.ToLower(req.URL.Scheme)
-	if allowed := scheme == "https" || (scheme == "http" && opts.AllowHTTP); !allowed {
-		return fmt.Errorf("redirect to unsupported scheme %q (https required)", req.URL.Scheme)
-	}
-	return guardHost(req.Context(), req.URL, false, p)
-}
+// errTokenRedirect refuses redirects from the token endpoint: following one
+// would send the client secret in the request body to another address.
+var errTokenRedirect = errors.New("the token endpoint redirected the request, which eidos does not follow because it would resend the client secret; use the final URL as the token URL")

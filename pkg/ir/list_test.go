@@ -9,8 +9,7 @@ func TestListResourceIRRoundTrip(t *testing.T) {
 		Name:            "things",
 		FullName:        "Things",
 		TypeName:        "mycloud_thing",
-		PaginationStyle: "offset",
-		Tags:            []string{"query"},
+		Pagination:      &PaginationIR{Style: "offset"},
 		SourceOperation: "listThings",
 		ConfigSchema: ObjectSchemaIR{
 			Attributes: []AttributeIR{

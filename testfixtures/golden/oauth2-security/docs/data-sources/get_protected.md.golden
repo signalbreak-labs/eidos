@@ -1,0 +1,19 @@
+---
+page_title: "oauth2-security-api_get_protected Data Source - oauth2-security-api"
+subcategory: ""
+description: |-
+  Access a protected resource
+---
+
+# oauth2-security-api_get_protected Data Source
+
+Access a protected resource
+
+~> **Note:** This data source is not yet wired to a remote API endpoint. Invoking it fails with an explicit "not wired" diagnostic instead of calling the API. The OpenAPI operations it was inferred from could not be resolved into a complete mapping; consult the eidos generation warnings for the exact cause.
+
+## Example Usage
+
+```terraform
+data "oauth2-security-api_get_protected" "example" {
+}
+```

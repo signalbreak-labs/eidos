@@ -8,18 +8,18 @@ name: Release Please
 # pushes are not suppressed like GITHUB_TOKEN pushes), which runs GoReleaser to
 # attach cross-compiled binaries and publish the Homebrew cask.
 #
-# This workflow replaces auto-release.yml (the in-repo Conventional-Commits
-# detector and hand-rolled tag pusher). release.yml remains for human-pushed
-# v* tags (manual/explicit releases).
+# release.yml also runs for v* tags that a person pushes (manual releases).
 #
-# Conventional Commit discipline is required for correct version bumps:
-#   BREAKING CHANGE footer / <type>!  -> major  (X.0.0)
-#   feat(...)                         -> minor  (X.Y.0)
-#   fix / perf / chore                -> patch  (X.Y.Z)
-#   docs / test / style / refactor / build / ci / <untyped>
-#                                    -> no release (skipped)
-# The highest bump across the new commits wins. This is the same mapping the
-# retired auto-release.yml documented; release-please enforces it directly.
+# Conventional Commit discipline is required for correct version bumps, which
+# follow from release-please-config.json:
+#   BREAKING CHANGE footer / <type>!  -> minor while the version is 0.x
+#                                        (bump-minor-pre-major), major (X.0.0)
+#                                        from 1.0.0 on
+#   feat                              -> minor  (X.Y.0)
+#   fix / perf / chore / revert / docs (the other types of changelog-sections)
+#                                     -> patch  (X.Y.Z)
+#   any other type / <untyped>        -> no release on their own
+# The highest bump across the new commits wins.
 on:
   push:
     branches:

@@ -15,9 +15,9 @@ import (
 
 // TestNewBuildVersions asserts NewBuildVersions populates every field with the
 // pinned package default, including the framework-validators version added for
-// the G39 standard validators wiring. Generated resources now carry a plain
+// the standard validators wiring. Generated resources now carry a plain
 // Int64-seconds timeouts block, so no framework-timeouts version participates
-// anymore (M-14 revisited).
+// anymore (revisited).
 func TestNewBuildVersions(t *testing.T) {
 	v := NewBuildVersions()
 	want := BuildVersions{
@@ -32,22 +32,6 @@ func TestNewBuildVersions(t *testing.T) {
 	}
 }
 
-// TestQuoteEach asserts quoteEach double-quotes every element without mutating
-// the input.
-func TestQuoteEach(t *testing.T) {
-	in := []string{"a", "b c"}
-	got := quoteEach(in)
-	if len(got) != 2 || got[0] != `"a"` || got[1] != `"b c"` {
-		t.Errorf("quoteEach(%v) = %v", in, got)
-	}
-	if in[0] != "a" || in[1] != "b c" {
-		t.Errorf("quoteEach mutated its input: %v", in)
-	}
-	if len(quoteEach(nil)) != 0 {
-		t.Error("quoteEach(nil) should return an empty slice")
-	}
-}
-
 // TestGoDurationExpr covers every branch of goDurationExpr from zero through
 // the sub-microsecond fallback.
 func TestGoDurationExpr(t *testing.T) {
@@ -59,13 +43,18 @@ func TestGoDurationExpr(t *testing.T) {
 		{2 * time.Hour, "2 * time.Hour"},
 		{90 * time.Minute, "90 * time.Minute"}, // not a whole number of hours
 		{45 * time.Second, "45 * time.Second"},
+		{1500 * time.Millisecond, "1500 * time.Millisecond"},
 		{500 * time.Millisecond, "500 * time.Millisecond"},
 		{1500 * time.Microsecond, "1500 * time.Microsecond"},
 		{time.Duration(1), "1 * time.Nanosecond"}, // 1ns falls through to nanos
 	}
 	for _, tc := range cases {
-		if got := goDurationExpr(tc.d); got != tc.want {
-			t.Errorf("goDurationExpr(%v) = %q, want %q", tc.d, got, tc.want)
+		got, err := astgen.RenderExpr(durationExpr(tc.d))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != tc.want {
+			t.Errorf("durationExpr(%v) = %q, want %q", tc.d, got, tc.want)
 		}
 	}
 }
@@ -129,17 +118,13 @@ func TestTerraformTestVariableValue(t *testing.T) {
 	}{
 		{"list-of-string", strAttr(listStr), `["example"]`},
 		{"set-of-string", strAttr(&ir.CollectionType{Kind: ir.Set, ElementType: ir.SchemaIR{Type: ir.TypeString}}), `["example"]`},
-		{"map-of-string", strAttr(mapStr), `{ key = "example" }`},
-		// List/set with a non-primitive element falls through to the empty list.
-		{"list-of-object", strAttr(&ir.CollectionType{Kind: ir.List, ElementType: ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "x"}}}}), "[]"},
-		// Map with a non-primitive element also falls through to [].
-		{"map-of-object", strAttr(&ir.CollectionType{Kind: ir.Map, ElementType: ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "x"}}}}), "[]"},
+		{"map-of-string", strAttr(mapStr), `{ "key" = "example" }`},
 		{"primitive-string", ir.AttributeIR{Schema: ir.SchemaIR{Type: ir.TypeString}}, `"example"`},
 		{"primitive-int", ir.AttributeIR{Schema: ir.SchemaIR{Type: ir.TypeInt}}, "0"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := terraformTestVariableValue(tc.attr); got != tc.want {
+			if got := terraformTestVariableValue(tc.attr.Schema); got != tc.want {
 				t.Errorf("terraformTestVariableValue() = %q, want %q", got, tc.want)
 			}
 		})
@@ -167,32 +152,6 @@ func TestAnyStringValue(t *testing.T) {
 	}
 }
 
-// TestWriteTerraformTestProviderAttribute covers the collection, object-like,
-// and primitive branches of writeTerraformTestProviderAttribute.
-func TestWriteTerraformTestProviderAttribute(t *testing.T) {
-	render := func(attr ir.AttributeIR) string {
-		var h hclBuilder
-		writeTerraformTestProviderAttribute(&h, attr)
-		return h.b.String()
-	}
-
-	// Collection attribute.
-	got := render(ir.AttributeIR{Name: "tags", Required: true, Schema: ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: ir.SchemaIR{Type: ir.TypeString}}}})
-	if !strings.Contains(got, "tags = ") {
-		t.Errorf("collection attribute = %q, want tags assignment", got)
-	}
-	// Object-like attribute.
-	got = render(ir.AttributeIR{Name: "owner", Required: true, Schema: ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "name", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}}}}})
-	if !strings.Contains(got, "owner = {") || !strings.Contains(got, "name = ") {
-		t.Errorf("object attribute = %q, want nested body", got)
-	}
-	// Primitive attribute.
-	got = render(ir.AttributeIR{Name: "count", Required: true, Schema: ir.SchemaIR{Type: ir.TypeInt}})
-	if !strings.Contains(got, "count = ") {
-		t.Errorf("primitive attribute = %q, want assignment", got)
-	}
-}
-
 // TestTerraformTestVariableType covers the List/Set/Map collection branches
 // and the primitive fallback of terraformTestVariableType.
 func TestTerraformTestVariableType(t *testing.T) {
@@ -209,7 +168,7 @@ func TestTerraformTestVariableType(t *testing.T) {
 		{ir.AttributeIR{Schema: ir.SchemaIR{Type: ir.TypeString}}, "string"},
 	}
 	for _, tc := range cases {
-		if got := terraformTestVariableType(tc.attr); got != tc.want {
+		if got := terraformTestVariableType(tc.attr.Schema); got != tc.want {
 			t.Errorf("terraformTestVariableType() = %q, want %q", got, tc.want)
 		}
 	}
@@ -247,11 +206,12 @@ func TestIDBodyJSON(t *testing.T) {
 		info idFieldInfo
 		want string
 	}{
-		{idFieldInfo{found: true, attr: "id", primitive: ir.TypeInt}, `{"id":1}`},
-		{idFieldInfo{found: true, attr: "id", primitive: ir.TypeFloat}, `{"id":1.0}`},
-		{idFieldInfo{found: true, attr: "id", primitive: ir.TypeBool}, `{"id":true}`},
-		{idFieldInfo{found: true, attr: "id", primitive: ir.TypeString}, `{"id":"example-id"}`},
-		{idFieldInfo{found: true, attr: "id", primitive: ir.TypeDynamic}, `{"id":"example-id"}`},
+		{idFieldInfo{found: true, wire: "id", primitive: ir.TypeInt}, `{"id":1}`},
+		{idFieldInfo{found: true, wire: "id", primitive: ir.TypeFloat}, `{"id":1}`},
+		{idFieldInfo{found: true, wire: "id", primitive: ir.TypeBool}, `{"id":true}`},
+		{idFieldInfo{found: true, wire: "uid", wirePath: "metadata", primitive: ir.TypeBool}, `{"metadata":{"uid":true}}`},
+		{idFieldInfo{found: true, wire: "id", primitive: ir.TypeString}, `{"id":"example-id"}`},
+		{idFieldInfo{found: true, wire: "id", primitive: ir.TypeDynamic}, `{"id":"example-id"}`},
 	}
 	for _, tc := range cases {
 		if got := idBodyJSON(tc.info); got != tc.want {
@@ -261,19 +221,25 @@ func TestIDBodyJSON(t *testing.T) {
 }
 
 // TestDatasourceAttributeExprWithPath covers the top-level non-nil path and the
-// nested unrepresentable-shape nil path of datasourceAttributeExprWithPath.
+// unrepresentable-shape nil path, inside a collection, of
+// datasourceAttributeExprWithPath.
 func TestDatasourceAttributeExprWithPath(t *testing.T) {
 	// Top-level primitive renders a StringAttribute.
 	expr := datasourceAttributeExprWithPath(ir.AttributeIR{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}}, "")
 	if expr == nil || !strings.Contains(renderExpr(t, expr), "StringAttribute") {
 		t.Errorf("top-level primitive = %v", renderExpr(t, expr))
 	}
-	// A nested collection with a dynamic element is unrepresentable → nil.
-	if expr := datasourceAttributeExprWithPath(ir.AttributeIR{
+	// A collection with dynamic elements is dynamic in an object, but there is
+	// no attribute for it inside another collection.
+	blob := ir.AttributeIR{
 		Name:   "blob",
 		Schema: ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: ir.SchemaIR{Type: ir.TypeDynamic}}},
-	}, "parent"); expr != nil {
-		t.Errorf("nested dynamic collection should be nil, got %v", renderExpr(t, expr))
+	}
+	if expr := datasourceAttributeExprWithPath(blob, "parent"); expr == nil || !strings.Contains(renderExpr(t, expr), "DynamicAttribute") {
+		t.Errorf("dynamic collection in an object = %v", renderExpr(t, expr))
+	}
+	if expr := datasourceAttributeExprWithPath(blob, "parent"+collectionPathSuffix); expr != nil {
+		t.Errorf("dynamic collection inside a collection should be nil, got %v", renderExpr(t, expr))
 	}
 }
 
@@ -323,28 +289,11 @@ func TestComposeAggregateCheckFunc(t *testing.T) {
 	}
 }
 
-// TestMockIDDefault covers every primitive branch of mockIDDefault.
-func TestMockIDDefault(t *testing.T) {
-	cases := map[ir.PrimitiveType]string{
-		ir.TypeInt:     "1",
-		ir.TypeFloat:   "1",
-		ir.TypeBool:    "true",
-		ir.TypeString:  "example-id",
-		ir.TypeDynamic: "example-id",
-		"custom":       "example-id",
-	}
-	for typ, want := range cases {
-		if got := mockIDDefault(typ); got != want {
-			t.Errorf("mockIDDefault(%q) = %q, want %q", typ, got, want)
-		}
-	}
-}
-
 // TestMockIDValue covers every primitive branch of mockIDValue.
 func TestMockIDValue(t *testing.T) {
 	cases := map[ir.PrimitiveType]string{
 		ir.TypeInt:     "1",
-		ir.TypeFloat:   "1.0",
+		ir.TypeFloat:   "1",
 		ir.TypeBool:    "true",
 		ir.TypeString:  `"example-id"`,
 		ir.TypeDynamic: `"example-id"`,
@@ -446,21 +395,6 @@ func TestWriteHCLCollectionLiteral(t *testing.T) {
 	}
 }
 
-// TestListPageItemsRemoteStmts covers the no-envelope and envelope branches.
-func TestListPageItemsRemoteStmts(t *testing.T) {
-	plain := listPageItemsRemoteStmts("Could not decode list page", "")
-	if len(plain) != 2 {
-		t.Fatalf("no-envelope stmts = %d, want 2", len(plain))
-	}
-	env := listPageItemsRemoteStmts("Could not decode list page", "data")
-	if len(env) != 6 {
-		t.Fatalf("envelope stmts = %d, want 6", len(env))
-	}
-	if got := renderStmts(t, env); !strings.Contains(got, `"data"`) {
-		t.Errorf("envelope stmts missing envelope key:\n%s", got)
-	}
-}
-
 // TestProviderSchemaValues covers the description, attributes, and blocks
 // branches plus the error path.
 func TestProviderSchemaValues(t *testing.T) {
@@ -490,9 +424,9 @@ func TestProviderSchemaValues(t *testing.T) {
 	}
 }
 
-// TestOAuth2Stmts covers nil flows, each selected flow, the priority fallback,
+// TestOAuth2Auth covers nil flows, each selected flow, the priority fallback,
 // and the implicit-only nil path.
-func TestOAuth2Stmts(t *testing.T) {
+func TestOAuth2Auth(t *testing.T) {
 	// byName carries the auth config attributes the interceptor builders look
 	// up; without them the builders return nil.
 	byName := map[string]ir.AttributeIR{
@@ -504,7 +438,7 @@ func TestOAuth2Stmts(t *testing.T) {
 		"scopes":        {Name: "scopes", Schema: schemaType(ir.TypeString)},
 		"refresh_token": {Name: "refresh_token", Schema: schemaType(ir.TypeString)},
 	}
-	if got := oauth2Stmts(ir.SecuritySchemeIR{}, nil); got != nil {
+	if got := oauth2Auth(ir.SecuritySchemeIR{}, nil); got != nil {
 		t.Errorf("nil flows = %v, want nil", got)
 	}
 	cc := &ir.OAuthFlowIR{TokenURL: "https://api.example.com/oauth/token"}
@@ -513,27 +447,27 @@ func TestOAuth2Stmts(t *testing.T) {
 
 	// Selected flow wins.
 	scheme := ir.SecuritySchemeIR{Flows: &ir.OAuthFlowsIR{ClientCredentials: cc, Password: pw}, SelectedFlow: "password"}
-	if got := oauth2Stmts(scheme, byName); got == nil || !strings.Contains(renderStmts(t, got), "OAuth2Password") {
-		t.Errorf("selected password = %v", renderStmts(t, got))
+	if got := oauth2Auth(scheme, byName); got == nil || !strings.Contains(renderExpr(t, got.interceptor), "OAuth2Password") {
+		t.Errorf("selected password = %v", renderExpr(t, got.interceptor))
 	}
 	// Selected flow naming an undeclared flow falls back to priority order.
 	scheme2 := ir.SecuritySchemeIR{Flows: &ir.OAuthFlowsIR{ClientCredentials: cc}, SelectedFlow: "password"}
-	if got := oauth2Stmts(scheme2, byName); got == nil || !strings.Contains(renderStmts(t, got), "OAuth2ClientCredentials") {
-		t.Errorf("fallback = %v", renderStmts(t, got))
+	if got := oauth2Auth(scheme2, byName); got == nil || !strings.Contains(renderExpr(t, got.interceptor), "OAuth2ClientCredentials") {
+		t.Errorf("fallback = %v", renderExpr(t, got.interceptor))
 	}
 	// Priority order: client_credentials, then password, then authorization_code.
 	scheme3 := ir.SecuritySchemeIR{Flows: &ir.OAuthFlowsIR{Password: pw, AuthorizationCode: ac}}
-	if got := oauth2Stmts(scheme3, byName); got == nil || !strings.Contains(renderStmts(t, got), "OAuth2Password") {
-		t.Errorf("priority password = %v", renderStmts(t, got))
+	if got := oauth2Auth(scheme3, byName); got == nil || !strings.Contains(renderExpr(t, got.interceptor), "OAuth2Password") {
+		t.Errorf("priority password = %v", renderExpr(t, got.interceptor))
 	}
 	scheme4 := ir.SecuritySchemeIR{Flows: &ir.OAuthFlowsIR{AuthorizationCode: ac}}
-	if got := oauth2Stmts(scheme4, byName); got == nil || !strings.Contains(renderStmts(t, got), "OAuth2AuthorizationCodeRefresh") {
-		t.Errorf("priority authcode = %v", renderStmts(t, got))
+	if got := oauth2Auth(scheme4, byName); got == nil || !strings.Contains(renderExpr(t, got.interceptor), "OAuth2AuthorizationCodeRefresh") {
+		t.Errorf("priority authcode = %v", renderExpr(t, got.interceptor))
 	}
 	// Implicit-only → nil.
 	scheme5 := ir.SecuritySchemeIR{Flows: &ir.OAuthFlowsIR{Implicit: &ir.OAuthFlowIR{AuthorizationURL: "https://api.example.com/oauth/authorize"}}}
-	if got := oauth2Stmts(scheme5, byName); got != nil {
-		t.Errorf("implicit-only = %v, want nil", renderStmts(t, got))
+	if got := oauth2Auth(scheme5, byName); got != nil {
+		t.Errorf("implicit-only = %v, want nil", got)
 	}
 }
 
@@ -565,20 +499,24 @@ func TestScalarValueExpr(t *testing.T) {
 	}
 }
 
-// TestSchemaReferencesAttr covers the collection recursion, object-like, and
-// primitive branches.
-func TestSchemaReferencesAttr(t *testing.T) {
-	if !schemaReferencesAttr(ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "x", Schema: schemaType(ir.TypeString)}}}) {
-		t.Error("object-like schema must reference attr")
+// TestUsesPackage covers a reference at any depth, and other uses of the name.
+func TestUsesPackage(t *testing.T) {
+	object := ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "x", Schema: schemaType(ir.TypeString)}}}
+	list := func(elem ir.SchemaIR) ir.SchemaIR {
+		return ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: elem}}
 	}
-	if !schemaReferencesAttr(ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "x", Schema: schemaType(ir.TypeString)}}}}}) {
-		t.Error("collection of objects must reference attr")
+	for _, s := range []ir.SchemaIR{object, list(object)} {
+		if !usesPackage(nullValueForType(s), "attr") {
+			t.Errorf("%+v must refer to attr", s)
+		}
 	}
-	if schemaReferencesAttr(schemaType(ir.TypeString)) {
-		t.Error("primitive schema must not reference attr")
+	for _, s := range []ir.SchemaIR{schemaType(ir.TypeString), list(schemaType(ir.TypeString))} {
+		if usesPackage(nullValueForType(s), "attr") {
+			t.Errorf("%+v must not refer to attr", s)
+		}
 	}
-	if schemaReferencesAttr(ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeString)}}) {
-		t.Error("collection of primitives must not reference attr")
+	if usesPackage(astgen.Selector(astgen.Ident("x"), "attr"), "attr") {
+		t.Error("a field is not a package")
 	}
 }
 
@@ -589,7 +527,8 @@ func TestUpgradeStateMethod(t *testing.T) {
 		t.Errorf("no upgrades = %v, want nil", got)
 	}
 	r := ir.ResourceIR{
-		Name: "widget",
+		Name:   "widget",
+		Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{{Name: "new", Schema: schemaType(ir.TypeString)}}},
 		StateUpgrades: []ir.StateUpgradeIR{
 			{FromVersion: 0, Renames: map[string]string{"old": "new"}},
 		},
@@ -629,14 +568,6 @@ func TestWriteTerraformTestProviderConfig(t *testing.T) {
 	if !strings.Contains(got, "endpoint {") || !strings.Contains(got, `url = "example"`) {
 		t.Errorf("block missing:\n%s", got)
 	}
-}
-
-// renderStmts formats a statement list as Go source for substring assertions by
-// wrapping it in a throwaway function body.
-func renderStmts(t *testing.T, stmts []ast.Stmt) string {
-	t.Helper()
-	fn := astgen.FuncLit(astgen.FuncType(nil, nil), astgen.Block(stmts...))
-	return renderExpr(t, fn)
 }
 
 // renderDecl formats a top-level declaration as Go source for substring

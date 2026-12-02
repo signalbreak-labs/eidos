@@ -105,7 +105,7 @@ func TestManagedResourceSchema_MyCloudPetsReconciliation(t *testing.T) {
 // read that returns a single-array response wrapper (e.g. Gigamon
 // {"Policies": [{...}]}) derives the resource schema from the array item's
 // properties, not the collection itself. UnwrapResponseEnvelope flattens the
-// wrapper to an array schema (E1); the resource represents a single instance,
+// wrapper to an array schema; the resource represents a single instance,
 // so its shape is the item. Unwrapping the array lets the resource wire with
 // the item's fields instead of scaffolding with an empty schema (issue #35).
 func TestManagedResourceSchema_SingleArrayResponseUnwraps(t *testing.T) {
@@ -166,7 +166,7 @@ func TestManagedResourceSchema_SyntheticIDWhenResponseHasNoID(t *testing.T) {
 	// A response with no "id" property but a path param of {id}: a synthetic
 	// Computed string "id" attribute is added so path substitution resolves
 	// against an identifier populated via the create request or a Location
-	// header (REMAINING_GAPS §2).
+	// header.
 	c := ResourceCRUD{
 		Name:           "widget",
 		CollectionPath: "/widgets",
@@ -203,7 +203,7 @@ func TestManagedResourceSchema_SyntheticIDWhenResponseHasNoID(t *testing.T) {
 	}
 }
 
-// TestManagedResourceSchema_PractitionerSetID locks in the §3/#11 fix: an "id"
+// TestManagedResourceSchema_PractitionerSetID checks that an "id"
 // property that the create request body declares as required is practitioner-set
 // on create, so it must be Required (not forced Computed). Only an id absent from
 // the create request is treated as server-assigned (Computed).
@@ -373,10 +373,10 @@ func TestManagedResourceSchema_PutAsCreateForcesIdentifierRequired(t *testing.T)
 	})
 }
 
-// TestManagedResourceSchema_BodylessResourceNoSyntheticID locks in the §3/#12
-// fix: a resource with no response or request body anywhere returns an empty
-// schema with no identifier, so it stays honestly scaffolded rather than wiring
-// with an unpopulated synthetic id (the mycloud workspace case).
+// TestManagedResourceSchema_BodylessResourceNoSyntheticID checks that a
+// resource with no response or request body anywhere returns an empty schema
+// with no identifier, so it stays honestly scaffolded rather than wiring with
+// an unpopulated synthetic id (the mycloud workspace case).
 func TestManagedResourceSchema_BodylessResourceNoSyntheticID(t *testing.T) {
 	c := ResourceCRUD{
 		Name:           "namespace",
@@ -519,7 +519,7 @@ func TestSchemaIRFromSpecRecursive_UniqueItemsIsSet(t *testing.T) {
 
 // TestDataSourceSchema_UniqueItemsIsSet covers the data-source array-response
 // branch (resource_schema.go:341): an array response with uniqueItems: true
-// yields a Computed `items` Set attribute rather than a List (A1).
+// yields a Computed `items` Set attribute rather than a List.
 func TestDataSourceSchema_UniqueItemsIsSet(t *testing.T) {
 	op := Operation{
 		Method:         MethodGet,
@@ -545,7 +545,7 @@ func TestDataSourceSchema_UniqueItemsIsSet(t *testing.T) {
 	}
 }
 
-// TestDataSourceSchema_DeprecatedParameter verifies M-10: a parameter whose
+// TestDataSourceSchema_DeprecatedParameter checks that a parameter whose
 // spec marks it deprecated surfaces as a deprecated input attribute so the flag
 // reaches the generated schema.
 func TestDataSourceSchema_DeprecatedParameter(t *testing.T) {
@@ -586,7 +586,7 @@ func TestDataSourceSchema_DeprecatedParameter(t *testing.T) {
 	}
 }
 
-// TestListResourceConfigSchema_DeprecatedParameter verifies M-10: a deprecated
+// TestListResourceConfigSchema_DeprecatedParameter checks that a deprecated
 // parameter surfaces as a deprecated filter attribute on a list resource.
 func TestListResourceConfigSchema_DeprecatedParameter(t *testing.T) {
 	op := Operation{
@@ -624,7 +624,7 @@ func TestSchemaIRFromSpecRecursive_AdditionalPropertiesMap(t *testing.T) {
 	}
 }
 
-// TestManagedResourceSchema_RequestOnlyInputs verifies G9: create request-body
+// TestManagedResourceSchema_RequestOnlyInputs checks that create request-body
 // inputs the read response does not echo are added as Optional attributes, so a
 // resource whose response wraps its payload (e.g. library elements
 // {result: {...}}) still exposes its writable inputs.
@@ -752,7 +752,7 @@ func TestManagedResourceSchema_NestedArrayOfObject_ReconcilesRequired(t *testing
 			}
 		case "hierarchy":
 			// hierarchy is in the request's RoleScope properties (with a default)
-			// but not required, so it reconciles to Optional+Computed (G18): the
+			// but not required, so it reconciles to Optional+Computed: the
 			// practitioner may set it and the response also returns it.
 			if !a.Optional || !a.Computed || a.Required {
 				t.Errorf("nested hierarchy must be Optional+Computed (in request, not required), got R=%v O=%v C=%v", a.Required, a.Optional, a.Computed)
@@ -943,7 +943,7 @@ func TestDescriptionsReachAttributes(t *testing.T) {
 
 	t.Run("dropped colliding parameter does not relabel the kept one", func(t *testing.T) {
 		// A path param and an optional query param whose names both sanitize to
-		// "id" (L-102): the optional one is dropped with a warning, so its prose
+		// "id": the optional one is dropped with a warning, so its prose
 		// must not end up describing the surviving required attribute.
 		obj := DataSourceSchema(Operation{
 			Method: MethodGet,
@@ -1008,9 +1008,8 @@ func TestManagedResourceDescriptionFallsBackToRequestBody(t *testing.T) {
 
 // TestManagedResourceSchemaDedupsSnakeCaseCollisions verifies that two distinct
 // response properties that sanitize to the same Terraform attribute name
-// ("fooBar" and "foo_bar") do not both survive as duplicate attributes: the
-// lexicographically smaller original name wins and a Warning is emitted for the
-// dropped property (H-3).
+// ("fooBar" and "foo_bar") get different attributes: the one that is spelled
+// like the attribute keeps the name, and a Warning names the other one.
 func TestManagedResourceSchemaDedupsSnakeCaseCollisions(t *testing.T) {
 	var diags diagnostics.Diagnostics
 	obj, _ := ManagedResourceSchemaWithDiagnostics(ResourceCRUD{
@@ -1032,29 +1031,18 @@ func TestManagedResourceSchemaDedupsSnakeCaseCollisions(t *testing.T) {
 		ID: IDInfo{Kind: IDSimple, ParameterNames: []string{"id"}, AttributeName: "id", ImportFormat: "%s"},
 	}, &diags, false, false)
 
-	// Exactly one foo_bar attribute survives.
-	count := 0
-	for _, a := range obj.Attributes {
-		if a.Name == "foo_bar" {
-			count++
-		}
+	plain, ok := findAttr(obj.Attributes, "foo_bar")
+	renamed, renamedOK := findAttr(obj.Attributes, "foo_bar_2")
+	if !ok || !renamedOK || plain.WireName != "foo_bar" || renamed.WireName != "fooBar" || len(obj.Attributes) != 3 {
+		t.Errorf("got attributes %+v, want one for each property", obj.Attributes)
 	}
-	if count != 1 {
-		t.Errorf("foo_bar attribute count = %d, want 1 (duplicate dropped): %+v", count, obj.Attributes)
-	}
-	// The winner is the lexicographically smaller original name ("fooBar").
-	if a, ok := findAttr(obj.Attributes, "foo_bar"); !ok || a.WireName != "fooBar" {
-		t.Errorf("surviving foo_bar WireName = %q, want %q", a.WireName, "fooBar")
-	}
-	// A Warning names the dropped property.
-	if !hasWarning(diags, "duplicate attribute after name normalization") {
-		t.Errorf("expected a duplicate-attribute Warning, got %v", diags)
+	if !hasWarning(diags, "Attribute names collide") {
+		t.Errorf("expected a warning about the names, got %v", diags)
 	}
 }
 
 // TestObjectSchemaFromSpecDedupsSnakeCaseCollisions verifies the list-resource
-// identity/resource schema builder dedups snake_case collisions with a Warning
-// (H-3).
+// identity/resource schema builder dedups snake_case collisions with a Warning.
 func TestObjectSchemaFromSpecDedupsSnakeCaseCollisions(t *testing.T) {
 	var diags diagnostics.Diagnostics
 	obj := ObjectSchemaFromSpecWithDiagnostics(&SchemaSpec{
@@ -1064,22 +1052,17 @@ func TestObjectSchemaFromSpecDedupsSnakeCaseCollisions(t *testing.T) {
 			"foo_bar": {Type: "string"},
 		},
 	}, &diags)
-	count := 0
-	for _, a := range obj.Attributes {
-		if a.Name == "foo_bar" {
-			count++
-		}
+	renamed, ok := findAttr(obj.Attributes, "foo_bar_2")
+	if _, plain := findAttr(obj.Attributes, "foo_bar"); !ok || !plain || renamed.WireName != "fooBar" || len(obj.Attributes) != 2 {
+		t.Errorf("got attributes %+v, want one for each property", obj.Attributes)
 	}
-	if count != 1 {
-		t.Errorf("foo_bar attribute count = %d, want 1: %+v", count, obj.Attributes)
-	}
-	if !hasWarning(diags, "duplicate attribute after name normalization") {
-		t.Errorf("expected a duplicate-attribute Warning, got %v", diags)
+	if !hasWarning(diags, "Attribute names collide") {
+		t.Errorf("expected a warning about the names, got %v", diags)
 	}
 }
 
 // TestResultSchemaFromResponseDedupsSnakeCaseCollisions verifies the ephemeral
-// result-schema builder dedups snake_case collisions with a Warning (H-3).
+// result-schema builder dedups snake_case collisions with a Warning.
 func TestResultSchemaFromResponseDedupsSnakeCaseCollisions(t *testing.T) {
 	var diags diagnostics.Diagnostics
 	obj := ResultSchemaFromResponseWithDiagnostics(&SchemaSpec{
@@ -1089,17 +1072,12 @@ func TestResultSchemaFromResponseDedupsSnakeCaseCollisions(t *testing.T) {
 			"foo_bar": {Type: "string"},
 		},
 	}, &diags)
-	count := 0
-	for _, a := range obj.Attributes {
-		if a.Name == "foo_bar" {
-			count++
-		}
+	renamed, ok := findAttr(obj.Attributes, "foo_bar_2")
+	if _, plain := findAttr(obj.Attributes, "foo_bar"); !ok || !plain || renamed.WireName != "fooBar" || len(obj.Attributes) != 2 {
+		t.Errorf("got attributes %+v, want one for each property", obj.Attributes)
 	}
-	if count != 1 {
-		t.Errorf("foo_bar attribute count = %d, want 1: %+v", count, obj.Attributes)
-	}
-	if !hasWarning(diags, "duplicate attribute after name normalization") {
-		t.Errorf("expected a duplicate-attribute Warning, got %v", diags)
+	if !hasWarning(diags, "Attribute names collide") {
+		t.Errorf("expected a warning about the names, got %v", diags)
 	}
 }
 
@@ -1313,7 +1291,7 @@ func mapCRUDWithClusterQuery(requiredQuery bool) ResourceCRUD {
 }
 
 // TestManagedResourceSchema_MergesUpdateOnlyRequestProperties locks in the
-// G39 fix: a property the UPDATE request body carries but the CREATE body
+// fix: a property the UPDATE request body carries but the CREATE body
 // lacks must stay settable (Optional+Computed, not response-only Computed)
 // and its description must surface, instead of the update half of the API
 // being silently dropped. Create stays authoritative: an update-required-only

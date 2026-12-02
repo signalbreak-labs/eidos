@@ -51,6 +51,8 @@ type PolymorphismOneOfConfig struct {
 	Schema   string
 	Strategy string
 	Variants []PolymorphismVariantConfig
+	// Discriminator replaces what the spec declares. Its fields are optional.
+	Discriminator *DiscriminatorSpec
 }
 
 // PolymorphismVariantConfig configures the generated name for a concrete
@@ -73,8 +75,8 @@ func SelectStrategy(schema *ir.SchemaIR, ctx PolymorphismContext, cfg Polymorphi
 	schemaName := schema.Name
 
 	for _, o := range cfg.OneOf {
-		if o.Schema == schemaName && o.Strategy != "" {
-			// L-104: validate the per-schema strategy so a typo like
+		if strings.EqualFold(o.Schema, schemaName) && o.Strategy != "" {
+			// Validate the per-schema strategy so a typo like
 			// `polymorphism.oneOf[i].strategy: bogus` is rejected here rather than
 			// silently accepted (config.Validate only checks the global strategy).
 			if err := validateStrategy(o.Strategy); err != nil {
@@ -99,7 +101,7 @@ func SelectStrategy(schema *ir.SchemaIR, ctx PolymorphismContext, cfg Polymorphi
 }
 
 // validateStrategy reports whether s is a recognized polymorphism strategy.
-// Used to reject invalid per-schema overrides (L-104).
+// Used to reject invalid per-schema overrides.
 func validateStrategy(s string) error {
 	switch PolymorphismStrategy(s) {
 	case StrategyDynamicUnion, StrategySplitResources:
@@ -128,7 +130,7 @@ func ApplyDynamicUnion(schema *ir.SchemaIR) (*ir.SchemaIR, error) {
 		}, nil
 	}
 
-	// L-103: a discriminator with an empty propertyName would yield an attribute
+	// A discriminator with an empty propertyName would yield an attribute
 	// named "" and validator args containing "", producing invalid output with no
 	// error. Surface it as an explicit error instead.
 	if strings.TrimSpace(union.Discriminator.PropertyName) == "" {
@@ -141,27 +143,29 @@ func ApplyDynamicUnion(schema *ir.SchemaIR) (*ir.SchemaIR, error) {
 	}
 
 	seen := make(map[string]ir.SchemaIR)
-	discName := ToSnakeCase(union.Discriminator.PropertyName)
+	wireNames := make(map[string]string)
+	discName := SanitizeAttributeName(union.Discriminator.PropertyName)
 
 	for _, variant := range union.Variants {
 		for _, attr := range variant.Attributes {
-			attrName := ToSnakeCase(attr.Name)
+			attrName := SanitizeAttributeName(attr.Name)
 			if attrName == discName {
 				continue
 			}
 			// Variants in a discriminated oneOf almost always share base fields
 			// (that is the discriminator pattern: common base + variant-specific
 			// fields). Identical duplicates (same name, same type) are deduped
-			// first-wins, mirroring mergeAllOfSchemaSpec; a same-named attribute
+			// first-wins; a same-named attribute
 			// with a conflicting type cannot be represented in the merged object
 			// and is an error.
 			if prev, ok := seen[attrName]; ok {
-				if !schemaIRSameShape(prev, attr.Schema) {
+				if !schemaIRSameShape(prev, attr.Schema) || wireNames[attrName] != attr.WireName {
 					return nil, fmt.Errorf("conflicting attribute %q across union variants", attrName)
 				}
 				continue
 			}
 			seen[attrName] = attr.Schema
+			wireNames[attrName] = attr.WireName
 
 			copyAttr := attr
 			copyAttr.Name = attrName
@@ -181,6 +185,7 @@ func ApplyDynamicUnion(schema *ir.SchemaIR) (*ir.SchemaIR, error) {
 
 	discAttr := ir.AttributeIR{
 		Name:     discName,
+		WireName: union.Discriminator.PropertyName,
 		Required: true,
 		Schema: ir.SchemaIR{
 			Type:       ir.TypeString,
@@ -199,67 +204,6 @@ func ApplyDynamicUnion(schema *ir.SchemaIR) (*ir.SchemaIR, error) {
 	}}
 
 	return &merged, nil
-}
-
-// SplitResources emits a separate ResourceIR for each concrete variant of a
-// top-level polymorphic union. The original discriminator property is omitted
-// because the Terraform resource type itself encodes the selected variant.
-func SplitResources(baseName string, schema *ir.SchemaIR, cfg PolymorphismConfig) ([]ir.ResourceIR, error) {
-	if schema == nil || schema.Union == nil {
-		return nil, fmt.Errorf("schema is not a polymorphic union")
-	}
-
-	union := schema.Union
-
-	// The discriminator property is removed from each variant because the
-	// Terraform resource type itself encodes the selected variant. Variant
-	// attributes are snake_cased during schema conversion, so the discriminator
-	// name must be snake_cased too — a raw PropertyName like "petType" would
-	// otherwise silently fail the exact case-sensitive compare in
-	// filterAttributeByName and leave pet_type in every variant (M-6).
-	discProp := ""
-	if union.Discriminator != nil {
-		discProp = ToSnakeCase(union.Discriminator.PropertyName)
-	}
-
-	var resources []ir.ResourceIR
-
-	for _, variant := range union.Variants {
-		variantName := variant.Name
-		if variantName == "" {
-			return nil, fmt.Errorf("unnamed variant in polymorphic schema %q", baseName)
-		}
-
-		override := findVariantOverride(cfg.OneOf, baseName, variantName)
-
-		var resourceName string
-		if override != nil && override.ResourceName != "" {
-			resourceName = override.ResourceName
-		} else {
-			resourceName = ToSnakeCase(variantName)
-		}
-
-		obj := ir.ObjectSchemaIR{}
-		if len(variant.Attributes) > 0 {
-			obj.Attributes = append(obj.Attributes, variant.Attributes...)
-		}
-		if len(variant.Blocks) > 0 {
-			obj.Blocks = append(obj.Blocks, variant.Blocks...)
-		}
-
-		if discProp != "" {
-			obj.Attributes = filterAttributeByName(obj.Attributes, discProp)
-		}
-
-		resources = append(resources, ir.ResourceIR{
-			Name:        variantName,
-			TypeName:    resourceName,
-			Description: variant.Description,
-			Schema:      obj,
-		})
-	}
-
-	return resources, nil
 }
 
 // schemaIRSameShape reports whether two schemas have the same renderable
@@ -288,10 +232,10 @@ func schemaIRSameShape(a, b ir.SchemaIR) bool {
 // findVariantOverride looks up the per-variant name override for variantName
 // across all OneOf config entries matching baseName. Matching is case-insensitive
 // and consults every matching entry (not just the first), consistent with the
-// rest of the transformer (L-105).
+// rest of the transformer.
 func findVariantOverride(oneOf []PolymorphismOneOfConfig, baseName, variantName string) *PolymorphismVariantConfig {
 	for _, o := range oneOf {
-		if o.Schema != baseName {
+		if !strings.EqualFold(o.Schema, baseName) {
 			continue
 		}
 		for _, v := range o.Variants {
@@ -333,16 +277,6 @@ func isObjectLike(v ir.SchemaIR) bool {
 		return true
 	}
 	return false
-}
-
-func filterAttributeByName(attrs []ir.AttributeIR, name string) []ir.AttributeIR {
-	out := attrs[:0]
-	for _, a := range attrs {
-		if a.Name != name {
-			out = append(out, a)
-		}
-	}
-	return out
 }
 
 func stringKeysToAny(m map[string]string) []any {

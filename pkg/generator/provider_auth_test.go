@@ -44,7 +44,6 @@ func TestAuthConfigureStmts_APIKeyHeader(t *testing.T) {
 
 	for _, want := range []string{
 		`!config.ApiKey.IsNull()`,
-		`!config.ApiKey.IsUnknown()`,
 		`client.APIKeyAuth(config.ApiKey.ValueString(), "header", "X-API-Key")`,
 		`opts = append(opts, client.WithSchemeInterceptor("api_key", `,
 	} {
@@ -184,7 +183,7 @@ func TestAuthConfigureStmts_OAuth2PasswordWired(t *testing.T) {
 	}
 }
 
-// TestAuthConfigureStmts_OAuth2SelectedFlowOverride locks in the M-5 fix: a
+// TestAuthConfigureStmts_OAuth2SelectedFlowOverride checks that a
 // generator.yaml `auth:` flow selection (carried on the scheme as SelectedFlow)
 // overrides the default flow priority, so a scheme declaring both
 // client_credentials and password wires the password interceptor when the user
@@ -213,7 +212,7 @@ func TestAuthConfigureStmts_OAuth2SelectedFlowOverride(t *testing.T) {
 	}
 }
 
-// TestAuthConfigureStmts_APIKeyHeaderNameOverride locks in the M-5 fix: a
+// TestAuthConfigureStmts_APIKeyHeaderNameOverride checks that a
 // generator.yaml `auth:` header_name override (carried on the scheme as
 // NameField) is what the generated APIKeyAuth interceptor injects.
 func TestAuthConfigureStmts_APIKeyHeaderNameOverride(t *testing.T) {
@@ -252,7 +251,6 @@ func TestAuthConfigureStmts_OAuth2AuthorizationCode_RefreshOnly(t *testing.T) {
 
 	for _, want := range []string{
 		`!config.RefreshToken.IsNull()`,
-		`!config.RefreshToken.IsUnknown()`,
 		`tokenURL := "https://api.example.com/oauth/token"`,
 		`tokenURL = config.TokenUrl.ValueString()`,
 		`client.OAuth2AuthorizationCodeRefresh(tokenURL, config.RefreshToken.ValueString(), config.ClientId.ValueString(), config.ClientSecret.ValueString(), nil)`,
@@ -305,7 +303,7 @@ func TestAuthConfigureStmts_OpenIDConnectWired(t *testing.T) {
 
 	for _, want := range []string{
 		`!config.ClientId.IsNull()`,
-		`client.OpenIDConnect("https://api.example.com/.well-known/openid-configuration", config.OidcTokenUrl.ValueString(), config.ClientId.ValueString(), config.ClientSecret.ValueString(), nil)`,
+		`client.OpenIDConnect("https://api.example.com/.well-known/openid-configuration", config.OidcTokenUrl.ValueString(), config.ClientId.ValueString(), config.ClientSecret.ValueString(), client.ParseScopes(config.Scopes.ValueString()))`,
 		`opts = append(opts, client.WithSchemeInterceptor("oidc", `,
 	} {
 		if !strings.Contains(got, want) {
@@ -347,7 +345,7 @@ func TestAuthConfigureStmts_MultipleSchemes(t *testing.T) {
 	}
 }
 
-// TestProviderAuthWiring_Compiles is the end-to-end compile check for §1.1: it
+// TestProviderAuthWiring_Compiles is an end-to-end compile check: it
 // builds a provider with a wired resource and every supported auth scheme, adds
 // the auth config attributes exactly as buildIRPreview does (via
 // transformer.MapSecuritySchemeToProviderConfig), generates a full provider

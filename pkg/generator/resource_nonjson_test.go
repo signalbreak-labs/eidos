@@ -13,7 +13,7 @@ import (
 
 // wiredMultipartResourceIR returns a wired resource whose Create sends a
 // multipart/form-data body: a binary file upload (format: binary, read from a
-// configured path) plus a text field. It exercises the A2 multipart wiring:
+// configured path) plus a text field. It exercises the multipart wiring:
 // planOperation selects bodyMultipart from OperationMappingIR.MediaType, the
 // body builder writes file and text parts via mime/multipart.NewWriter, and
 // the request sets the dynamic Content-Type to writer.FormDataContentType().
@@ -54,7 +54,7 @@ func wiredMultipartResourceIR() ir.ResourceIR {
 }
 
 // wiredXMLResourceIR returns a wired resource whose Create sends an
-// application/xml body. It exercises the A2 XML wiring: planOperation selects
+// application/xml body. It exercises the XML wiring: planOperation selects
 // bodyXML from OperationMappingIR.MediaType and the body builder encodes the
 // model via modelToJSONMap + mapToXML wrapped in the resource's root element.
 func wiredXMLResourceIR() ir.ResourceIR {
@@ -64,7 +64,7 @@ func wiredXMLResourceIR() ir.ResourceIR {
 		PathTemplate: "/pets",
 		SuccessCodes: []int{201},
 		MediaType:    "application/xml",
-		// BodySchema is the presence marker for a request body (M-11): the
+		// BodySchema is the presence marker for a request body: the
 		// generator encodes a body only when it is non-nil, exactly as the
 		// transformer emits it for a real body-bearing operation.
 		BodySchema: &ir.SchemaIR{},
@@ -117,12 +117,8 @@ func TestWiredMultipartFileUpload_Render(t *testing.T) {
 	for _, want := range []string{
 		`var buf bytes.Buffer`,
 		`formWriter := multipart.NewWriter(&buf)`,
-		// Binary file part: open the configured path, create a file part.
-		`os.Open(`,
-		`formWriter.CreateFormFile("file"`,
-		`filepath.Base(file.Name())`,
-		`io.Copy(part, file)`,
-		`file.Close()`,
+		// Binary file part, from the configured path.
+		`addUpload(formWriter, "file", plan.`,
 		// Text field.
 		`formWriter.WriteField("name"`,
 		`formWriter.Close()`,
@@ -143,13 +139,8 @@ func TestWiredMultipartFileUpload_Render(t *testing.T) {
 			t.Errorf("multipart Create body must not contain %q\n--- body ---\n%s", banned, got)
 		}
 	}
-	// Imports: mime/multipart, os, path/filepath, bytes are required for the
-	// multipart body. encoding/json is still imported because the wired Read
-	// decodes the JSON response with json.NewDecoder.
 	for _, imp := range []string{
 		`"mime/multipart"`,
-		`"os"`,
-		`"path/filepath"`,
 		`"bytes"`,
 	} {
 		if !strings.Contains(got, imp) {
@@ -233,64 +224,40 @@ func TestWiredXMLBody_Render(t *testing.T) {
 	}
 }
 
-// TestJSONConvertFile_XMLGating asserts the N-37 contract: json_convert.go
-// carries the XML serialization helpers (mapToXML and friends) and their
-// supporting imports (bytes, encoding/xml, sort) only when at least one wired
-// resource CRUD body serializes application/xml. JSON-only providers must not
-// ship dead XML serialization code, and XML providers must keep the helpers so
-// their wired bodies compile.
-func TestJSONConvertFile_XMLGating(t *testing.T) {
-	render := func(p *ir.ProviderIR) string {
-		f := JSONConvertFile(p)
-		var buf bytes.Buffer
-		if err := f.Render(&buf); err != nil {
-			t.Fatalf("Render() error = %v", err)
+// TestJSONConvertFiles_XMLGating checks that the XML helpers are
+// only generated when a wired resource sends XML, and never as part of the
+// JSON conversions.
+func TestJSONConvertFiles_XMLGating(t *testing.T) {
+	const xmlPath = "internal/provider/xml_convert.go"
+	render := func(resources ...ir.ResourceIR) map[string]string {
+		p := sampleProviderWithResourceIR()
+		p.Resources = resources
+		out := map[string]string{}
+		for _, f := range JSONConvertFiles(&p) {
+			out[f.Path] = renderFile(t, f)
 		}
-		return buf.String()
+		return out
 	}
-
-	xmlImports := []string{`"bytes"`, `"encoding/xml"`, `"sort"`}
-	xmlHelpers := []string{"mapToXML", "writeXMLElement", "writeXMLValue"}
-
-	// A JSON-only provider (the sample resource has no XML body) omits them.
-	jsonProvider := sampleProviderWithResourceIR()
-	if AnyResourceXMLBody(jsonProvider.Resources) {
-		t.Fatal("AnyResourceXMLBody(sample provider) = true, want false")
+	jsonOnly, withXML := render(sampleResourceIR()), render(wiredXMLResourceIR())
+	if _, ok := jsonOnly[xmlPath]; ok {
+		t.Errorf("a provider that sends no XML has %s", xmlPath)
 	}
-	got := render(&jsonProvider)
-	for _, want := range xmlImports {
-		if strings.Contains(got, want) {
-			t.Errorf("JSON-only json_convert.go must not import %s\n--- body ---\n%s", want, got)
+	for _, helper := range []string{"func mapToXML(", "func writeXMLElement(", "func writeXMLValue("} {
+		if !strings.Contains(withXML[xmlPath], helper) {
+			t.Errorf("%s has no %q", xmlPath, helper)
+		}
+		if strings.Contains(withXML["internal/provider/json_convert.go"], helper) {
+			t.Errorf("json_convert.go has %q", helper)
 		}
 	}
-	for _, want := range xmlHelpers {
-		if strings.Contains(got, want) {
-			t.Errorf("JSON-only json_convert.go must not emit %s\n--- body ---\n%s", want, got)
-		}
-	}
-
-	// An XML-wired provider includes them.
-	xmlProvider := sampleProviderWithResourceIR()
-	xmlProvider.Resources = []ir.ResourceIR{wiredXMLResourceIR()}
-	if !AnyResourceXMLBody(xmlProvider.Resources) {
-		t.Fatal("AnyResourceXMLBody(xml provider) = false, want true")
-	}
-	got = render(&xmlProvider)
-	for _, want := range xmlImports {
-		if !strings.Contains(got, want) {
-			t.Errorf("XML json_convert.go must import %s\n--- body ---\n%s", want, got)
-		}
-	}
-	for _, want := range xmlHelpers {
-		if !strings.Contains(got, want) {
-			t.Errorf("XML json_convert.go must emit %s\n--- body ---\n%s", want, got)
-		}
+	if jsonOnly["internal/provider/json_convert.go"] != withXML["internal/provider/json_convert.go"] {
+		t.Error("json_convert.go depends on the provider")
 	}
 }
 
 // TestWiredXMLBody_Compiles generates a full provider module with an XML-wired
 // resource and compiles it, proving the mapToXML body and Content-Type are
-// syntactically valid. mapToXML lives in the shared json_convert.go helper
+// syntactically valid. mapToXML lives in the shared xml_convert.go helper
 // (resourceModuleFiles includes it whenever a resource is wired).
 func TestWiredXMLBody_Compiles(t *testing.T) {
 	if testing.Short() {
@@ -320,7 +287,7 @@ func TestWiredXMLBody_Compiles(t *testing.T) {
 // application/octet-stream) stays honestly scaffolded rather than silently
 // emitting a JSON body. RequestBodyKind classifies it "unsupported" and
 // planOperation returns not-wired; the transformer is the fail-loud signal
-// (it warns), and the generator keeps the scaffold (A2).
+// (it warns), and the generator keeps the scaffold.
 func TestPlanOperation_UnknownMediaTypeScaffolds(t *testing.T) {
 	if got := transformer.RequestBodyKind("application/octet-stream"); got != "unsupported" {
 		t.Fatalf("RequestBodyKind(application/octet-stream) = %q, want %q", got, "unsupported")
@@ -340,7 +307,7 @@ func TestPlanOperation_UnknownMediaTypeScaffolds(t *testing.T) {
 	}
 }
 
-// TestBodilessCreateWiresWithoutBody asserts the M-11 fix: a body-bearing
+// TestBodilessCreateWiresWithoutBody checks that a body-bearing
 // method (POST/PUT/PATCH) with NO request body (BodySchema nil, no formData
 // params) wires as a bodiless request — it does NOT serialize the entire plan
 // model as JSON to an endpoint expecting no body. The plan must not claim a
@@ -380,7 +347,7 @@ func TestBodilessCreateWiresWithoutBody(t *testing.T) {
 
 // TestRequestBodyKind_EmptyDefaultsJSON asserts that an absent media type
 // defaults to JSON wiring, preserving pre-A2 behavior for synthetic IRs and
-// operations whose request body content was not surfaced (A2).
+// operations whose request body content was not surfaced.
 func TestRequestBodyKind_EmptyDefaultsJSON(t *testing.T) {
 	if got := transformer.RequestBodyKind(""); got != "json" {
 		t.Fatalf("RequestBodyKind(\"\") = %q, want %q", got, "json")

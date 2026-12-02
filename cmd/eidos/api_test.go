@@ -39,7 +39,7 @@ func TestAPICommand_RegisteredFlags(t *testing.T) {
 }
 
 func TestAPICommand_ValidateEndpoint(t *testing.T) {
-	server := httptest.NewServer(handleValidate())
+	server := httptest.NewServer(handleValidate(slog.Default()))
 	defer server.Close()
 
 	spec := `{
@@ -93,7 +93,7 @@ func TestAPICommand_ValidateEndpoint(t *testing.T) {
 
 func TestAPICommand_ValidateEndpoint_MethodNotAllowed(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/v1/validate", handleValidate())
+	mux.HandleFunc("POST /api/v1/validate", handleValidate(slog.Default()))
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
@@ -161,7 +161,7 @@ func TestAPICommand_InvalidPort(t *testing.T) {
 	}
 }
 
-// TestAPICommand_IPv6HostBinds covers N-64: `--host ::1` must bind via
+// TestAPICommand_IPv6HostBinds checks that `--host ::1` must bind via
 // net.JoinHostPort ("[::1]:<port>") instead of producing the old "::1:<port>"
 // string that net.Listen rejected with "too many colons in address". On hosts
 // without IPv6 the bind fails with an address-family error, which is accepted;
@@ -341,7 +341,7 @@ func TestAPIHandler_PanicRecovery(t *testing.T) {
 	}
 }
 
-// TestAPIHandler_Routing locks in the L-6 fix: only POST /api/v1/validate is
+// TestAPIHandler_Routing checks that only POST /api/v1/validate is
 // routed. An unknown path returns 404 (previously every path reached the
 // validate handler, so POST /anything was parsed as a spec and returned 200/400).
 func TestAPIHandler_Routing(t *testing.T) {
@@ -388,7 +388,7 @@ func TestAPIHandler_MaxHeaderBytes(t *testing.T) {
 
 	// httptest.NewServer does not enforce http.Server.MaxHeaderBytes, so a
 	// custom server configured like the production one is required to exercise
-	// the header-size limit (L-7 removed the dead httptest half that asserted
+	// the header-size limit (a dead httptest half was removed, which asserted
 	// nothing).
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {

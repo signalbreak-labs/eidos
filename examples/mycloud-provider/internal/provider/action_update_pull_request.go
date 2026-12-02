@@ -31,9 +31,9 @@ type UpdatePullRequestAction struct {
 // UpdatePullRequestActionModel describes the action configuration shape.
 type UpdatePullRequestActionModel struct {
 	Body             types.String `tfsdk:"body"`
-	BodyOrganization types.String `tfsdk:"body_organization" json:"organization"`
-	BodyProject      types.String `tfsdk:"body_project" json:"project"`
-	BodyPullNumber   types.Int64  `tfsdk:"body_pull_number" json:"pull_number"`
+	BodyOrganization types.String `tfsdk:"body_organization" jsonname:"organization"`
+	BodyProject      types.String `tfsdk:"body_project" jsonname:"project"`
+	BodyPullNumber   types.Int64  `tfsdk:"body_pull_number" jsonname:"pull_number"`
 	HtmlUrl          types.String `tfsdk:"html_url"`
 	Id               types.Int64  `tfsdk:"id"`
 	Merged           types.Bool   `tfsdk:"merged"`
@@ -80,7 +80,7 @@ func (r *UpdatePullRequestAction) invokeRemote(ctx context.Context, config *Upda
 	reqPath = strings.ReplaceAll(reqPath, "{organization}", url.PathEscape(config.Organization.ValueString()))
 	reqPath = strings.ReplaceAll(reqPath, "{project}", url.PathEscape(config.Project.ValueString()))
 	reqPath = strings.ReplaceAll(reqPath, "{pull_number}", url.PathEscape(strconv.FormatInt(config.PullNumber.ValueInt64(), 10)))
-	body, err := modelToJSONMap(&config)
+	body, err := requestBody(config, "body", "body_organization", "body_project", "body_pull_number", "html_url", "id", "merged", "number", "state", "title")
 	if err != nil {
 		resp.Diagnostics.AddError("Error invoking mycloud_update_pull_request", fmt.Sprintf("Could not build request body: %s", err))
 		return
@@ -102,7 +102,7 @@ func (r *UpdatePullRequestAction) invokeRemote(ctx context.Context, config *Upda
 		return
 	}
 	defer httpResp.Body.Close()
-	if !(httpResp.StatusCode == 200) {
+	if !(httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) {
 		apiErr, err := client.NewAPIError(httpResp)
 		if err != nil {
 			resp.Diagnostics.AddError("Error invoking mycloud_update_pull_request", fmt.Sprintf("Could not read error response: %s", err))

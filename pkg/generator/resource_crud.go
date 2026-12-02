@@ -3,8 +3,9 @@ package generator
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 // model field whose value replaces it.
 type pathSubstitution struct {
 	placeholder string
+	attr        string
 	field       string
 	primitive   ir.PrimitiveType
 	// literal, when non-empty, is a static value substituted into the path
@@ -38,6 +40,11 @@ type pathSubstitution struct {
 	// derived and deterministic, so wiring the operation with it is strictly
 	// better than leaving it an honest scaffold.
 	literal string
+	// prefix precedes the value in the URL (ParamIR.PathPrefix).
+	prefix string
+	// choices are the values that the parameter can have, when literal is the
+	// first one only because nothing says which one is right.
+	choices []string
 	// transform, when non-empty, names a rewrite applied to the attribute value
 	// before URL-path escaping (config PathParamTransforms, e.g.
 	// "slash_to_underscore" for GigaVUE-FM port IDs, whose body form "1/1/c4"
@@ -64,10 +71,12 @@ const (
 
 // crudOperationPlan is the generation plan for one wired CRUD operation.
 type crudOperationPlan struct {
-	method       string
-	template     string
-	subs         []pathSubstitution
-	successCodes []int
+	// bodyConstants are the properties that JSON and XML bodies always have.
+	bodyConstants map[string]string
+	method        string
+	template      string
+	subs          []pathSubstitution
+	successCodes  []int
 	// queryParams, headerParams, and cookieParams carry the operation's query,
 	// header, and cookie parameters that are mapped to resource schema
 	// attributes, so the wired body sends them on the request. Required
@@ -85,7 +94,7 @@ type crudOperationPlan struct {
 	// empty for a multipart body (whose Content-Type is set dynamically via
 	// writer.FormDataContentType()). formData is only resolved on body-bearing
 	// methods (POST/PUT/PATCH); a bodiless GET/DELETE carrying formData cannot
-	// send a form body and stays scaffolded (REMAINING_GAPS §2).
+	// send a form body and stays scaffolded.
 	formDataParams []paramSubstitution
 	contentType    string
 	// hasBody is true when the operation declares a request body that the wired
@@ -94,25 +103,30 @@ type crudOperationPlan struct {
 	// indistinguishable from a JSON-body operation. A body-bearing method
 	// (POST/PUT/PATCH) with no BodySchema and no formData parameters is bodiless:
 	// the wired create/update sends no body instead of serializing the entire
-	// plan model as JSON to an endpoint that expects none (M-11).
+	// plan model as JSON to an endpoint that expects none.
 	hasBody bool
 	// bodyEncoding is the request body encoding derived from
 	// OperationMappingIR.MediaType via transformer.RequestBodyKind. JSON is the
 	// default (bodiless methods and empty media types). Unsupported media types
 	// disable wiring (planOperation returns false) so the operation stays an
-	// honest scaffold and the transformer's fail-loud Warning explains why (A2).
+	// honest scaffold and the transformer's fail-loud Warning explains why.
 	bodyEncoding bodyKind
 	// xmlRoot is the XML root element name for a bodyXML operation (the resource
 	// name, e.g. "pet"); the request body is wrapped as <xmlRoot>...</xmlRoot> by
 	// the generated mapToXML helper. Custom XML element/attribute names from the
-	// schema's xml keyword are out of scope (A2).
+	// schema's xml keyword are out of scope.
 	xmlRoot string
+	// unsentBody is the media type of a delete's body that cannot be sent.
+	unsentBody string
+	// bodyOmit lists the properties that the request body must not have
+	// (operationBodyOmissions).
+	bodyOmit [][]string
 	// errorMappings carries non-2xx response status codes to their spec
 	// descriptions, surfaced as per-code diagnostics in the error branch.
 	errorMappings map[int]string
 	// securitySchemes carries the named security scheme interceptors a wired
 	// operation applies via client.WithSchemes(...) (per-operation AND
-	// resolution, REMAINING_GAPS §1). securitySchemesSet is true when the
+	// resolution). securitySchemesSet is true when the
 	// operation declared exactly one security requirement: the wired body then
 	// applies only those scheme interceptors (an empty set marks the operation
 	// unauthenticated and applies none). When securitySchemesSet is false the
@@ -130,14 +144,14 @@ type crudOperationPlan struct {
 	// responseEnvelope is the {data: ...} response envelope key the transformer
 	// flattened out of the response schema. When non-empty, the wired body
 	// unwraps the decoded response by this key before applying it to the model,
-	// keeping the schema and the response consistent (E1).
+	// keeping the schema and the response consistent.
 	responseEnvelope string
 	// responseIsCollection is true for a read whose response (after the
 	// envelope unwrap) is an array of instances from a placeholder-free
 	// collection GET. The generated readRemote selects the element whose
 	// identifier matches the resource's identifier attribute — and reports the
 	// resource removed when no element matches — instead of blindly applying
-	// the first element (G39).
+	// the first element.
 	responseIsCollection bool
 	// nestedCollectionPath is a dot-separated path into the read response
 	// (after the envelope unwrap) that locates the collection array(s) for a
@@ -145,7 +159,7 @@ type crudOperationPlan struct {
 	// via GET /portFilters/{portId}, with the rules at "portFilter.rules.*").
 	// The last segment may be "*" to search every array value at that level.
 	// When non-empty, the generated readRemote navigates the path and selects
-	// the element whose identifier matches state (G39) instead of applying the
+	// the element whose identifier matches state instead of applying the
 	// whole parent object.
 	nestedCollectionPath string
 	// responseInnerPath is the property name to navigate into AFTER the response
@@ -175,6 +189,7 @@ type crudOperationPlan struct {
 type paramSubstitution struct {
 	name      string
 	in        string // "query", "header", or "cookie"
+	attr      string
 	field     string
 	primitive ir.PrimitiveType
 	// required is true for an OpenAPI parameter marked required. Non-required
@@ -184,15 +199,20 @@ type paramSubstitution struct {
 	required bool
 	// binary is true for a formData parameter whose OpenAPI format is "binary"
 	// (a file upload): the multipart body builder writes it as a file part via
-	// CreateFormFile instead of a text field via WriteField (A2).
+	// CreateFormFile instead of a text field via WriteField.
 	binary bool
 	// collection is true for a query parameter modeled as a List attribute (an
 	// OpenAPI array query parameter, items: <scalar>). The request builder emits
-	// one url.Values.Add per element (repeated query values, form + explode: true)
-	// rather than a single Set. Only query parameters can be collections:
+	// one url.Values.Add per element, or a single Set of the elements joined by
+	// separator when the parameter declares such a serialization. Only query parameters can be collections:
 	// matchParamAttribute scopes the collection match to query, so header/cookie/
 	// formData substitutions always have collection == false.
 	collection bool
+	separator  string
+	// objectStyle is set for an object query parameter, which is modeled as a
+	// Map attribute: "deepObject" sends name[key]=value for each element, and
+	// "form" sends key=value.
+	objectStyle string
 }
 
 // resourceWiringPlan describes how a resource's CRUD methods are wired to the
@@ -203,6 +223,13 @@ type paramSubstitution struct {
 type resourceWiringPlan struct {
 	wired  bool
 	update bool
+	// unwired says why the resource is not wired, and unwiredUpdate why its
+	// declared update operation is not.
+	unwired       error
+	unwiredUpdate error
+	// writeOnly is set when the resource has write-only attributes, whose
+	// values requests take from the configuration.
+	writeOnly bool
 
 	create   crudOperationPlan
 	read     crudOperationPlan
@@ -257,7 +284,7 @@ func AnyResourceWired(resources []ir.ResourceIR) bool {
 // AnyResourceXMLBody reports whether any resource's wired CRUD bodies serialize
 // a request body as XML. It gates the XML helper section (mapToXML and friends)
 // and their supporting imports in json_convert.go so JSON-only providers carry
-// no dead XML serialization code (N-37).
+// no dead XML serialization code.
 func AnyResourceXMLBody(resources []ir.ResourceIR) bool {
 	for _, r := range resources {
 		plan := planResourceWiring(r)
@@ -277,16 +304,23 @@ func AnyResourceXMLBody(resources []ir.ResourceIR) bool {
 func planResourceWiring(r ir.ResourceIR) resourceWiringPlan {
 	var plan resourceWiringPlan
 
-	create, ok := planOperation(r, r.CRUDMapping.Create, r.PathParamOverrides["create"])
-	if !ok {
+	create, err := planOperation(r, "create", r.CRUDMapping.Create)
+	if err != nil {
+		plan.unwired = err
 		return plan
 	}
-	read, ok := planOperation(r, r.CRUDMapping.Read, r.PathParamOverrides["read"])
-	if !ok {
+	read, err := planOperation(r, "read", r.CRUDMapping.Read)
+	if err != nil {
+		plan.unwired = err
 		return plan
 	}
-	del, ok := planOperation(r, r.CRUDMapping.Delete, r.PathParamOverrides["delete"])
-	if !ok {
+	if read.responseIsCollection && !comparableIdentifier(resourceIDFieldInfo(r)) {
+		plan.unwired = fmt.Errorf("%s %s returns a list, and the resource has no identifier attribute to find its object in it", read.method, read.template)
+		return plan
+	}
+	del, err := planOperation(r, "delete", r.CRUDMapping.Delete)
+	if err != nil {
+		plan.unwired = err
 		return plan
 	}
 
@@ -294,16 +328,17 @@ func planResourceWiring(r ir.ResourceIR) resourceWiringPlan {
 	plan.read = read
 	plan.delete = del
 	plan.wired = true
-
-	// The create ID fallback extracts the trailing path segment from the
-	// Location header with strings.TrimRight/LastIndex (M-8), so a wired
-	// resource with a string ID attribute needs the strings import.
-	if info := resourceIDFieldInfo(r); info.found && info.primitive == ir.TypeString {
-		plan.needsStrings = true
+	plan.writeOnly = hasWriteOnly(r.Schema.Attributes)
+	// The identifier is compared, or parsed from a Location header, as text.
+	if info := resourceIDFieldInfo(r); comparableIdentifier(info) && info.primitive != ir.TypeString {
+		plan.needsStrconv = true
 	}
 
 	if r.CRUDMapping.Update != nil {
-		if upd, ok := planOperation(r, *r.CRUDMapping.Update, r.PathParamOverrides["update"]); ok {
+		upd, err := planOperation(r, "update", *r.CRUDMapping.Update)
+		if err != nil {
+			plan.unwiredUpdate = err
+		} else {
 			plan.update = true
 			plan.updateOp = upd
 		}
@@ -320,13 +355,13 @@ func planResourceWiring(r ir.ResourceIR) resourceWiringPlan {
 	// strings.NewReader, importing net/url); otherwise the body is JSON
 	// (modelToJSONMap + json.Marshal + bytes.NewReader, importing bytes and
 	// encoding/json). Read/Delete are bodiless and set neither. A resource with
-	// a JSON create and a form update imports both sets.
-	plan.needsJSONBody = opHasJSONBody(plan.create) || opHasJSONBody(plan.updateOp)
+	// a JSON create and a form update imports both sets. A delete can only send a
+	// JSON body.
+	plan.needsJSONBody = opHasJSONBody(plan.create) || opHasJSONBody(plan.updateOp) || opHasJSONBody(plan.delete)
 	plan.needsFormBody = opHasFormBody(plan.create) || opHasFormBody(plan.updateOp)
 	plan.needsMultipartBody = opHasMultipartBody(plan.create) || opHasMultipartBody(plan.updateOp)
 	plan.needsXMLBody = opHasXMLBody(plan.create) || opHasXMLBody(plan.updateOp)
-	// A multipart body with at least one binary formData part reads the file
-	// from the model field's path via os.Open, gating the os import.
+	// A multipart body with at least one binary formData part needs addUpload.
 	for _, op := range []crudOperationPlan{plan.create, plan.updateOp} {
 		if opHasMultipartBody(op) {
 			for _, p := range op.formDataParams {
@@ -340,16 +375,11 @@ func planResourceWiring(r ir.ResourceIR) resourceWiringPlan {
 	return plan
 }
 
-// opHasJSONBody reports whether a wired operation sends a JSON request body:
-// a create/update (POST/PUT/PATCH) without formData parameters builds its body
-// from modelToJSONMap + json.Marshal. Read/Delete and any formData-bearing
-// operation do not send JSON. The body-bearing-method guard distinguishes a
-// real JSON operation from a bodiless plan (an absent update mapping leaves a
-// zero-value crudOperationPlan whose bodyEncoding is bodyJSON by coincidence of
-// the zero value); without it a form/multipart create with no update would
-// import bytes unused.
+// opHasJSONBody reports whether a wired operation sends a JSON request body.
+// hasBody tells it from an operation without a body, and from the zero plan of
+// an absent update, whose bodyEncoding is bodyJSON too.
 func opHasJSONBody(op crudOperationPlan) bool {
-	return op.hasBody && methodHasBody(op.method) && op.bodyEncoding == bodyJSON
+	return op.hasBody && op.bodyEncoding == bodyJSON
 }
 
 // opHasFormBody reports whether a wired operation sends a form-encoded request
@@ -401,7 +431,7 @@ func (plan *resourceWiringPlan) noteOpImportNeeds(op crudOperationPlan) {
 		for _, p := range params {
 			// Query/header/cookie/formData parameters render through url.Values /
 			// http.Header / strconv — never strings.ReplaceAll — so they require
-			// strconv (when non-string) but never strings (M-13). Setting
+			// strconv (when non-string) but never strings. Setting
 			// needsStrings here would import strings unused for a resource with
 			// parameters but no path placeholders.
 			if p.primitive != ir.TypeString {
@@ -415,32 +445,103 @@ func (plan *resourceWiringPlan) noteOpImportNeeds(op crudOperationPlan) {
 	}
 }
 
+// withPathBindings returns the attributes that fill path placeholders: the
+// inferred bindings, except where a path_params override replaces them.
+func withPathBindings(bindings, overrides map[string]string) map[string]string {
+	if len(bindings) == 0 {
+		return overrides
+	}
+	merged := maps.Clone(bindings)
+	maps.Copy(merged, overrides)
+	return merged
+}
+
 // planOperation resolves one CRUD operation mapping into a generation plan.
-func planOperation(r ir.ResourceIR, op ir.OperationMappingIR, pathOverrides map[string]string) (crudOperationPlan, bool) {
+// step is create, read, update or delete. The error says why the operation
+// cannot be wired.
+func planOperation(r ir.ResourceIR, step string, op ir.OperationMappingIR) (crudOperationPlan, error) {
 	var planned crudOperationPlan
 	planned.method = strings.ToUpper(strings.TrimSpace(op.Method))
 	planned.template = strings.TrimSpace(op.PathTemplate)
-	planned.successCodes = op.SuccessCodes
+	if step == "read" {
+		// Every 2xx status says that the API did what a write asked for. An
+		// undeclared one must not be an error: it would lose a created object.
+		planned.successCodes = op.SuccessCodes
+	}
+	planned.bodyConstants = op.BodyConstants
 	planned.errorMappings = errorMappingDescriptions(op.ErrorMappings)
-	planned.responseIsCollection = op.ResponseIsCollection
+	planned.responseIsCollection = op.ResponseIsCollection || strings.TrimSpace(op.NestedCollectionPath) != ""
 	planned.nestedCollectionPath = strings.TrimSpace(op.NestedCollectionPath)
+	planned.bodyOmit = operationBodyOmissions(r, op)
 	if planned.method == "" || planned.template == "" {
-		return planned, false
+		return crudOperationPlan{}, fmt.Errorf("it has no %s operation", step)
+	}
+	// Reads and deletes only have the state, where write-only values are null,
+	// and an update's path is filled from the state too.
+	attrs := r.Schema.Attributes
+	if step == "read" || step == "delete" {
+		attrs = slices.DeleteFunc(slices.Clone(attrs), func(a ir.AttributeIR) bool { return a.WriteOnly })
+	}
+	name := planned.method + " " + planned.template
+
+	if err := planPath(&planned, r, step, op); err != nil {
+		return crudOperationPlan{}, err
 	}
 
+	if step == "delete" && op.BodySchema != nil && (len(op.FormDataParams) > 0 || transformer.RequestBodyKind(op.MediaType) != "json") {
+		// Few APIs need the body of a DELETE, so it is no reason to leave the
+		// whole resource unwired. ResourceDiagnostics reports it.
+		planned.unsentBody = op.MediaType
+		op.BodySchema, op.FormDataParams = nil, nil
+	}
+	if err := planBody(&planned, r, op, attrs); err != nil {
+		return crudOperationPlan{}, err
+	}
+
+	// Resolve query, header, and cookie parameters to the resource schema
+	// attributes that supply their values. A required parameter with no matching
+	// attribute cannot be sent, so the operation is not wired rather than
+	// emitting a body that would fail at runtime; an optional unmapped parameter
+	// is skipped.
+	for _, params := range [][]ir.ParamIR{op.QueryParams, op.HeaderParams, op.CookieParams} {
+		for _, p := range params {
+			if _, _, _, ok := matchParamAttribute(attrs, p); !ok && p.Required {
+				return crudOperationPlan{}, fmt.Errorf("no attribute can supply the required %s parameter %q of %s", strings.ToLower(p.In), p.Name, name)
+			}
+		}
+	}
+	queryParams, _ := resolveParamSubstitutions(attrs, op.QueryParams)
+	headerParams, _ := resolveParamSubstitutions(attrs, op.HeaderParams)
+	cookieParams, _ := resolveParamSubstitutions(attrs, op.CookieParams)
+	planned.queryParams = queryParams
+	planned.headerParams = headerParams
+	planned.cookieParams = cookieParams
+	planned.responseEnvelope = op.ResponseEnvelope
+	planned.responseInnerPath = op.ResponseInnerPath
+
+	// Per-operation security. See applySecurityRequirements.
+	applySecurityRequirements(&planned, op.SecurityRequirements)
+
+	return planned, nil
+}
+
+// planPath resolves what fills the placeholders in an operation's path.
+func planPath(planned *crudOperationPlan, r ir.ResourceIR, step string, op ir.OperationMappingIR) error {
+	name := planned.method + " " + planned.template
 	placeholders := pathPlaceholders(planned.template)
+	pathOverrides := withPathBindings(op.PathBindings, r.PathParamOverrides[step])
 	// The resource-id fallback (using the single identifier attribute for a
 	// placeholder whose name does not match a schema attribute) is only valid for
 	// a simple-id path with one dynamic placeholder. A composite path (multiple
 	// dynamic placeholders) describes distinct path parameters; falling back to
 	// the same id attribute for each would substitute the same value into every
 	// slot and produce a wrong URL, so each placeholder must match a same-named
-	// attribute or the operation is not wired (honest scaffold, REMAINING_GAPS
-	// §3/#12). A static path segment — a placeholder resolved to a literal from
-	// its parameter schema (e.g. a shared {apiVersion} with enum ["v4","v4beta"])
-	// — is NOT dynamic: it does not count toward the composite decision, so a
-	// path like /{apiVersion}/things/{thingId} has one dynamic placeholder and
-	// the resource-id fallback remains valid for {thingId}. An enum-equivalent
+	// attribute or the operation is not wired (honest scaffold). A static path
+	// segment — a placeholder resolved to a literal from its parameter schema
+	// (e.g. a shared {apiVersion} with enum ["v4","v4beta"]) — is NOT dynamic:
+	// it does not count toward the composite decision, so a path like
+	// /{apiVersion}/things/{thingId} has one dynamic placeholder and the
+	// resource-id fallback remains valid for {thingId}. An enum-equivalent
 	// placeholder (bound to a Required attribute by identical enum set, e.g.
 	// notif_meta_config's {notifType} ↔ `type`) IS dynamic — it is filled from
 	// practitioner configuration — even though a static literal could also be
@@ -460,7 +561,10 @@ func planOperation(r ir.ResourceIR, op ir.OperationMappingIR, pathOverrides map[
 	for _, placeholder := range placeholders {
 		sub, ok := resolvePathSubstitution(r, placeholder, multiPlaceholder, op.PathParams, pathOverrides)
 		if !ok {
-			return crudOperationPlan{}, false
+			return fmt.Errorf("no attribute can fill {%s} in the path of %s; path_params in generator.yaml can name one", placeholder, name)
+		}
+		if step != "create" && slices.ContainsFunc(r.Schema.Attributes, func(a ir.AttributeIR) bool { return a.WriteOnly && a.Name == sub.attr }) {
+			return fmt.Errorf("the write-only attribute %q fills {%s} in the path of %s, but its value is not stored", sub.attr, placeholder, name)
 		}
 		// The override's transform describes the substituted value, not one
 		// operation, so it applies wherever the placeholder appears. A static
@@ -468,9 +572,17 @@ func planOperation(r ir.ResourceIR, op ir.OperationMappingIR, pathOverrides map[
 		if sub.field != "" {
 			sub.transform = r.PathParamTransforms[sub.placeholder]
 		}
+		if i := slices.IndexFunc(op.PathParams, func(p ir.ParamIR) bool { return p.Name == placeholder }); i >= 0 {
+			sub.prefix = op.PathParams[i].PathPrefix
+		}
 		planned.subs = append(planned.subs, sub)
 	}
+	return nil
+}
 
+// planBody resolves the request body of an operation. attrs are the attributes
+// whose values the operation has.
+func planBody(planned *crudOperationPlan, r ir.ResourceIR, op ir.OperationMappingIR, attrs []ir.AttributeIR) error {
 	// formData parameters (OpenAPI 2.0 form-encoded request bodies) are wired
 	// as application/x-www-form-urlencoded on body-bearing methods (POST/PUT/
 	// PATCH): the create/update body builds a url.Values from the resolved
@@ -478,23 +590,24 @@ func planOperation(r ir.ResourceIR, op ir.OperationMappingIR, pathOverrides map[
 	// resolvable when every declared formData parameter matches a primitive
 	// schema attribute (a non-primitive parameter such as a file upload cannot
 	// be form-encoded from a typed attribute, so the operation stays honestly
-	// scaffolded and the transformer emits a fail-loud warning — REMAINING_GAPS
-	// §2). On a bodiless GET/DELETE, formData cannot be sent at all, so the
-	// operation stays scaffolded rather than wiring a body with the wrong shape.
+	// scaffolded and the transformer emits a fail-loud warning). On a bodiless
+	// GET/DELETE, formData cannot be sent at all, so the operation stays
+	// scaffolded rather than wiring a body with the wrong shape.
+	name := planned.method + " " + planned.template
 	if len(op.FormDataParams) > 0 {
 		if !methodHasBody(planned.method) {
-			return crudOperationPlan{}, false
+			return fmt.Errorf("%s declares form fields, which a %s request cannot send", name, planned.method)
 		}
-		formData, fok := resolveFormDataSubstitutions(r.Schema.Attributes, op.FormDataParams)
+		formData, fok := resolveFormDataSubstitutions(attrs, op.FormDataParams)
 		if !fok {
-			return crudOperationPlan{}, false
+			return fmt.Errorf("%s declares a form field that no string, number or boolean attribute can supply", name)
 		}
 		planned.formDataParams = formData
 		planned.hasBody = true
 		// A formData request body's media type selects the encoding:
 		// multipart/form-data (a binary param triggers this in v2) writes file
 		// and text parts via mime/multipart; otherwise the body is
-		// application/x-www-form-urlencoded via url.Values (A2).
+		// application/x-www-form-urlencoded via url.Values.
 		if transformer.RequestBodyKind(op.MediaType) == "multipart" {
 			planned.bodyEncoding = bodyMultipart
 			// contentType stays empty: the multipart body builder sets the
@@ -504,56 +617,29 @@ func planOperation(r ir.ResourceIR, op ir.OperationMappingIR, pathOverrides map[
 			planned.bodyEncoding = bodyForm
 			planned.contentType = "application/x-www-form-urlencoded"
 		}
-	} else if methodHasBody(planned.method) && op.BodySchema != nil {
+	} else if (methodHasBody(planned.method) || planned.method == "DELETE") && op.BodySchema != nil {
 		// A non-formData body-bearing method with a declared request body encodes
 		// it per the media type: JSON (the default, including JSON dialects and
 		// empty), XML, or unsupported (fail-loud — the transformer warned; keep
 		// the operation an honest scaffold rather than silently emitting JSON).
 		// A body-bearing method with NO BodySchema is bodiless: the create/update
-		// sends no request body (M-11).
+		// sends no request body.
 		planned.hasBody = true
 		switch transformer.RequestBodyKind(op.MediaType) {
 		case "xml":
 			planned.bodyEncoding = bodyXML
 			planned.contentType = "application/xml"
 			// The XML root element is the resource name (e.g. "pet"); custom xml
-			// keyword names/attributes are out of scope for A2.
+			// keyword names/attributes are out of scope.
 			planned.xmlRoot = r.Name
 		case "json":
 			planned.bodyEncoding = bodyJSON
 			// contentType empty → defaults to application/json in sendRequestStmts.
 		default: // "unsupported"
-			return crudOperationPlan{}, false
+			return fmt.Errorf("the request body of %s has the media type %q, which is not supported", name, op.MediaType)
 		}
 	}
-
-	// Resolve query, header, and cookie parameters to the resource schema
-	// attributes that supply their values. A required parameter with no matching
-	// attribute cannot be sent, so the operation is not wired rather than
-	// emitting a body that would fail at runtime; an optional unmapped parameter
-	// is skipped.
-	queryParams, qok := resolveParamSubstitutions(r.Schema.Attributes, op.QueryParams)
-	if !qok {
-		return crudOperationPlan{}, false
-	}
-	headerParams, hok := resolveParamSubstitutions(r.Schema.Attributes, op.HeaderParams)
-	if !hok {
-		return crudOperationPlan{}, false
-	}
-	cookieParams, cok := resolveParamSubstitutions(r.Schema.Attributes, op.CookieParams)
-	if !cok {
-		return crudOperationPlan{}, false
-	}
-	planned.queryParams = queryParams
-	planned.headerParams = headerParams
-	planned.cookieParams = cookieParams
-	planned.responseEnvelope = op.ResponseEnvelope
-	planned.responseInnerPath = op.ResponseInnerPath
-
-	// Per-operation security (REMAINING_GAPS §1). See applySecurityRequirements.
-	applySecurityRequirements(&planned, op.SecurityRequirements)
-
-	return planned, true
+	return nil
 }
 
 // applySecurityRequirements records the per-operation security selection on a
@@ -618,6 +704,11 @@ func securityAlternativesArgs(alternatives [][]string) []ast.Expr {
 	return args
 }
 
+// attributeSubstitution fills placeholder with the value of attr.
+func attributeSubstitution(placeholder string, attr ir.AttributeIR) pathSubstitution {
+	return pathSubstitution{placeholder: placeholder, attr: attr.Name, field: naming.GoFieldName(attr.Name), primitive: attr.Schema.Type}
+}
+
 // placeholderAttributeSubstitution resolves placeholder to the primitive
 // attribute whose PathPlaceholder names it, if any.
 func placeholderAttributeSubstitution(attrs []ir.AttributeIR, placeholder string) (pathSubstitution, bool) {
@@ -625,7 +716,7 @@ func placeholderAttributeSubstitution(attrs []ir.AttributeIR, placeholder string
 		if attr.PathPlaceholder != placeholder || !schema.IsPrimitiveSchema(attr.Schema) {
 			continue
 		}
-		return pathSubstitution{placeholder: placeholder, field: naming.GoFieldName(attr.Name), primitive: attr.Schema.Type}, true
+		return attributeSubstitution(placeholder, attr), true
 	}
 	return pathSubstitution{}, false
 }
@@ -665,9 +756,31 @@ func resolveParamSubstitutions(attrs []ir.AttributeIR, params []ir.ParamIR) ([]p
 			}
 			continue
 		}
-		subs = append(subs, paramSubstitution{name: p.Name, in: p.In, field: field, primitive: prim, required: p.Required, collection: coll})
+		subs = append(subs, paramSubstitution{name: p.Name, in: p.In, attr: attributeOfField(attrs, field), field: field, primitive: prim, required: p.Required, collection: coll, separator: p.ArraySeparator, objectStyle: objectStyle(attrs, field, p)})
 	}
 	return subs, true
+}
+
+// objectStyle returns how the parameter is sent when the model field that
+// supplies it is a map, or "".
+func objectStyle(attrs []ir.AttributeIR, field string, p ir.ParamIR) string {
+	for _, attr := range attrs {
+		if naming.GoFieldName(attr.Name) == field && attr.Schema.Collection != nil && attr.Schema.Collection.Kind == ir.Map {
+			return p.ObjectStyle
+		}
+	}
+	return ""
+}
+
+// attributeOfField returns the Terraform name of the attribute that the model
+// field holds.
+func attributeOfField(attrs []ir.AttributeIR, field string) string {
+	for _, attr := range attrs {
+		if naming.GoFieldName(attr.Name) == field {
+			return attr.Name
+		}
+	}
+	return field
 }
 
 // resolveFormDataSubstitutions resolves formData parameters to the resource
@@ -679,7 +792,7 @@ func resolveParamSubstitutions(attrs []ir.AttributeIR, params []ir.ParamIR) ([]p
 // form-encoded from a typed attribute (a Dynamic field has no ValueString
 // accessor), and silently omitting it from the body would drop a declared
 // input, so the whole operation stays honestly scaffolded rather than wiring a
-// partial form body (REMAINING_GAPS §2).
+// partial form body.
 func resolveFormDataSubstitutions(attrs []ir.AttributeIR, params []ir.ParamIR) ([]paramSubstitution, bool) {
 	subs := make([]paramSubstitution, 0, len(params))
 	for _, p := range params {
@@ -698,7 +811,7 @@ func resolveFormDataSubstitutions(attrs []ir.AttributeIR, params []ir.ParamIR) (
 			primitive: prim,
 			required:  p.Required,
 			// format: binary marks a file upload: the multipart body builder
-			// writes it as a file part (A2).
+			// writes it as a file part.
 			binary: strings.EqualFold(p.Schema.Format, "binary"),
 		})
 	}
@@ -730,36 +843,49 @@ func isFormEncodablePrimitive(t ir.PrimitiveType) bool {
 // query. A collection attribute matched against a non-query parameter does not
 // satisfy it (a header cannot carry a list), so the match fails.
 func matchParamAttribute(attrs []ir.AttributeIR, p ir.ParamIR) (string, ir.PrimitiveType, bool, bool) {
-	want := naming.GoFieldName(p.Name)
-	for _, attr := range attrs {
-		// Match by the sanitized attribute name or its original wire name
-		// (G14): a param like SAMLRequest maps to the saml_request attribute.
-		if naming.GoFieldName(attr.Name) != want && (attr.WireName == "" || naming.GoFieldName(attr.WireName) != want) {
-			continue
-		}
-		if strings.EqualFold(p.In, "query") && attr.Schema.Collection != nil {
-			elem := attr.Schema.Collection.ElementType
-			if isFormEncodablePrimitive(elem.Type) {
-				return naming.GoFieldName(attr.Name), elem.Type, true, true
-			}
-			return "", "", false, false
-		}
-		// Dynamic is rejected even though IsPrimitiveSchema admits it: a
-		// types.Dynamic model field has no ValueString/ValueBool/ValueInt64/
-		// ValueFloat64 accessor, so it cannot be serialized into a query, header,
-		// cookie, or form value. Treating it as unmappable makes an optional param
-		// skip wiring (rather than emitting a body that will not compile) and a
-		// required param disable wiring for the whole operation. This arises when
-		// a scalar query parameter shares a name with a free-form object response
-		// property (e.g. GitLab's "trailers": a boolean query param and an object
-		// response property on the same operation) and the merged attribute
-		// resolves to Dynamic.
-		if !isFormEncodablePrimitive(attr.Schema.Type) {
-			return "", "", false, false
-		}
-		return naming.GoFieldName(attr.Name), attr.Schema.Type, false, true
+	attr, ok := parameterAttribute(attrs, p.Name)
+	if !ok {
+		return "", "", false, false
 	}
-	return "", "", false, false
+	if strings.EqualFold(p.In, "query") && attr.Schema.Collection != nil {
+		elem := attr.Schema.Collection.ElementType
+		// A map has the keys that only an object parameter sends.
+		if isFormEncodablePrimitive(elem.Type) && (attr.Schema.Collection.Kind == ir.Map) == (p.ObjectStyle != "") {
+			return naming.GoFieldName(attr.Name), elem.Type, true, true
+		}
+		return "", "", false, false
+	}
+	// Dynamic is rejected even though IsPrimitiveSchema admits it: a
+	// types.Dynamic model field has no ValueString/ValueBool/ValueInt64/
+	// ValueFloat64 accessor, so it cannot be serialized into a query, header,
+	// cookie, or form value. Treating it as unmappable makes an optional param
+	// skip wiring (rather than emitting a body that will not compile) and a
+	// required param disable wiring for the whole operation.
+	if !isFormEncodablePrimitive(attr.Schema.Type) {
+		return "", "", false, false
+	}
+	return naming.GoFieldName(attr.Name), attr.Schema.Type, false, true
+}
+
+// parameterAttribute returns the attribute with the value of the parameter
+// name. Only the exact names tell parameters such as "id" and "ID" apart, and
+// a parameter from a body property of the same name.
+func parameterAttribute(attrs []ir.AttributeIR, name string) (ir.AttributeIR, bool) {
+	want := naming.GoFieldName(name)
+	for _, matches := range []func(ir.AttributeIR) bool{
+		func(attr ir.AttributeIR) bool { return attr.Parameter == name },
+		func(attr ir.AttributeIR) bool { return attr.WireName == name && attr.Parameter == "" },
+		// Match by the sanitized attribute name or its original wire name:
+		// a param like SAMLRequest maps to the saml_request attribute.
+		func(attr ir.AttributeIR) bool {
+			return naming.GoFieldName(attr.Name) == want || (attr.WireName != "" && naming.GoFieldName(attr.WireName) == want)
+		},
+	} {
+		if i := slices.IndexFunc(attrs, matches); i >= 0 {
+			return attrs[i], true
+		}
+	}
+	return ir.AttributeIR{}, false
 }
 
 // pathPlaceholders returns the {name} placeholders in a path template in
@@ -791,7 +917,7 @@ func pathPlaceholders(template string) []string {
 // noIDFallback is true (a composite path with multiple placeholders) the
 // id-attribute fallback is suppressed: each placeholder must match a same-named
 // attribute, since substituting the single id into every slot would build a
-// wrong URL (REMAINING_GAPS §3/#12).
+// wrong URL.
 //
 // An unmatched placeholder whose path parameter declares a string enum binds
 // to the unique Required string attribute carrying the exact same enum set:
@@ -831,7 +957,7 @@ func resolvePathSubstitution(r ir.ResourceIR, placeholder string, noIDFallback b
 			if !schema.IsPrimitiveSchema(attr.Schema) {
 				return pathSubstitution{}, false
 			}
-			return pathSubstitution{placeholder: placeholder, field: naming.GoFieldName(attr.Name), primitive: attr.Schema.Type}, true
+			return attributeSubstitution(placeholder, attr), true
 		}
 	}
 	for _, attr := range r.Schema.Attributes {
@@ -852,16 +978,16 @@ func resolvePathSubstitution(r ir.ResourceIR, placeholder string, noIDFallback b
 		if !schema.IsPrimitiveSchema(attr.Schema) {
 			return pathSubstitution{}, false
 		}
-		return pathSubstitution{placeholder: placeholder, field: naming.GoFieldName(attr.Name), primitive: attr.Schema.Type}, true
+		return attributeSubstitution(placeholder, attr), true
 	}
 	// The placeholder names a UID-shaped identifier (e.g. "folder_uid",
 	// "library_element_uid") but no attribute carries that name. Prefer the
 	// resource's `uid` attribute over the numeric id fallback so requests like
-	// GET /folders/{folder_uid} are filled with the UID, not the numeric id
-	// (G19). The MyCloud folder instance path is the motivating case.
+	// GET /folders/{folder_uid} are filled with the UID, not the numeric id.
+	// The MyCloud folder instance path is the motivating case.
 	if uidPlaceholder(placeholder) {
 		if attr, ok := uidAttribute(r); ok {
-			return pathSubstitution{placeholder: placeholder, field: naming.GoFieldName(attr.Name), primitive: attr.Schema.Type}, true
+			return attributeSubstitution(placeholder, attr), true
 		}
 	}
 	// The placeholder did not name-match an attribute: when its path
@@ -872,7 +998,7 @@ func resolvePathSubstitution(r ir.ResourceIR, placeholder string, noIDFallback b
 	// to its first value, and before the id-attribute fallback, which would
 	// fill the segment with an unrelated identifier.
 	if attr, ok := enumEquivalentAttribute(r, pathParams, placeholder); ok {
-		return pathSubstitution{placeholder: placeholder, field: naming.GoFieldName(attr.Name), primitive: attr.Schema.Type}, true
+		return attributeSubstitution(placeholder, attr), true
 	}
 	// No matching attribute and no UID fallback: try a static value from the
 	// path parameter's schema. This runs before the noIDFallback guard so a
@@ -881,7 +1007,7 @@ func resolvePathSubstitution(r ir.ResourceIR, placeholder string, noIDFallback b
 	// the id-attribute fallback so a versioning segment is never filled with the
 	// resource id.
 	if v, ok := staticPathValue(pathParams, placeholder); ok {
-		return pathSubstitution{placeholder: placeholder, literal: v, primitive: ir.TypeString}, true
+		return pathSubstitution{placeholder: placeholder, literal: v, choices: pathValueChoices(pathParams, placeholder), primitive: ir.TypeString}, true
 	}
 	if noIDFallback {
 		return pathSubstitution{}, false
@@ -892,7 +1018,7 @@ func resolvePathSubstitution(r ir.ResourceIR, placeholder string, noIDFallback b
 	}
 	switch info.primitive {
 	case ir.TypeString, ir.TypeInt, ir.TypeFloat, ir.TypeBool:
-		return pathSubstitution{placeholder: placeholder, field: info.field, primitive: info.primitive}, true
+		return pathSubstitution{placeholder: placeholder, attr: info.attr, field: info.field, primitive: info.primitive}, true
 	}
 	return pathSubstitution{}, false
 }
@@ -927,6 +1053,20 @@ func staticPathValue(pathParams []ir.ParamIR, placeholder string) (string, bool)
 		return "", false
 	}
 	return "", false
+}
+
+// pathValueChoices returns the enum values of a path parameter that has no
+// const or default value, which staticPathValue prefers.
+func pathValueChoices(pathParams []ir.ParamIR, placeholder string) []string {
+	i := slices.IndexFunc(pathParams, func(p ir.ParamIR) bool { return p.Name == placeholder })
+	if i < 0 || pathParams[i].Schema.Const != nil || pathParams[i].Schema.Default != nil {
+		return nil
+	}
+	var choices []string
+	for _, v := range pathParams[i].Schema.EnumValues {
+		choices = append(choices, anyStringValue(v))
+	}
+	return choices
 }
 
 // enumEquivalentAttribute finds the unique Required string attribute whose
@@ -1023,7 +1163,7 @@ func uidPlaceholder(placeholder string) bool {
 
 // uidAttribute returns the resource's `uid` attribute when it is a primitive
 // string type. Used to fill UID-shaped path placeholders that no attribute
-// matches by name (G19).
+// matches by name.
 func uidAttribute(r ir.ResourceIR) (ir.AttributeIR, bool) {
 	for _, attr := range r.Schema.Attributes {
 		if attr.Name == "uid" && attr.Schema.Type == ir.TypeString && schema.IsPrimitiveSchema(attr.Schema) {
@@ -1122,13 +1262,17 @@ func requestPathStmts(op crudOperationPlan, modelVar string) []ast.Stmt {
 	stmts := make([]ast.Stmt, 0, 1+len(op.subs))
 	stmts = append(stmts, astgen.AssignSingle(astgen.Ident("reqPath"), astgen.Lit(op.template)))
 	for _, sub := range op.subs {
+		var value ast.Expr = astgen.Call(astgen.QualExpr("url", "PathEscape"), pathTransformExpr(pathValueExpr(modelVar, sub), sub.transform))
+		if sub.prefix != "" {
+			value = astgen.Binary(astgen.Lit(sub.prefix), token.ADD, value)
+		}
 		stmts = append(stmts, astgen.AssignStmt(
 			[]ast.Expr{astgen.Ident("reqPath")},
 			[]ast.Expr{astgen.Call(
 				astgen.QualExpr("strings", "ReplaceAll"),
 				astgen.Ident("reqPath"),
 				astgen.Lit("{"+sub.placeholder+"}"),
-				astgen.Call(astgen.QualExpr("url", "PathEscape"), pathTransformExpr(pathValueExpr(modelVar, sub), sub.transform)),
+				value,
 			)},
 			token.ASSIGN,
 		))
@@ -1234,20 +1378,23 @@ func paramValueExpr(modelVar string, p paramSubstitution) ast.Expr {
 	return modelFieldStringExpr(modelVar, p.field, p.primitive)
 }
 
-// gateParamStmts returns stmts as-is when p is required, or wrapped in a single
-// "if !<modelVar>.<field>.IsNull() { ... }" when p is optional. An unset
-// optional parameter is omitted from the request entirely rather than sent as
-// the zero-value empty string, which the API may reject or misinterpret. All
-// typed framework values implement attr.Value, whose IsNull method reports an
-// explicitly unset (null) value; user-supplied optional parameters are either
-// set (known) or null at apply time, so IsNull is the correct gate.
+// gateParamStmts returns stmts as-is when p is required, or wrapped in a check
+// that its model field has a value when p is optional. An unset optional
+// parameter is omitted from the request entirely rather than sent as the
+// zero-value empty string, which the API may reject or misinterpret. Unset is
+// null, or unknown: an Optional+Computed attribute that the practitioner leaves
+// out is unknown when the resource is created. A configuration (config) has no
+// unknown values when a request is sent.
 func gateParamStmts(p paramSubstitution, modelVar string, stmts ...ast.Stmt) []ast.Stmt {
 	if p.required {
 		return stmts
 	}
 	sel := astgen.Selector(astgen.Ident(modelVar), p.field)
-	notNull := astgen.Unary(token.NOT, astgen.Call(astgen.Selector(sel, "IsNull")))
-	return []ast.Stmt{astgen.If(notNull, stmts...)}
+	var known ast.Expr = astgen.Unary(token.NOT, astgen.Call(astgen.Selector(sel, "IsNull")))
+	if modelVar != "config" {
+		known = astgen.Binary(known, token.LAND, astgen.Unary(token.NOT, astgen.Call(astgen.Selector(sel, "IsUnknown"))))
+	}
+	return []ast.Stmt{astgen.If(known, stmts...)}
 }
 
 // scalarValueExpr renders an expression denoting a typed framework scalar
@@ -1301,11 +1448,29 @@ func elementValueExpr(elemVar string, primitive ir.PrimitiveType) ast.Expr {
 // `receiver.Set(name, value)`; a collection parameter (an array query parameter
 // modeled as a List attribute) emits a `for _, elem := range <modelVar>.<field>.
 // Elements() { receiver.Add(name, elemValue) }` so each element is sent as a
-// repeated query value (OpenAPI form style, explode: true → `?name=a&name=b`).
+// repeated query value (OpenAPI form style, explode: true → `?name=a&name=b`),
+// unless its serialization joins the elements into one value (`?name=a,b`).
 // An optional parameter is gated on its model field being non-null via
 // gateParamStmts, so an unset parameter is omitted from the request rather than
 // sent as a zero-value empty string.
 func paramSetStmts(p paramSubstitution, modelVar string, receiver ast.Expr) []ast.Stmt {
+	if p.objectStyle != "" {
+		key := ast.Expr(astgen.Ident("key"))
+		if p.objectStyle == "deepObject" {
+			key = astgen.Binary(astgen.Binary(astgen.Lit(p.name+"["), token.ADD, key), token.ADD, astgen.Lit("]"))
+		}
+		return gateParamStmts(p, modelVar, astgen.RangeStmt(
+			astgen.Ident("key"), astgen.Ident("value"), token.DEFINE,
+			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident(modelVar), p.field), "Elements")),
+			astgen.Block(astgen.If(
+				astgen.Unary(token.NOT, astgen.Call(astgen.Selector(astgen.Ident("value"), "IsNull"))),
+				astgen.ExprStmt(astgen.Call(astgen.Selector(receiver, "Set"), key, elementValueExpr("value", p.primitive))),
+			)),
+		))
+	}
+	if p.collection && p.separator != "" {
+		return []ast.Stmt{joinedParamSetStmt(p, modelVar, receiver)}
+	}
 	if p.collection {
 		fieldSel := astgen.Selector(astgen.Ident(modelVar), p.field)
 		addCall := astgen.Call(
@@ -1328,6 +1493,42 @@ func paramSetStmts(p paramSubstitution, modelVar string, receiver ast.Expr) []as
 		paramValueExpr(modelVar, p),
 	)
 	return gateParamStmts(p, modelVar, astgen.ExprStmt(setCall))
+}
+
+// joinedParamSetStmt emits the statement that serializes an array query
+// parameter as one value, with its elements joined by p.separator:
+//
+//	if elems := <modelVar>.<field>.Elements(); len(elems) > 0 {
+//		joined := ""
+//		for i, elem := range elems {
+//			if i > 0 {
+//				joined += ","
+//			}
+//			joined += elem.(types.String).ValueString()
+//		}
+//		query.Set("ids", joined)
+//	}
+//
+// A null or empty list has no elements, so the parameter is then omitted.
+func joinedParamSetStmt(p paramSubstitution, modelVar string, receiver ast.Expr) ast.Stmt {
+	elems, joined := astgen.Ident("elems"), astgen.Ident("joined")
+	appendTo := func(value ast.Expr) ast.Stmt {
+		return astgen.AssignStmt([]ast.Expr{joined}, []ast.Expr{value}, token.ADD_ASSIGN)
+	}
+	define := func(name, value ast.Expr) ast.Stmt {
+		return astgen.AssignStmt([]ast.Expr{name}, []ast.Expr{value}, token.DEFINE)
+	}
+	stmt := astgen.If(
+		astgen.Binary(astgen.Call(astgen.Ident("len"), elems), token.GTR, astgen.IntLit(0)),
+		define(joined, astgen.Lit("")),
+		astgen.RangeStmt(astgen.Ident("i"), astgen.Ident("elem"), token.DEFINE, elems, astgen.Block(
+			astgen.If(astgen.Binary(astgen.Ident("i"), token.GTR, astgen.IntLit(0)), appendTo(astgen.Lit(p.separator))),
+			appendTo(elementValueExpr("elem", p.primitive)),
+		)),
+		astgen.ExprStmt(astgen.Call(astgen.Selector(receiver, "Set"), astgen.Lit(p.name), joined)),
+	)
+	stmt.Init = define(elems, astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident(modelVar), p.field), "Elements")))
+	return stmt
 }
 
 // sendRequestStmts emits the NewRequest + Do + status-check sequence for a
@@ -1409,7 +1610,7 @@ func sendRequestStmts(op crudOperationPlan, receiver, summary, modelVar string, 
 // newRequestCall returns the <receiver>.client.NewRequest(...) call expression
 // for a wired operation, passing client.WithSchemes(...) as a variadic request
 // option when the operation declares a single security requirement (per-
-// operation AND resolution, REMAINING_GAPS §1), or
+// operation AND resolution), or
 // client.WithSecurityAlternatives(...) when it declares several OR'd
 // requirements. With neither (no security) the request inherits the client's
 // global default. The scheme names are baked as string literals, sorted at
@@ -1441,8 +1642,8 @@ func newRequestCall(receiver string, op crudOperationPlan, bodyArg ast.Expr) *as
 
 // successCondition returns the expression that is true when the response status
 // is one of the operation's declared success codes. When the operation declares
-// no success codes it falls back to the generic 2xx range, preserving the
-// pre-§2 behavior for operations whose spec did not surface response codes.
+// no success codes it falls back to the generic 2xx range, since
+// the spec does not say which codes to expect.
 func successCondition(op crudOperationPlan) ast.Expr {
 	sc := op.successCodes
 	if len(sc) == 0 {
@@ -1504,7 +1705,7 @@ func apiErrorDetailStmts(summary, description string) []ast.Stmt {
 	if description != "" {
 		detail = astgen.Call(
 			astgen.QualExpr("fmt", "Sprintf"),
-			astgen.Lit(description+": %s"),
+			astgen.Lit(strings.ReplaceAll(description, "%", "%%")+": %s"),
 			astgen.Call(astgen.Selector(astgen.Ident("apiErr"), "Error")),
 		)
 	}
@@ -1530,590 +1731,6 @@ func sortedErrorCodes(m map[int]string) []int {
 	}
 	sort.Ints(codes)
 	return codes
-}
-
-// decodeAndApplyStmts emits the statements decoding a JSON response body and
-// applying it to the named model variable.
-func decodeAndApplyStmts(summary, modelVar, envelope, innerPath string) []ast.Stmt {
-	stmts := []ast.Stmt{
-		astgen.DeclStmt(astgen.VarDeclGen(astgen.VarSpec(
-			"data",
-			astgen.MapType(astgen.Ident("string"), astgen.Ident("any")),
-			nil,
-		))),
-		astgen.AssignSingle(astgen.Ident("decoder"), astgen.Call(
-			astgen.QualExpr("json", "NewDecoder"),
-			astgen.Selector(astgen.Ident("httpResp"), "Body"),
-		)),
-		astgen.ExprStmt(astgen.Call(astgen.Selector(astgen.Ident("decoder"), "UseNumber"))),
-		&ast.IfStmt{
-			Init: astgen.AssignSingle(astgen.Ident("err"), astgen.Call(
-				astgen.Selector(astgen.Ident("decoder"), "Decode"),
-				astgen.UnaryPtr(astgen.Ident("data")),
-			)),
-			Cond: astgen.Binary(
-				astgen.NotEqual(astgen.Ident("err"), astgen.Nil()),
-				token.LAND,
-				astgen.NotEqual(astgen.Ident("err"), astgen.QualExpr("io", "EOF")),
-			),
-			Body: astgen.Block(
-				addErrorfStmt(summary, "Could not decode response body: %s", astgen.Ident("err")),
-				astgen.Return(),
-			),
-		},
-	}
-	// A {data: ...} response envelope (E1): the backend flattened the payload
-	// out of the response schema, so unwrap the decoded body by the same key
-	// before applying it to the model. The type assertions are fail-safe — a
-	// response that does not carry the envelope object leaves data untouched and
-	// applyJSONToModel simply finds no matching fields.
-	//
-	// An array-valued envelope is a "get one" list wrapper (e.g. Gigamon
-	// {"Policies": [{...}]}): the payload is the array's first element, so unwrap
-	// that element when it is an object. The transformer unwraps a single-array
-	// response wrapper to the item schema for managed resources
-	// (ManagedResourceSchema), so applying the element's fields keeps the
-	// schema and the response consistent (issue #35).
-	if envelope != "" {
-		stmts = append(stmts, &ast.IfStmt{
-			Init: astgen.Assign(
-				[]ast.Expr{astgen.Ident("v"), astgen.Ident("ok")},
-				[]ast.Expr{astgen.IndexExpr(astgen.Ident("data"), astgen.Lit(envelope))},
-			),
-			Cond: astgen.Ident("ok"),
-			Body: astgen.Block(
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("m"), astgen.Ident("ok")},
-						[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("v"), astgen.MapType(astgen.Ident("string"), astgen.Ident("any")))},
-					),
-					Cond: astgen.Ident("ok"),
-					Body: astgen.Block(
-						astgen.AssignStmt(
-							[]ast.Expr{astgen.Ident("data")},
-							[]ast.Expr{astgen.Ident("m")},
-							token.ASSIGN,
-						),
-					),
-					Else: &ast.IfStmt{
-						Init: astgen.Assign(
-							[]ast.Expr{astgen.Ident("arr"), astgen.Ident("ok")},
-							[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("v"), astgen.ArrayType(nil, astgen.Ident("any")))},
-						),
-						Cond: astgen.Binary(
-							astgen.Ident("ok"),
-							token.LAND,
-							astgen.Binary(astgen.Call(astgen.Ident("len"), astgen.Ident("arr")), token.GTR, astgen.IntLit(0)),
-						),
-						Body: astgen.Block(
-							&ast.IfStmt{
-								Init: astgen.Assign(
-									[]ast.Expr{astgen.Ident("m"), astgen.Ident("ok")},
-									[]ast.Expr{astgen.TypeAssertExpr(astgen.IndexExpr(astgen.Ident("arr"), astgen.IntLit(0)), astgen.MapType(astgen.Ident("string"), astgen.Ident("any")))},
-								),
-								Cond: astgen.Ident("ok"),
-								Body: astgen.Block(
-									astgen.AssignStmt(
-										[]ast.Expr{astgen.Ident("data")},
-										[]ast.Expr{astgen.Ident("m")},
-										token.ASSIGN,
-									),
-								),
-							},
-						),
-					},
-				},
-			),
-		})
-	}
-	// A create/update response may nest the resource under a named property
-	// alongside side-effect objects (e.g. SpaceTraders purchase-ship
-	// {data:{ship:{...},transaction:{...},agent:{...}}} unwraps "data" to
-	// {ship, transaction, agent}). Navigate into the inner property before
-	// applying the body to the model so the resource's fields (and identifier)
-	// resolve. The assertion is fail-safe: a response that does not carry the
-	// nested object leaves data untouched and applyJSONToModel finds no matching
-	// fields, surfacing the same clear "did not contain an identifier" error as
-	// before rather than silently tracking the wrong shape.
-	if innerPath != "" {
-		stmts = append(stmts, &ast.IfStmt{
-			Init: astgen.Assign(
-				[]ast.Expr{astgen.Ident("inner"), astgen.Ident("ok")},
-				[]ast.Expr{astgen.IndexExpr(astgen.Ident("data"), astgen.Lit(innerPath))},
-			),
-			Cond: astgen.Ident("ok"),
-			Body: astgen.Block(
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("im"), astgen.Ident("ok")},
-						[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("inner"), astgen.MapType(astgen.Ident("string"), astgen.Ident("any")))},
-					),
-					Cond: astgen.Ident("ok"),
-					Body: astgen.Block(
-						astgen.AssignStmt(
-							[]ast.Expr{astgen.Ident("data")},
-							[]ast.Expr{astgen.Ident("im")},
-							token.ASSIGN,
-						),
-					),
-				},
-			),
-		})
-	}
-	stmts = append(stmts,
-		astgen.AssignStmt(
-			[]ast.Expr{astgen.Ident("err")},
-			[]ast.Expr{astgen.Call(
-				astgen.Ident("applyJSONToModel"),
-				astgen.UnaryPtr(astgen.Ident(modelVar)),
-				astgen.Ident("data"),
-			)},
-			token.ASSIGN,
-		),
-		errCheckStmt(summary, "Could not map response to state: %s"),
-	)
-	return stmts
-}
-
-// collectionReadSelectable reports whether the resource's identifier can be
-// compared against collection elements: it must be a present scalar attribute
-// (string/int/float/bool), whose formatted value can be compared with the
-// decoded element's wire value.
-func collectionReadSelectable(r ir.ResourceIR) bool {
-	info := resourceIDFieldInfo(r)
-	if !info.found {
-		return false
-	}
-	switch info.primitive {
-	case ir.TypeString, ir.TypeInt, ir.TypeFloat, ir.TypeBool:
-		return true
-	}
-	return false
-}
-
-// decodeAndApplyCollectionReadStmts emits the decode/apply statements for a
-// collection read: a placeholder-free GET whose response (after the envelope
-// unwrap) is an array of every instance. Instead of blindly applying the first
-// element, the body selects the element whose identifier (compared by its
-// formatted value, so json.Number and string both match) equals the state's
-// identifier attribute, and reports the resource removed when no element
-// matches — so a remote deletion is detected instead of silently tracking
-// whichever instance happens to sort first (G39).
-//
-// The identifier comparison uses fmt.Sprint on both sides: the decoder runs
-// with UseNumber, so a numeric wire value is a json.Number whose Sprint
-// matches the formatted model accessor for the same value, and a string wire
-// value prints itself. A null identifier in state (a create response that
-// never populated it) cannot select an element; the body warns and falls
-// back to the first element, preserving the pre-selection behavior rather
-// than dropping the resource from state.
-func decodeAndApplyCollectionReadStmts(r ir.ResourceIR, summary, envelope string) []ast.Stmt {
-	// Decode into data exactly as decodeAndApplyStmts does. The statement
-	// list grows across several appended branches below; the capacity keeps
-	// the decode/error-check block together with them without reallocation.
-	stmts := make([]ast.Stmt, 0, 7)
-	stmts = append(stmts,
-		astgen.DeclStmt(astgen.VarDeclGen(astgen.VarSpec(
-			"data",
-			astgen.MapType(astgen.Ident("string"), astgen.Ident("any")),
-			nil,
-		))),
-		astgen.AssignSingle(astgen.Ident("decoder"), astgen.Call(
-			astgen.QualExpr("json", "NewDecoder"),
-			astgen.Selector(astgen.Ident("httpResp"), "Body"),
-		)),
-		astgen.ExprStmt(astgen.Call(astgen.Selector(astgen.Ident("decoder"), "UseNumber"))),
-		&ast.IfStmt{
-			Init: astgen.AssignSingle(astgen.Ident("err"), astgen.Call(
-				astgen.Selector(astgen.Ident("decoder"), "Decode"),
-				astgen.UnaryPtr(astgen.Ident("data")),
-			)),
-			Cond: astgen.Binary(
-				astgen.NotEqual(astgen.Ident("err"), astgen.Nil()),
-				token.LAND,
-				astgen.NotEqual(astgen.Ident("err"), astgen.QualExpr("io", "EOF")),
-			),
-			Body: astgen.Block(
-				addErrorfStmt(summary, "Could not decode response body: %s", astgen.Ident("err")),
-				astgen.Return(),
-			),
-		},
-		// if v, ok := data[<envelope>]; ok {
-		//     if arr, ok := v.([]any); ok {
-		//         <collectionSelectStmts: select by identifier, fall back to first>
-		//     } else if m, ok := v.(map[string]any); ok { data = m }
-		// }
-		&ast.IfStmt{
-			Init: astgen.Assign(
-				[]ast.Expr{astgen.Ident("v"), astgen.Ident("ok")},
-				[]ast.Expr{astgen.IndexExpr(astgen.Ident("data"), astgen.Lit(envelope))},
-			),
-			Cond: astgen.Ident("ok"),
-			Body: astgen.Block(
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("arr"), astgen.Ident("ok")},
-						[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("v"), astgen.ArrayType(nil, astgen.Ident("any")))},
-					),
-					Cond: astgen.Ident("ok"),
-					Body: astgen.Block(collectionSelectStmts(r, summary, "arr")...),
-					Else: &ast.IfStmt{
-						Init: astgen.Assign(
-							[]ast.Expr{astgen.Ident("m"), astgen.Ident("ok")},
-							[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("v"), astgen.MapType(astgen.Ident("string"), astgen.Ident("any")))},
-						),
-						Cond: astgen.Ident("ok"),
-						Body: astgen.Block(
-							astgen.AssignStmt(
-								[]ast.Expr{astgen.Ident("data")},
-								[]ast.Expr{astgen.Ident("m")},
-								token.ASSIGN,
-							),
-						),
-					},
-				},
-			),
-		},
-		astgen.AssignStmt(
-			[]ast.Expr{astgen.Ident("err")},
-			[]ast.Expr{astgen.Call(
-				astgen.Ident("applyJSONToModel"),
-				astgen.UnaryPtr(astgen.Ident("state")),
-				astgen.Ident("data"),
-			)},
-			token.ASSIGN,
-		),
-		errCheckStmt(summary, "Could not map response to state: %s"))
-	return stmts
-}
-
-// collectionSelectStmts emits the statements that select the collection element
-// whose identifier matches the state's identifier attribute from the array
-// variable arrVar, and assigns it to data. Shared by the direct collection read
-// (the response envelope is the array) and the nested collection read (the
-// array is found by navigating a path into the parent response). The identifier
-// is compared by its formatted value, so json.Number and string both match; a
-// null identifier in state cannot select an element, so the body warns and
-// falls back to the first element, preserving the pre-selection behavior rather
-// than dropping the resource from state (G39).
-func collectionSelectStmts(r ir.ResourceIR, summary, arrVar string) []ast.Stmt {
-	info := resourceIDFieldInfo(r)
-	// want := fmt.Sprint(state.<Field>.Value<String|Int64|Float64|Bool>())
-	accessor := "ValueString"
-	switch info.primitive {
-	case ir.TypeInt:
-		accessor = "ValueInt64"
-	case ir.TypeFloat:
-		accessor = "ValueFloat64"
-	case ir.TypeBool:
-		accessor = "ValueBool"
-	}
-	wantExpr := astgen.AssignSingle(
-		astgen.Ident("want"),
-		astgen.Call(
-			astgen.QualExpr("fmt", "Sprint"),
-			astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("state"), info.field), accessor),
-			),
-		),
-	)
-	// for _, item := range <arrVar> {
-	//     m, ok := item.(map[string]any)
-	//     if !ok { continue }
-	//     if idVal, ok := m[<wire>]; ok && fmt.Sprint(idVal) == want {
-	//         match = m
-	//         break
-	//     }
-	// }
-	// if match == nil { removed = true; return }
-	loop := astgen.RangeStmt(astgen.Ident("_"), astgen.Ident("item"), token.DEFINE, astgen.Ident(arrVar), astgen.Block(
-		&ast.IfStmt{
-			Init: astgen.Assign(
-				[]ast.Expr{astgen.Ident("m"), astgen.Ident("ok")},
-				[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("item"), astgen.MapType(astgen.Ident("string"), astgen.Ident("any")))},
-			),
-			Cond: astgen.Ident("ok"),
-			Body: astgen.Block(
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("idVal"), astgen.Ident("ok")},
-						[]ast.Expr{astgen.IndexExpr(astgen.Ident("m"), astgen.Lit(info.wire))},
-					),
-					Cond: astgen.Binary(
-						astgen.Ident("ok"),
-						token.LAND,
-						astgen.Binary(
-							astgen.Call(
-								astgen.QualExpr("fmt", "Sprint"),
-								astgen.Ident("idVal"),
-							),
-							token.EQL,
-							astgen.Ident("want"),
-						),
-					),
-					Body: astgen.Block(
-						astgen.AssignStmt(
-							[]ast.Expr{astgen.Ident("match")},
-							[]ast.Expr{astgen.Ident("m")},
-							token.ASSIGN,
-						),
-						astgen.Break(),
-					),
-				},
-			),
-			Else: astgen.Block(astgen.Continue()),
-		},
-	))
-	return []ast.Stmt{
-		astgen.DeclStmt(astgen.VarDeclGen(astgen.VarSpec(
-			"match",
-			astgen.MapType(astgen.Ident("string"), astgen.Ident("any")),
-			nil,
-		))),
-		astgen.IfElse(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("state"), info.field), "IsNull")),
-			astgen.Block(addWarningStmt(summary, astgen.Lit(fmt.Sprintf(
-				"The identifier attribute %q is null in state, so the matching collection element cannot be identified. Falling back to the first element; this may track the wrong instance when the collection has more than one.",
-				info.attr,
-			)))),
-			astgen.Block(wantExpr, loop, astgen.If(
-				astgen.Equal(astgen.Ident("match"), astgen.Nil()),
-				astgen.AssignStmt(
-					[]ast.Expr{astgen.Ident("removed")},
-					[]ast.Expr{astgen.Ident("true")},
-					token.ASSIGN,
-				),
-				astgen.Return(),
-			)),
-		),
-		&ast.IfStmt{
-			Cond: astgen.Binary(
-				astgen.Equal(astgen.Ident("match"), astgen.Nil()),
-				token.LAND,
-				astgen.Binary(astgen.Call(astgen.Ident("len"), astgen.Ident(arrVar)), token.GTR, astgen.IntLit(0)),
-			),
-			Body: astgen.Block(
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("m"), astgen.Ident("ok")},
-						[]ast.Expr{astgen.TypeAssertExpr(astgen.IndexExpr(astgen.Ident(arrVar), astgen.IntLit(0)), astgen.MapType(astgen.Ident("string"), astgen.Ident("any")))},
-					),
-					Cond: astgen.Ident("ok"),
-					Body: astgen.Block(
-						astgen.AssignStmt(
-							[]ast.Expr{astgen.Ident("match")},
-							[]ast.Expr{astgen.Ident("m")},
-							token.ASSIGN,
-						),
-					),
-				},
-			),
-		},
-		astgen.If(
-			astgen.NotEqual(astgen.Ident("match"), astgen.Nil()),
-			astgen.AssignStmt(
-				[]ast.Expr{astgen.Ident("data")},
-				[]ast.Expr{astgen.Ident("match")},
-				token.ASSIGN,
-			),
-		),
-	}
-}
-
-// decodeAndApplyNestedCollectionReadStmts emits the decode/apply statements for
-// a child-resource read: a parent GET whose response (after the envelope
-// unwrap) nests the collection under a dot-separated path (e.g. a port filter
-// rule read via GET /portFilters/{portId}, with the rules at
-// "portFilter.rules.passRules"). The body navigates the path, collects the
-// array(s) it names (a final "*" segment searches every array value at that
-// level, sidestepping a collection split across sibling arrays), and selects
-// the element whose identifier matches state — reporting the resource removed
-// when no element matches — exactly as the direct collection read does (G39).
-func decodeAndApplyNestedCollectionReadStmts(r ir.ResourceIR, summary, envelope, collectionPath string) []ast.Stmt {
-	// Decode into data exactly as decodeAndApplyCollectionReadStmts does.
-	stmts := make([]ast.Stmt, 0, 7)
-	stmts = append(stmts,
-		astgen.DeclStmt(astgen.VarDeclGen(astgen.VarSpec(
-			"data",
-			astgen.MapType(astgen.Ident("string"), astgen.Ident("any")),
-			nil,
-		))),
-		astgen.AssignSingle(astgen.Ident("decoder"), astgen.Call(
-			astgen.QualExpr("json", "NewDecoder"),
-			astgen.Selector(astgen.Ident("httpResp"), "Body"),
-		)),
-		astgen.ExprStmt(astgen.Call(astgen.Selector(astgen.Ident("decoder"), "UseNumber"))),
-		&ast.IfStmt{
-			Init: astgen.AssignSingle(astgen.Ident("err"), astgen.Call(
-				astgen.Selector(astgen.Ident("decoder"), "Decode"),
-				astgen.UnaryPtr(astgen.Ident("data")),
-			)),
-			Cond: astgen.Binary(
-				astgen.NotEqual(astgen.Ident("err"), astgen.Nil()),
-				token.LAND,
-				astgen.NotEqual(astgen.Ident("err"), astgen.QualExpr("io", "EOF")),
-			),
-			Body: astgen.Block(
-				addErrorfStmt(summary, "Could not decode response body: %s", astgen.Ident("err")),
-				astgen.Return(),
-			),
-		},
-	)
-	// Unwrap the envelope: the parent object is nested under a single property
-	// (e.g. {"portFilter": {...}}). A response that does not carry the envelope
-	// leaves data untouched and the navigation below finds no array, so the
-	// resource is reported removed rather than tracking the wrong shape.
-	if envelope != "" {
-		stmts = append(stmts, &ast.IfStmt{
-			Init: astgen.Assign(
-				[]ast.Expr{astgen.Ident("v"), astgen.Ident("ok")},
-				[]ast.Expr{astgen.IndexExpr(astgen.Ident("data"), astgen.Lit(envelope))},
-			),
-			Cond: astgen.Ident("ok"),
-			Body: astgen.Block(
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("m"), astgen.Ident("ok")},
-						[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("v"), astgen.MapType(astgen.Ident("string"), astgen.Ident("any")))},
-					),
-					Cond: astgen.Ident("ok"),
-					Body: astgen.Block(
-						astgen.AssignStmt(
-							[]ast.Expr{astgen.Ident("data")},
-							[]ast.Expr{astgen.Ident("m")},
-							token.ASSIGN,
-						),
-					),
-				},
-			),
-		})
-	}
-	// Navigate the collection path into data, collecting the array(s) it names
-	// into arr, then select the element whose identifier matches state.
-	stmts = append(stmts, collectionPathStmts(collectionPath)...)
-	stmts = append(stmts, collectionSelectStmts(r, summary, "arr")...)
-	stmts = append(stmts,
-		astgen.AssignStmt(
-			[]ast.Expr{astgen.Ident("err")},
-			[]ast.Expr{astgen.Call(
-				astgen.Ident("applyJSONToModel"),
-				astgen.UnaryPtr(astgen.Ident("state")),
-				astgen.Ident("data"),
-			)},
-			token.ASSIGN,
-		),
-		errCheckStmt(summary, "Could not map response to state: %s"))
-	return stmts
-}
-
-// collectionPathStmts emits the statements that navigate a read_collection_path
-// into the decoded response (data) and collect the array(s) it names into arr.
-// Each non-final segment must resolve to a map; the final segment is either a
-// concrete array property (arr = that array) or "*" (append every array value
-// at that level, sidestepping a collection split across sibling arrays). A
-// segment that does not resolve leaves arr empty, so the subsequent selection
-// reports the resource removed. The path is validated at override-application
-// time (validCollectionPath), so a wildcard never appears mid-path here.
-func collectionPathStmts(collectionPath string) []ast.Stmt {
-	segs := strings.Split(collectionPath, ".")
-	// Build the navigation innermost-first: the final segment's array
-	// collection wraps in the preceding segments' map assertions, so a missing
-	// or non-object segment short-circuits the whole descent.
-	body := finalCollectionSegmentStmts(segs[len(segs)-1])
-	for i := len(segs) - 2; i >= 0; i-- {
-		seg := segs[i]
-		// The map-assertion block prepends the descent into this segment to the
-		// statements built for the segments below it. The slice is assembled
-		// explicitly because Go rejects mixing a single element with a slice
-		// expansion when the variadic is the first parameter of astgen.Block.
-		inner := make([]ast.Stmt, 0, 1+len(body))
-		inner = append(inner, astgen.AssignStmt(
-			[]ast.Expr{astgen.Ident("data")},
-			[]ast.Expr{astgen.Ident("m")},
-			token.ASSIGN,
-		))
-		inner = append(inner, body...)
-		body = []ast.Stmt{&ast.IfStmt{
-			Init: astgen.Assign(
-				[]ast.Expr{astgen.Ident("v"), astgen.Ident("ok")},
-				[]ast.Expr{astgen.IndexExpr(astgen.Ident("data"), astgen.Lit(seg))},
-			),
-			Cond: astgen.Ident("ok"),
-			Body: astgen.Block(
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("m"), astgen.Ident("ok")},
-						[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("v"), astgen.MapType(astgen.Ident("string"), astgen.Ident("any")))},
-					),
-					Cond: astgen.Ident("ok"),
-					Body: astgen.Block(inner...),
-				},
-			),
-		}}
-	}
-	stmts := make([]ast.Stmt, 0, 1+len(body))
-	stmts = append(stmts, astgen.DeclStmt(astgen.VarDeclGen(astgen.VarSpec(
-		"arr",
-		astgen.ArrayType(nil, astgen.Ident("any")),
-		nil,
-	))))
-	stmts = append(stmts, body...)
-	return stmts
-}
-
-// finalCollectionSegmentStmts emits the innermost navigation statements for the
-// final segment of a read_collection_path. A "*" segment appends every array
-// value of the current map to arr; a concrete segment assigns the named array
-// property to arr. Both are fail-safe: a value that is not an array is skipped
-// and arr stays empty, so the subsequent selection reports the resource removed.
-func finalCollectionSegmentStmts(seg string) []ast.Stmt {
-	if seg == "*" {
-		return []ast.Stmt{&ast.RangeStmt{
-			Key:   astgen.Ident("_"),
-			Value: astgen.Ident("val"),
-			Tok:   token.DEFINE,
-			X:     astgen.Ident("data"),
-			Body: astgen.Block(
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("a"), astgen.Ident("ok")},
-						[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("val"), astgen.ArrayType(nil, astgen.Ident("any")))},
-					),
-					Cond: astgen.Ident("ok"),
-					Body: astgen.Block(
-						astgen.AssignStmt(
-							[]ast.Expr{astgen.Ident("arr")},
-							[]ast.Expr{astgen.Call(astgen.Ident("append"), astgen.Ident("arr"), astgen.Ellipsis(astgen.Ident("a")))},
-							token.ASSIGN,
-						),
-					),
-				},
-			),
-		}}
-	}
-	return []ast.Stmt{&ast.IfStmt{
-		Init: astgen.Assign(
-			[]ast.Expr{astgen.Ident("v"), astgen.Ident("ok")},
-			[]ast.Expr{astgen.IndexExpr(astgen.Ident("data"), astgen.Lit(seg))},
-		),
-		Cond: astgen.Ident("ok"),
-		Body: astgen.Block(
-			&ast.IfStmt{
-				Init: astgen.Assign(
-					[]ast.Expr{astgen.Ident("a"), astgen.Ident("ok")},
-					[]ast.Expr{astgen.TypeAssertExpr(astgen.Ident("v"), astgen.ArrayType(nil, astgen.Ident("any")))},
-				),
-				Cond: astgen.Ident("ok"),
-				Body: astgen.Block(
-					astgen.AssignStmt(
-						[]ast.Expr{astgen.Ident("arr")},
-						[]ast.Expr{astgen.Ident("a")},
-						token.ASSIGN,
-					),
-				),
-			},
-		),
-	}}
 }
 
 // stateSetStmt emits resp.Diagnostics.Append(resp.State.Set(ctx, &model)...).
@@ -2170,6 +1787,18 @@ func identitySetStmts(r ir.ResourceIR, summary, modelVar string) []ast.Stmt {
 	return stmts
 }
 
+// IsFixedIdentity reports whether an identity attribute stands for a path
+// parameter that has the same value in every request of the resource, such as
+// an API version. It does not tell objects apart, and no attribute of the
+// resource has the value.
+func IsFixedIdentity(r ir.ResourceIR, idAttr ir.AttributeIR) bool {
+	if idAttr.PathPlaceholder == "" || identityModelField(r, idAttr) != "" {
+		return false
+	}
+	_, fixed := staticPathValue(r.CRUDMapping.Read.PathParams, idAttr.PathPlaceholder)
+	return fixed
+}
+
 // identityModelField returns the Go model field name carrying the value for an
 // identity attribute, matched by wire name (the JSON property name the identity
 // was derived from) and falling back to the sanitized attribute name. Returns
@@ -2189,6 +1818,13 @@ func identityModelField(r ir.ResourceIR, idAttr ir.AttributeIR) string {
 			}
 		}
 		return ""
+	}
+	if idAttr.PathPlaceholder != "" {
+		// The resource's attribute for a parent path parameter can have
+		// another name, when its own ID has that one.
+		if sub, ok := placeholderAttributeSubstitution(r.Schema.Attributes, idAttr.PathPlaceholder); ok {
+			return sub.field
+		}
 	}
 	if field := match(idAttr.WireName); field != "" {
 		return field
@@ -2224,7 +1860,8 @@ func identityPathParamField(r ir.ResourceIR, idAttr ir.AttributeIR) string {
 			if candidate == "" {
 				continue
 			}
-			sub, ok := resolvePathSubstitution(r, candidate, false, op.PathParams, nil)
+			// A parent's path parameter is never the resource's own ID.
+			sub, ok := resolvePathSubstitution(r, candidate, idAttr.PathPlaceholder != "", op.PathParams, op.PathBindings)
 			if ok && sub.field != "" {
 				return sub.field
 			}
@@ -2250,17 +1887,16 @@ func requestBodyStmts(op crudOperationPlan, summary, modelVar string, bodyOmitKe
 	case bodyXML:
 		return xmlBodyStmts(op, summary, modelVar, bodyOmitKeys)
 	default: // bodyJSON
-		return jsonBodyStmts(summary, modelVar, bodyOmitKeys)
+		return jsonBodyStmts(op, summary, modelVar, bodyOmitKeys)
 	}
 }
 
 // jsonBodyStmts builds a JSON request body from the model: modelToJSONMap
 // converts the typed model to a map, json.Marshal encodes it, and bytes.NewReader
-// wraps the encoded payload as the request body reader. bodyOmitKeys names JSON
-// keys deleted from the map before marshaling — attributes that live in the
-// model only to fill path/query parameters (e.g. a child resource's folded path
-// parameters) and must not be sent to the API as body properties.
-func jsonBodyStmts(summary, modelVar string, bodyOmitKeys []string) ([]ast.Stmt, ast.Expr) {
+// wraps the encoded payload as the request body reader. bodyOmitKeys names
+// top-level keys to delete from the map before marshaling; a resource's
+// operation lists what its body must not have in bodyOmit instead.
+func jsonBodyStmts(op crudOperationPlan, summary, modelVar string, bodyOmitKeys []string) ([]ast.Stmt, ast.Expr) {
 	stmts := make([]ast.Stmt, 0, len(bodyOmitKeys)+4)
 	stmts = append(stmts,
 		astgen.Assign(
@@ -2272,6 +1908,8 @@ func jsonBodyStmts(summary, modelVar string, bodyOmitKeys []string) ([]ast.Stmt,
 	for _, key := range bodyOmitKeys {
 		stmts = append(stmts, astgen.ExprStmt(astgen.Call(astgen.Ident("delete"), astgen.Ident("body"), astgen.Lit(key))))
 	}
+	stmts = append(stmts, omitFromBodyStmt(op.bodyOmit)...)
+	stmts = append(stmts, bodyConstantStmts(op)...)
 	stmts = append(stmts,
 		astgen.Assign(
 			[]ast.Expr{astgen.Ident("payload"), astgen.Ident("err")},
@@ -2283,25 +1921,18 @@ func jsonBodyStmts(summary, modelVar string, bodyOmitKeys []string) ([]ast.Stmt,
 	return stmts, body
 }
 
-// pathParamBodyOmitKeys returns the wire names of attributes folded into the
-// schema from path parameters (child resources), sorted for deterministic
-// output. modelToJSONMap encodes the whole model, so a child resource's create/
-// update body would otherwise leak the URL path parameters (e.g. portId,
-// ruleType) as body properties the API never declared.
-func pathParamBodyOmitKeys(r ir.ResourceIR) []string {
-	keys := make([]string, 0, 2)
-	for _, attr := range r.Schema.Attributes {
-		if !attr.PathParam {
-			continue
-		}
-		key := attr.WireName
-		if key == "" {
-			key = attr.Name
-		}
-		keys = append(keys, key)
+// bodyConstantStmts sets the properties that the body has whatever the model
+// says (OperationMappingIR.BodyConstants).
+func bodyConstantStmts(op crudOperationPlan) []ast.Stmt {
+	stmts := make([]ast.Stmt, 0, len(op.bodyConstants))
+	for _, name := range slices.Sorted(maps.Keys(op.bodyConstants)) {
+		stmts = append(stmts, astgen.AssignStmt(
+			[]ast.Expr{&ast.IndexExpr{X: astgen.Ident("body"), Index: astgen.Lit(name)}},
+			[]ast.Expr{astgen.Lit(op.bodyConstants[name])},
+			token.ASSIGN,
+		))
 	}
-	sort.Strings(keys)
-	return keys
+	return stmts
 }
 
 // formBodyStmts builds an application/x-www-form-urlencoded request body from
@@ -2333,14 +1964,13 @@ func formBodyStmts(op crudOperationPlan, modelVar string) ([]ast.Stmt, ast.Expr)
 
 // multipartBodyStmts builds a multipart/form-data request body from the
 // operation's formData parameters via mime/multipart.NewWriter. Each
-// non-binary parameter is written as a text field (formWriter.WriteField); each
-// binary parameter (OpenAPI format: binary) is written as a file part: the model
-// field holds the upload path, which is os.Open'd, copied into a
-// formWriter.CreateFormFile part, and closed. The writer is left in scope as the
-// `formWriter` variable so sendRequestStmts can set the Content-Type to
+// non-binary parameter is written as a text field (formWriter.WriteField); for
+// a binary one (OpenAPI format: binary), the model field holds the path of the
+// file that addUpload adds. The writer is left in scope as the `formWriter`
+// variable so sendRequestStmts can set the Content-Type to
 // writer.FormDataContentType() (the boundary is generated at runtime). The body
-// reader is &buf (*bytes.Buffer implements io.Reader). Errors at every step are
-// surfaced as diagnostics and return the method (A2).
+// reader is &buf (*bytes.Buffer implements io.Reader). Errors are surfaced as
+// diagnostics and return the method.
 func multipartBodyStmts(op crudOperationPlan, summary, modelVar string) ([]ast.Stmt, ast.Expr) {
 	stmts := make([]ast.Stmt, 0, 3+5*len(op.formDataParams))
 	// Declare the multipart body buffer and a writer over it. The writer stays
@@ -2361,51 +1991,11 @@ func multipartBodyStmts(op crudOperationPlan, summary, modelVar string) ([]ast.S
 	for _, p := range op.formDataParams {
 		var inner []ast.Stmt
 		if p.binary {
-			// Binary parameter: the model field holds the upload path. Open it,
-			// create a file part named after the field using the path's base name
-			// as the filename (so the request does not leak the full local path),
-			// copy the file into the part, then close the file. Each step is
-			// error-checked and returns on failure.
-			inner = append(inner,
-				astgen.Assign(
-					[]ast.Expr{astgen.Ident("file"), astgen.Ident("err")},
-					[]ast.Expr{astgen.Call(astgen.QualExpr("os", "Open"), paramValueExpr(modelVar, p))},
-				),
-				errCheckStmt(summary, "Could not open upload file: %s"),
-				astgen.Assign(
-					[]ast.Expr{astgen.Ident("part"), astgen.Ident("err")},
-					[]ast.Expr{astgen.Call(
-						astgen.Selector(astgen.Ident("formWriter"), "CreateFormFile"),
-						astgen.Lit(p.name),
-						astgen.Call(astgen.QualExpr("filepath", "Base"),
-							astgen.Call(astgen.Selector(astgen.Ident("file"), "Name")),
-						),
-					)},
-				),
-				errCheckStmt(summary, "Could not create upload field: %s"),
-				&ast.IfStmt{
-					Init: astgen.Assign(
-						[]ast.Expr{astgen.Ident("_"), astgen.Ident("err")},
-						[]ast.Expr{astgen.Call(astgen.QualExpr("io", "Copy"), astgen.Ident("part"), astgen.Ident("file"))},
-					),
-					Cond: astgen.NotEqual(astgen.Ident("err"), astgen.Nil()),
-					Body: astgen.Block(
-						addErrorfStmt(summary, "Could not write upload file: %s", astgen.Ident("err")),
-						astgen.Return(),
-					),
-				},
-				&ast.IfStmt{
-					Init: astgen.AssignSingle(
-						astgen.Ident("err"),
-						astgen.Call(astgen.Selector(astgen.Ident("file"), "Close")),
-					),
-					Cond: astgen.NotEqual(astgen.Ident("err"), astgen.Nil()),
-					Body: astgen.Block(
-						addErrorfStmt(summary, "Could not close upload file: %s", astgen.Ident("err")),
-						astgen.Return(),
-					),
-				},
-			)
+			// The model field has the path of the file.
+			inner = append(inner, returnOnErrStmt(
+				astgen.Call(astgen.Ident("addUpload"), astgen.Ident("formWriter"), astgen.Lit(p.name), paramValueExpr(modelVar, p)),
+				summary, "Could not add the file to the request: %s", false,
+			))
 		} else {
 			// Non-binary parameter: write it as a text field.
 			inner = append(inner, astgen.ExprStmt(astgen.Call(
@@ -2441,8 +2031,7 @@ func multipartBodyStmts(op crudOperationPlan, summary, modelVar string) ([]ast.S
 // model is converted to a JSON-ready map (modelToJSONMap, reused so the same
 // field-name/null-omission rules apply), then mapToXML encodes it wrapped in the
 // resource's XML root element with deterministic sorted child order. The
-// encoded payload is wrapped with bytes.NewReader as the request body reader
-// (A2).
+// encoded payload is wrapped with bytes.NewReader as the request body reader.
 func xmlBodyStmts(op crudOperationPlan, summary, modelVar string, bodyOmitKeys []string) ([]ast.Stmt, ast.Expr) {
 	stmts := make([]ast.Stmt, 0, len(bodyOmitKeys)+4)
 	stmts = append(stmts,
@@ -2455,6 +2044,8 @@ func xmlBodyStmts(op crudOperationPlan, summary, modelVar string, bodyOmitKeys [
 	for _, key := range bodyOmitKeys {
 		stmts = append(stmts, astgen.ExprStmt(astgen.Call(astgen.Ident("delete"), astgen.Ident("body"), astgen.Lit(key))))
 	}
+	stmts = append(stmts, omitFromBodyStmt(op.bodyOmit)...)
+	stmts = append(stmts, bodyConstantStmts(op)...)
 	stmts = append(stmts,
 		astgen.Assign(
 			[]ast.Expr{astgen.Ident("payload"), astgen.Ident("err")},
@@ -2466,25 +2057,11 @@ func xmlBodyStmts(op crudOperationPlan, summary, modelVar string, bodyOmitKeys [
 	return stmts, body
 }
 
-// goDurationAST renders a time.Duration as a Go source expression for astgen
-// emission, reusing goDurationExpr (client.go) as the single source of truth
-// for the rendered form so the client and resource files cannot drift. The
-// expressions goDurationExpr produces are always valid Go, so ParseExpr cannot
-// fail; a failure would be a programming error and is surfaced loudly (and
-// caught by renderEntitySafely) rather than silently emitting a wrong duration.
-func goDurationAST(d time.Duration) ast.Expr {
-	expr, err := parser.ParseExpr(goDurationExpr(d))
-	if err != nil {
-		panic(fmt.Sprintf("goDurationExpr(%v) produced unparseable Go: %v", d, err))
-	}
-	return expr
-}
-
 // resourceTimeoutWiringNeedsTime reports whether any wired CRUD method will
-// reference the time package through a timeout default (goDurationExpr renders
+// reference the time package through a timeout default (durationExpr renders
 // configured durations as "N * time.Minute" etc.). The timeouts schema block
 // and model field are emitted for any resource with configured timeouts, but
-// the time import is only needed when a wired body actually wires one (M-14).
+// the time import is only needed when a wired body actually wires one.
 func resourceTimeoutWiringNeedsTime(r ir.ResourceIR, wiring resourceWiringPlan) bool {
 	if !wiring.wired || r.Timeouts == nil {
 		return false
@@ -2499,15 +2076,17 @@ func resourceTimeoutWiringNeedsTime(r ir.ResourceIR, wiring resourceWiringPlan) 
 // it reads the configured timeout in seconds from the model's timeouts block
 // (falling back to the generator.yaml default) and bounds the remaining HTTP
 // exchange with context.WithTimeout. Emitted only for wired operations with a
-// configured timeout (M-14). modelVar is the plan or state variable whose
+// configured timeout. modelVar is the plan or state variable whose
 // Timeouts pointer carries the block value; op is the model struct field
-// (Create/Read/Update/Delete).
-func resourceTimeoutWiringStmts(modelVar, op string, defaultTimeout time.Duration) []ast.Stmt {
+// (Create/Read/Update/Delete). Without a block, the default always applies.
+func resourceTimeoutWiringStmts(r ir.ResourceIR, modelVar, op string, defaultTimeout time.Duration) []ast.Stmt {
 	block := astgen.Selector(astgen.Ident(modelVar), "Timeouts")
 	field := astgen.Selector(block, op)
-	return []ast.Stmt{
-		astgen.AssignSingle(astgen.Ident("timeout"), goDurationAST(defaultTimeout)),
-		astgen.If(
+	stmts := []ast.Stmt{
+		astgen.AssignSingle(astgen.Ident("timeout"), durationExpr(defaultTimeout)),
+	}
+	if r.HasTimeoutsBlock() {
+		stmts = append(stmts, astgen.If(
 			astgen.Binary(
 				astgen.Binary(
 					astgen.NotEqual(block, astgen.Nil()),
@@ -2526,7 +2105,9 @@ func resourceTimeoutWiringStmts(modelVar, op string, defaultTimeout time.Duratio
 				)},
 				token.ASSIGN,
 			),
-		),
+		))
+	}
+	return append(stmts,
 		astgen.Assign(
 			[]ast.Expr{astgen.Ident("ctx"), astgen.Ident("cancel")},
 			[]ast.Expr{astgen.Call(
@@ -2536,426 +2117,6 @@ func resourceTimeoutWiringStmts(modelVar, op string, defaultTimeout time.Duratio
 			)},
 		),
 		astgen.Defer(astgen.Call(astgen.Ident("cancel"))),
-	}
-}
-
-// wiredCreateBody returns the framework Create body: it reads the plan, then
-// delegates the HTTP exchange to createRemote (which writes diagnostics to the
-// same resp), and finally populates the resource identity and stores state.
-// The HTTP logic lives in a separate method so it is unit-testable without
-// constructing a tfsdk.Plan, whose Schema is built from an internal
-// fwschema type that generated code cannot instantiate.
-func wiredCreateBody(r ir.ResourceIR, modelName string) []ast.Stmt {
-	summary := fmt.Sprintf("Error creating %s", resourceTypeName(r))
-	stmts := make([]ast.Stmt, 0, 12)
-	stmts = append(stmts,
-		astgen.VarDecl("plan", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "Plan"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("plan")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	)
-	// A configured create timeout bounds the HTTP exchange (M-14).
-	if r.Timeouts != nil && r.Timeouts.Create != nil {
-		stmts = append(stmts, resourceTimeoutWiringStmts("plan", "Create", *r.Timeouts.Create)...)
-	}
-	wiring := planResourceWiring(r)
-	stmts = append(stmts,
-		remoteCallStmt(wiring.create, "createRemote", "plan", nil),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	)
-	stmts = append(stmts, identitySetStmts(r, summary, "plan")...)
-	stmts = append(stmts, stateSetStmt("plan"))
-	if wiring.create.captureETag {
-		stmts = append(stmts, privateETagWriteStmts()...)
-	}
-	return stmts
-}
-
-// wiredCreateHelperBody returns the body of createRemote: the client guard,
-// request body, request path, HTTP exchange, response decode, and identifier
-// fallback. It writes diagnostics to resp.Diagnostics and mutates *plan, so the
-// framework Create method can call it and then set state/identity on success.
-func wiredCreateHelperBody(r ir.ResourceIR, plan resourceWiringPlan) []ast.Stmt {
-	summary := fmt.Sprintf("Error creating %s", resourceTypeName(r))
-	var bodyStmts []ast.Stmt
-	var bodyExpr ast.Expr
-	if plan.create.hasBody {
-		bodyStmts, bodyExpr = requestBodyStmts(plan.create, summary, "plan", pathParamBodyOmitKeys(r))
-	}
-	stmts := make([]ast.Stmt, 0, 16)
-	stmts = append(stmts, clientGuardStmt("r"))
-	stmts = append(stmts, bodyStmts...)
-	stmts = append(stmts, requestPathStmts(plan.create, "plan")...)
-	stmts = append(stmts, sendRequestStmts(plan.create, "r", summary, "plan", bodyExpr, nil)...)
-	stmts = append(stmts, decodeAndApplyStmts(summary, "plan", plan.create.responseEnvelope, plan.create.responseInnerPath)...)
-	stmts = append(stmts, createIDFallbackStmts(r, "plan", summary)...)
-	stmts = append(stmts, etagCaptureStmts(plan.create, "plan", plan.etagBodyField)...)
-	if plan.create.captureETag {
-		stmts = append(stmts, astgen.Return())
-	}
-	return stmts
-}
-
-// wiredCreateHelperDecl emits the createRemote method declaration wired to the
-// generated API client. Emitted only for wired resources, alongside Create.
-func wiredCreateHelperDecl(r ir.ResourceIR, plan resourceWiringPlan, modelName, structName string) *ast.FuncDecl {
-	return astgen.MethodDecl(
-		"createRemote", "r", astgen.StarExpr(astgen.Ident(structName)),
-		remoteHelperParams(plan.create, "plan", astgen.StarExpr(astgen.Ident(modelName)), astgen.StarExpr(astgen.QualExpr("resource", "CreateResponse"))),
-		remoteHelperResults(plan.create),
-		astgen.Block(wiredCreateHelperBody(r, plan)...),
-	)
-}
-
-// createIDFallbackStmts emits the identifier-resolution fallback for a wired
-// Create: after the response body is applied to the model, if the identifier is
-// still unset it falls back to the response's Location header (for string
-// identifiers), and surfaces a clear error diagnostic when neither the body nor a
-// Location header supplied one. This addresses APIs that return 201 with an
-// empty body or expose the new identifier only via Location. It returns nil
-// when the resource has no recognizable identifier attribute.
-func createIDFallbackStmts(r ir.ResourceIR, modelVar, summary string) []ast.Stmt {
-	info := resourceIDFieldInfo(r)
-	if !info.found {
-		return nil
-	}
-	idSel := astgen.Selector(astgen.Ident(modelVar), info.field)
-	unset := astgen.Binary(
-		astgen.Call(astgen.Selector(idSel, "IsNull")),
-		token.LOR,
-		astgen.Call(astgen.Selector(idSel, "IsUnknown")),
-	)
-
-	if info.primitive == ir.TypeString {
-		locAssign := astgen.AssignSingle(astgen.Ident("loc"), astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("httpResp"), "Header"), "Get"),
-			astgen.Lit("Location"),
-		))
-		// The Location header is an absolute URL or absolute path per RFC 7231,
-		// not a bare ID; extract the trailing path segment as the identifier
-		// (M-8). A bare ID with no "/" is left unchanged.
-		trimLoc := astgen.AssignStmt(
-			[]ast.Expr{astgen.Ident("loc")},
-			[]ast.Expr{astgen.Call(astgen.QualExpr("strings", "TrimRight"), astgen.Ident("loc"), astgen.Lit("/"))},
-			token.ASSIGN,
-		)
-		lastSlash := astgen.AssignSingle(astgen.Ident("i"), astgen.Call(
-			astgen.QualExpr("strings", "LastIndex"), astgen.Ident("loc"), astgen.Lit("/"),
-		))
-		extractID := astgen.If(
-			astgen.Binary(astgen.Ident("i"), token.GEQ, astgen.IntLit(0)),
-			astgen.AssignStmt(
-				[]ast.Expr{astgen.Ident("loc")},
-				[]ast.Expr{astgen.SliceExpr(astgen.Ident("loc"), astgen.Binary(astgen.Ident("i"), token.ADD, astgen.IntLit(1)), nil)},
-				token.ASSIGN,
-			),
-		)
-		setFromLoc := astgen.Block(trimLoc, lastSlash, extractID, astgen.AssignStmt(
-			[]ast.Expr{idSel},
-			[]ast.Expr{astgen.Call(astgen.QualExpr("types", "StringValue"), astgen.Ident("loc"))},
-			token.ASSIGN,
-		))
-		errBlock := astgen.Block(
-			addErrorStmt(summary, astgen.Lit("The create response did not contain an identifier and no Location header was returned, so the resource cannot be tracked in state.")),
-			astgen.Return(),
-		)
-		locIf := astgen.IfElse(astgen.NotEqual(astgen.Ident("loc"), astgen.Lit("")), setFromLoc, errBlock)
-		return []ast.Stmt{astgen.If(unset, locAssign, locIf)}
-	}
-
-	// A non-string identifier cannot be derived from a Location header URL, so
-	// surface a clear error when the response body did not supply one.
-	return []ast.Stmt{astgen.If(unset,
-		addErrorStmt(summary, astgen.Lit("The create response did not contain an identifier for this resource.")),
-		astgen.Return(),
-	)}
-}
-
-// wiredReadBody returns the framework Read body: it reads the state, delegates
-// the HTTP exchange to readRemote (which reports whether the remote resource is
-// gone so the framework can drop it from state), and on success renews the
-// identity and stores state. The removed path renews the identity too before
-// removing state, so the framework never sees a no-error Read that leaves an
-// identity-carrying resource's identity fully null.
-func wiredReadBody(r ir.ResourceIR, modelName string) []ast.Stmt {
-	summary := fmt.Sprintf("Error reading %s", resourceTypeName(r))
-	stmts := make([]ast.Stmt, 0, 12)
-	stmts = append(stmts,
-		astgen.VarDecl("state", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "State"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("state")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	)
-	// A configured read timeout bounds the HTTP exchange (M-14).
-	if r.Timeouts != nil && r.Timeouts.Read != nil {
-		stmts = append(stmts, resourceTimeoutWiringStmts("state", "Read", *r.Timeouts.Read)...)
-	}
-	// A 404 means the remote resource is gone, so the framework removes it from
-	// state rather than treating "gone" as an error. The identity must still be
-	// populated before returning: the framework rejects a fully-null identity
-	// after a no-error Read of an identity-carrying resource ("Missing Resource
-	// Identity After Read") with no removed-state exemption, which would turn a
-	// routine "object was deleted out-of-band" refresh — and, worse, an import
-	// of a non-existent object, which should surface as Terraform core's
-	// "Cannot import non-existent remote object" — into an opaque provider bug
-	// report. identitySetStmts is a no-op for resources without identity.
-	// A resource tracking ETags also receives the read's ETag, so the removed
-	// flag is captured into a variable; otherwise the call is the condition.
-	wiring := planResourceWiring(r)
-	removedCond := ast.Expr(astgen.Call(astgen.Selector(astgen.Ident("r"), "readRemote"), remoteHelperArgs(wiring.read, "state")...))
-	if wiring.read.captureETag {
-		stmts = append(stmts, remoteCallStmt(wiring.read, "readRemote", "state", []string{"removed"}))
-		removedCond = astgen.Ident("removed")
-	}
-	stmts = append(stmts,
-		astgen.If(
-			removedCond,
-			astgen.Block(append(identitySetStmts(r, summary, "state"),
-				astgen.ExprStmt(astgen.Call(
-					astgen.Selector(astgen.Selector(astgen.Ident("resp"), "State"), "RemoveResource"),
-					astgen.Ident("ctx"),
-				)),
-				astgen.Return(),
-			)...),
-		),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	)
-	stmts = append(stmts, identitySetStmts(r, summary, "state")...)
-	stmts = append(stmts, stateSetStmt("state"))
-	if wiring.read.captureETag {
-		stmts = append(stmts, privateETagWriteStmts()...)
-	}
-	return stmts
-}
-
-// wiredReadHelperBody returns the body of readRemote: the client guard, request
-// path, and HTTP exchange. A 404 sets the named return removed=true (signaling
-// the framework to drop the resource); any other non-success writes a
-// diagnostic. On success the response is decoded into *state.
-func wiredReadHelperBody(r ir.ResourceIR, plan resourceWiringPlan) []ast.Stmt {
-	summary := fmt.Sprintf("Error reading %s", resourceTypeName(r))
-	stmts := make([]ast.Stmt, 0, 12)
-	stmts = append(stmts, clientGuardStmt("r"))
-	stmts = append(stmts, requestPathStmts(plan.read, "state")...)
-	stmts = append(stmts, sendRequestStmts(plan.read, "r", summary, "state", nil, []ast.Stmt{
-		astgen.AssignStmt(
-			[]ast.Expr{astgen.Ident("removed")},
-			[]ast.Expr{astgen.Ident("true")},
-			token.ASSIGN,
-		),
-		astgen.Return(),
-	})...)
-	// A child-resource read targets a parent GET whose response nests the
-	// collection under a dot-separated path: navigate the path, collect the
-	// array(s) it names, and select the element whose identifier matches state
-	// (G39). A placeholder-free collection GET returns every instance and selects
-	// the same way. An instance read keeps the envelope unwrap (whose array
-	// branch applies the single wrapped element). Selection needs a scalar
-	// identifier attribute; anything else keeps the first-element unwrap.
-	switch {
-	case plan.read.nestedCollectionPath != "" && collectionReadSelectable(r):
-		stmts = append(stmts, decodeAndApplyNestedCollectionReadStmts(r, summary, plan.read.responseEnvelope, plan.read.nestedCollectionPath)...)
-	case plan.read.responseIsCollection && plan.read.responseEnvelope != "" && collectionReadSelectable(r):
-		stmts = append(stmts, decodeAndApplyCollectionReadStmts(r, summary, plan.read.responseEnvelope)...)
-	default:
-		stmts = append(stmts, decodeAndApplyStmts(summary, "state", plan.read.responseEnvelope, "")...)
-	}
-	stmts = append(stmts, etagCaptureStmts(plan.read, "state", plan.etagBodyField)...)
-	// Naked return yields removed=false on the happy path (the 404 branch above
-	// sets removed=true and returns early). Required because readRemote declares
-	// a named bool result.
-	stmts = append(stmts, astgen.Return())
-	return stmts
-}
-
-// wiredReadHelperDecl emits the readRemote method declaration wired to the
-// generated API client. Emitted only for wired resources, alongside Read.
-func wiredReadHelperDecl(r ir.ResourceIR, plan resourceWiringPlan, modelName, structName string) *ast.FuncDecl {
-	return astgen.MethodDecl(
-		"readRemote", "r", astgen.StarExpr(astgen.Ident(structName)),
-		remoteHelperParams(plan.read, "state", astgen.StarExpr(astgen.Ident(modelName)), astgen.StarExpr(astgen.QualExpr("resource", "ReadResponse"))),
-		remoteHelperResults(plan.read, astgen.Field("removed", astgen.Ident("bool"), "")),
-		astgen.Block(wiredReadHelperBody(r, plan)...),
-	)
-}
-
-// wiredUpdateBody returns the framework Update body: it reads the plan and
-// prior state, carries over the identifier and computed values the plan leaves
-// unknown, then delegates the HTTP exchange to updateRemote, and on success
-// renews the identity and stores state.
-func wiredUpdateBody(r ir.ResourceIR, modelName string) []ast.Stmt {
-	summary := fmt.Sprintf("Error updating %s", resourceTypeName(r))
-	stmts := []ast.Stmt{
-		astgen.VarDecl("plan", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "Plan"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("plan")),
-			)),
-		)),
-		astgen.VarDecl("state", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "State"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("state")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	}
-	// A configured update timeout bounds the HTTP exchange (M-14).
-	if r.Timeouts != nil && r.Timeouts.Update != nil {
-		stmts = append(stmts, resourceTimeoutWiringStmts("plan", "Update", *r.Timeouts.Update)...)
-	}
-	if preserve := updateIDPreservation(r); preserve != nil {
-		stmts = append(stmts, preserve)
-	}
-	// Preserve computed state values (e.g. an optimistic-concurrency version)
-	// that the plan leaves unknown so the Update request body carries them (G20),
-	// then delegate the HTTP exchange to updateRemote and on success store state.
-	wiring := planResourceWiring(r)
-	stmts = append(stmts, astgen.ExprStmt(astgen.Call(
-		astgen.Ident("preserveStateIntoPlan"),
-		astgen.UnaryPtr(astgen.Ident("plan")),
-		astgen.UnaryPtr(astgen.Ident("state")),
-	)))
-	if wiring.updateOp.ifMatchParam {
-		stmts = append(stmts, privateETagReadStmts()...)
-	}
-	stmts = append(stmts,
-		remoteCallStmt(wiring.updateOp, "updateRemote", "plan", nil),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	)
-	stmts = append(stmts, identitySetStmts(r, summary, "plan")...)
-	stmts = append(stmts, stateSetStmt("plan"))
-	if wiring.updateOp.captureETag {
-		stmts = append(stmts, privateETagWriteStmts()...)
-	}
-	return stmts
-}
-
-// wiredUpdateHelperBody returns the body of updateRemote: the client guard,
-// request body, request path, HTTP exchange, and response decode. It writes
-// diagnostics to resp.Diagnostics and mutates *plan, so the framework Update
-// method can call it and then set state/identity on success.
-func wiredUpdateHelperBody(r ir.ResourceIR, plan resourceWiringPlan) []ast.Stmt {
-	summary := fmt.Sprintf("Error updating %s", resourceTypeName(r))
-	var bodyStmts []ast.Stmt
-	var bodyExpr ast.Expr
-	if plan.updateOp.hasBody {
-		bodyStmts, bodyExpr = requestBodyStmts(plan.updateOp, summary, "plan", pathParamBodyOmitKeys(r))
-	}
-	stmts := make([]ast.Stmt, 0, 16)
-	stmts = append(stmts, clientGuardStmt("r"))
-	stmts = append(stmts, bodyStmts...)
-	stmts = append(stmts, requestPathStmts(plan.updateOp, "plan")...)
-	stmts = append(stmts, sendRequestStmts(plan.updateOp, "r", summary, "plan", bodyExpr, nil)...)
-	stmts = append(stmts, decodeAndApplyStmts(summary, "plan", plan.updateOp.responseEnvelope, plan.updateOp.responseInnerPath)...)
-	stmts = append(stmts, etagCaptureStmts(plan.updateOp, "plan", plan.etagBodyField)...)
-	if plan.updateOp.captureETag {
-		stmts = append(stmts, astgen.Return())
-	}
-	return stmts
-}
-
-// wiredUpdateHelperDecl emits the updateRemote method declaration wired to the
-// generated API client. Emitted only for wired resources with an update op.
-func wiredUpdateHelperDecl(r ir.ResourceIR, plan resourceWiringPlan, modelName, structName string) *ast.FuncDecl {
-	return astgen.MethodDecl(
-		"updateRemote", "r", astgen.StarExpr(astgen.Ident(structName)),
-		remoteHelperParams(plan.updateOp, "plan", astgen.StarExpr(astgen.Ident(modelName)), astgen.StarExpr(astgen.QualExpr("resource", "UpdateResponse"))),
-		remoteHelperResults(plan.updateOp),
-		astgen.Block(wiredUpdateHelperBody(r, plan)...),
-	)
-}
-
-// wiredDeleteBody returns the framework Delete body: it reads the state, then
-// delegates the HTTP exchange to deleteRemote (which treats a 404 as already
-// deleted and reports other errors via diagnostics).
-func wiredDeleteBody(r ir.ResourceIR, modelName string) []ast.Stmt {
-	stmts := make([]ast.Stmt, 0, 8)
-	stmts = append(stmts,
-		astgen.VarDecl("state", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "State"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("state")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	)
-	// A configured delete timeout bounds the HTTP exchange (M-14).
-	if r.Timeouts != nil && r.Timeouts.Delete != nil {
-		stmts = append(stmts, resourceTimeoutWiringStmts("state", "Delete", *r.Timeouts.Delete)...)
-	}
-	wiring := planResourceWiring(r)
-	if wiring.delete.ifMatchParam {
-		stmts = append(stmts, privateETagReadStmts()...)
-	}
-	stmts = append(stmts, remoteCallStmt(wiring.delete, "deleteRemote", "state", nil))
-	return stmts
-}
-
-// wiredDeleteHelperBody returns the body of deleteRemote: the client guard,
-// request path, and HTTP exchange. A 404 returns silently (the resource is
-// already gone); any other non-success writes a diagnostic.
-func wiredDeleteHelperBody(r ir.ResourceIR, plan resourceWiringPlan) []ast.Stmt {
-	summary := fmt.Sprintf("Error deleting %s", resourceTypeName(r))
-	stmts := make([]ast.Stmt, 0, 8)
-	stmts = append(stmts, clientGuardStmt("r"))
-	stmts = append(stmts, requestPathStmts(plan.delete, "state")...)
-	stmts = append(stmts, sendRequestStmts(plan.delete, "r", summary, "state", nil, []ast.Stmt{
-		astgen.Return(),
-	})...)
-	return stmts
-}
-
-// wiredDeleteHelperDecl emits the deleteRemote method declaration wired to the
-// generated API client. Emitted only for wired resources, alongside Delete.
-func wiredDeleteHelperDecl(r ir.ResourceIR, plan resourceWiringPlan, modelName, structName string) *ast.FuncDecl {
-	return astgen.MethodDecl(
-		"deleteRemote", "r", astgen.StarExpr(astgen.Ident(structName)),
-		remoteHelperParams(plan.delete, "state", astgen.StarExpr(astgen.Ident(modelName)), astgen.StarExpr(astgen.QualExpr("resource", "DeleteResponse"))),
-		remoteHelperResults(plan.delete),
-		astgen.Block(wiredDeleteHelperBody(r, plan)...),
 	)
 }
 
@@ -3004,129 +2165,4 @@ func resourceConfigureDecl(structName string) *ast.FuncDecl {
 			),
 		),
 	)
-}
-
-// scaffoldCreateBody returns the honest scaffold Create body used when the
-// resource's CRUD mapping is not complete enough to wire to the API client:
-// it decodes the plan, reports that Create is not wired, and still stores the
-// plan (with a placeholder identifier when one is recognizable) so the
-// generated provider compiles into a runnable scaffold.
-func scaffoldCreateBody(r ir.ResourceIR, modelName string) []ast.Stmt {
-	body := []ast.Stmt{
-		astgen.VarDecl("plan", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "Plan"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("plan")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "AddError"),
-			astgen.Lit("Generated provider scaffold"),
-			astgen.Lit("Create is not wired to a remote API endpoint."),
-		)),
-	}
-	if init := createIDInitialization(r); init != nil {
-		body = append(body, init)
-	}
-	return append(body, stateSetStmt("plan"))
-}
-
-// scaffoldReadBody returns the honest scaffold Read body used when the
-// resource's CRUD mapping is not complete enough to wire to the API client.
-func scaffoldReadBody(modelName string) []ast.Stmt {
-	return []ast.Stmt{
-		astgen.VarDecl("state", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "State"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("state")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "AddError"),
-			astgen.Lit("Generated provider scaffold"),
-			astgen.Lit("Read is not wired to a remote API endpoint."),
-		)),
-		stateSetStmt("state"),
-	}
-}
-
-// scaffoldUpdateBody returns the honest scaffold Update body used when the API
-// exposes no update operation or the resource is not wired at all. It copies a
-// non-null identifier from state into the plan so Terraform can keep tracking
-// the resource.
-func scaffoldUpdateBody(r ir.ResourceIR, modelName string) []ast.Stmt {
-	body := []ast.Stmt{
-		astgen.VarDecl("plan", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "Plan"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("plan")),
-			)),
-		)),
-		astgen.VarDecl("state", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "State"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("state")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-	}
-	if preserve := updateIDPreservation(r); preserve != nil {
-		body = append(body, preserve)
-	}
-	return append(body,
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "AddError"),
-			astgen.Lit("Generated provider scaffold"),
-			astgen.Lit("Update is not wired to a remote API endpoint."),
-		)),
-		stateSetStmt("plan"),
-	)
-}
-
-// scaffoldDeleteBody returns the honest scaffold Delete body used when the
-// resource's CRUD mapping is not complete enough to wire to the API client.
-func scaffoldDeleteBody(modelName string) []ast.Stmt {
-	return []ast.Stmt{
-		astgen.VarDecl("state", modelName, nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "Append"),
-			astgen.Ellipsis(astgen.Call(
-				astgen.Selector(astgen.Selector(astgen.Ident("req"), "State"), "Get"),
-				astgen.Ident("ctx"),
-				astgen.UnaryPtr(astgen.Ident("state")),
-			)),
-		)),
-		astgen.If(
-			astgen.Call(astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "HasError")),
-			astgen.Return(),
-		),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "AddError"),
-			astgen.Lit("Generated provider scaffold"),
-			astgen.Lit("Delete is not wired to a remote API endpoint."),
-		)),
-	}
 }

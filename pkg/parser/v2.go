@@ -1,7 +1,10 @@
 package parser
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -23,21 +26,16 @@ func ConvertV2(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		return nil, diags, fmt.Errorf("document root must be a JSON object or YAML mapping")
 	}
 
-	cfg := defaultConvertConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-	budget := NewBudget(cfg.limits)
+	budget := newBudget(opts)
 
 	// Note: unlike ConvertV30/ConvertV31, the v2 conversion does not enter a
 	// budget frame per nested schema, so Limits.MaxDepth is not enforced here.
 	// Recursion is bounded by the lexer's structural nesting cap
-	// (maxNestingDepth) instead. See Limits.MaxDepth for the contract (M-29).
+	// (maxNestingDepth) instead. See Limits.MaxDepth for the contract.
 	if err := budget.Account(estimateNodeMemory(root)); err != nil {
 		diags = append(diags, budgetExceededDiag(err, nodeLoc(root)))
 		// Return a non-nil empty spec (matching ConvertV30/ConvertV31) so
-		// callers that skip the error and dereference the spec do not panic
-		// (C-5).
+		// callers that skip the error and dereference the spec do not panic.
 		return &Spec{SourceLocation: nodeLoc(root)}, diags, nil
 	}
 
@@ -52,19 +50,22 @@ func ConvertV2(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		spec.Info = info
 	}
 
-	servers, serverDiags := buildServers(m)
-	diags = append(diags, serverDiags...)
-	spec.Servers = servers
-
-	globalProduces := v2StringSlice(findEntryValue(m, "produces"), "produces", &diags)
-	globalConsumes := v2StringSlice(findEntryValue(m, "consumes"), "consumes", &diags)
-	globalSchemes := v2StringSlice(findEntryValue(m, "schemes"), "schemes", &diags)
+	defaults := v2Defaults{
+		produces: v2StringSlice(findEntryValue(m, "produces"), "produces", &diags),
+		consumes: v2StringSlice(findEntryValue(m, "consumes"), "consumes", &diags),
+	}
+	spec.refs = newRefResolver(root, Version2_0)
+	spec.refs.defaults = defaults
 
 	if pathsNode := findEntryValue(m, "paths"); pathsNode != nil {
-		paths, d := parsePaths(pathsNode, globalProduces, globalConsumes, globalSchemes)
+		paths, d := parsePaths(pathsNode, defaults)
 		diags = append(diags, d...)
 		spec.Paths = paths
 	}
+
+	servers, serverDiags := buildServers(m, spec)
+	diags = append(diags, serverDiags...)
+	spec.Servers = servers
 
 	var components *Components
 	var componentsNode Node
@@ -89,7 +90,7 @@ func ConvertV2(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 			components = &Components{SourceLocation: nodeLoc(responsesNode)}
 			componentsNode = responsesNode
 		}
-		responses, d := parseResponseMap(responsesNode, globalProduces)
+		responses, d := parseResponseMap(responsesNode, defaults.produces)
 		components.Responses = responses
 		diags = append(diags, d...)
 	}
@@ -123,16 +124,24 @@ func ConvertV2(root Node, opts ...ConvertOption) (*Spec, []Diagnostic, error) {
 		spec.ExternalDocs = parseExternalDocs(extNode, &diags)
 	}
 
-	circularRefs, circularDiags := DetectCircularSchemaRefs(root)
-	diags = append(diags, circularDiags...)
-	markCircularSchemaRefs(spec, circularRefs)
+	spec.refs.linkDiags = spec.linkReferences()
+	diags = append(diags, spec.refs.linkDiags...)
 
 	spec.Extensions = nodeExtensions(m)
-	return spec, diags, nil
+	return spec, locateDiagnostics(root, diags), nil
+}
+
+// v2Defaults are the document-level media types that apply to every operation
+// and response that does not declare its own.
+type v2Defaults struct {
+	produces []string
+	consumes []string
 }
 
 // buildServers converts Swagger host/basePath/schemes into OpenAPI 3 servers.
-func buildServers(root *MapNode) ([]Server, []Diagnostic) {
+// spec.Paths must already be converted: the operations' own schemes fill in for
+// a document that declares none.
+func buildServers(root *MapNode, spec *Spec) ([]Server, []Diagnostic) {
 	var diags []Diagnostic
 	host := v2ScalarString(findEntryValue(root, "host"), "host", &diags)
 	basePath := v2ScalarString(findEntryValue(root, "basePath"), "basePath", &diags)
@@ -142,70 +151,137 @@ func buildServers(root *MapNode) ([]Server, []Diagnostic) {
 		return nil, diags
 	}
 
-	rootLoc := nodeLoc(root)
-	loc := rootLoc
-	loc.Path = "/servers"
+	loc := nodeLoc(root)
+	loc.Path = "#/servers"
+	warn := func(key, summary, detail string) {
+		at := loc
+		if node := findEntryValue(root, key); node != nil {
+			at = nodeLoc(node)
+		}
+		diags = append(diags, Diagnostic{Severity: SeverityWarning, Summary: summary, Detail: detail, SourceLocation: &at})
+	}
 
-	if host == "" && len(schemes) > 0 {
-		// A Swagger 2.0 document may declare schemes without a host (the MyCloud
-		// reference spec does). Instead of a hard error, degrade gracefully:
-		// the generated server URL is the relative basePath and a warning
-		// tells practitioners to set the provider `endpoint` override. composeServerURL
-		// returns basePath when host is empty, so the fall-through below is safe.
-		diags = append(diags, Diagnostic{
-			Severity:       SeverityWarning,
-			Summary:        "Missing host in Swagger 2.0 server configuration",
-			Detail:         "schemes are declared without a host, so the generated base URL is relative (the basePath only). Set the generated provider's `endpoint` attribute to the API base URL.",
-			SourceLocation: &loc,
-		})
+	if basePath != "" && !strings.HasPrefix(basePath, "/") {
+		warn("basePath", "Invalid basePath",
+			fmt.Sprintf("basePath %q must start with a slash; using %q.", basePath, "/"+basePath))
+		basePath = "/" + basePath
+	}
+	if scheme, rest, ok := strings.Cut(host, "://"); ok {
+		warn("host", "Invalid host",
+			fmt.Sprintf("host %q must not include a scheme; using %q.", host, rest))
+		host = rest
+		if len(schemes) == 0 {
+			schemes = []string{scheme}
+		}
+	}
+	if host == "" {
+		// A document may omit its host (the MyCloud reference spec does). The
+		// server URL is then the relative basePath, which only works together
+		// with the generated provider's endpoint attribute.
+		warn("schemes", "Missing host in Swagger 2.0 server configuration",
+			"No host is declared, so the generated base URL is relative (the basePath only). Set the generated provider's `endpoint` attribute to the API base URL.")
+		if basePath == "" {
+			basePath = "/"
+		}
+		servers := make([]Server, 0, max(len(schemes), 1))
+		for range max(len(schemes), 1) {
+			servers = append(servers, Server{URL: basePath, SourceLocation: loc})
+		}
+		return servers, append(diags, operationSchemeDiagnostics(spec, schemes)...)
 	}
 
 	if len(schemes) == 0 {
-		url := composeServerURL("", host, basePath)
-		return []Server{{URL: url, SourceLocation: loc}}, diags
+		schemes = commonOperationSchemes(spec)
+	}
+	if len(schemes) == 0 {
+		// Swagger 2.0 defaults to the scheme the document was fetched with,
+		// which is not known here. A URL without a scheme cannot be requested.
+		schemes = []string{"https"}
+		warn("host", "Missing schemes in Swagger 2.0 server configuration",
+			"No schemes are declared for the host, so the generated base URL uses https. Declare schemes in the spec, or set the generated provider's `endpoint` attribute, if the API is served over another scheme.")
 	}
 
-	servers := make([]Server, 0, len(schemes))
-	for _, scheme := range schemes {
-		servers = append(servers, Server{
-			URL:            composeServerURL(scheme, host, basePath),
-			SourceLocation: loc,
-		})
-	}
-	return servers, diags
-}
-
-// sameStringSet reports whether a and b contain the same strings regardless of
-// order. Used to compare scheme lists, where ordering is not semantically
-// meaningful.
-func sameStringSet(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	set := make(map[string]bool, len(a))
-	for _, s := range a {
-		set[s] = true
-	}
-	for _, s := range b {
-		if !set[s] {
-			return false
-		}
-	}
-	return true
-}
-
-func composeServerURL(scheme, host, basePath string) string {
 	if basePath == "" {
 		basePath = "/"
 	}
-	if host == "" {
-		return basePath
+	servers := make([]Server, 0, len(schemes))
+	for _, scheme := range schemes {
+		servers = append(servers, Server{URL: scheme + "://" + host + basePath, SourceLocation: loc})
 	}
-	if scheme == "" {
-		// Protocol-relative URL keeps the document host-agnostic.
-		return "//" + host + basePath
+	return servers, append(diags, operationSchemeDiagnostics(spec, schemes)...)
+}
+
+// forEachOperation calls fn for every operation in the spec's paths, in a fixed
+// order.
+func (spec *Spec) forEachOperation(fn func(path, method string, op *Operation)) {
+	for _, path := range slices.Sorted(maps.Keys(spec.Paths)) {
+		for _, slot := range spec.Paths[path].operationSlots() {
+			if *slot.op != nil {
+				fn(path, slot.method, *slot.op)
+			}
+		}
 	}
-	return scheme + "://" + host + basePath
+}
+
+// commonOperationSchemes returns the schemes that every operation declaring
+// schemes supports, in the order the first of them lists them.
+func commonOperationSchemes(spec *Spec) []string {
+	var common []string
+	first := true
+	spec.forEachOperation(func(_, _ string, op *Operation) {
+		if len(op.Schemes) == 0 {
+			return
+		}
+		if first {
+			common, first = append(common, op.Schemes...), false
+			return
+		}
+		common = slices.DeleteFunc(common, func(scheme string) bool {
+			return !slices.Contains(op.Schemes, scheme)
+		})
+	})
+	return common
+}
+
+// operationSchemeDiagnostics reports the operations that cannot be called with
+// the scheme the generated client uses (the first of schemes). The generated
+// client has a single base URL, so it cannot honor a per-operation scheme. One
+// diagnostic covers all of them: documents that state schemes per operation
+// tend to do so on every one.
+func operationSchemeDiagnostics(spec *Spec, schemes []string) []Diagnostic {
+	if len(schemes) == 0 {
+		return nil
+	}
+	const maxNamed = 5
+	var named []string
+	count := 0
+	var loc SourceLocation
+	spec.forEachOperation(func(path, method string, op *Operation) {
+		if len(op.Schemes) == 0 || slices.Contains(op.Schemes, schemes[0]) {
+			return
+		}
+		if count == 0 {
+			loc = op.SourceLocation
+		}
+		count++
+		if count <= maxNamed {
+			named = append(named, fmt.Sprintf("%s %s %v", strings.ToUpper(method), path, op.Schemes))
+		}
+	})
+	if count == 0 {
+		return nil
+	}
+	list := strings.Join(named, ", ")
+	if count > maxNamed {
+		list += fmt.Sprintf(" and %d more", count-maxNamed)
+	}
+	return []Diagnostic{{
+		Severity: SeverityWarning,
+		Summary:  "Operation-level schemes not honored",
+		Detail: fmt.Sprintf("The generated client calls every operation with the scheme %q, which %d operation(s) do not support: %s. Per-operation schemes are not supported.",
+			schemes[0], count, list),
+		SourceLocation: &loc,
+	}}
 }
 
 func parseInfo(node Node) (*Info, []Diagnostic) {
@@ -263,7 +339,7 @@ func parseLicense(node Node) (*License, []Diagnostic) {
 	return l, diags
 }
 
-func parsePaths(node Node, produces, consumes, schemes []string) (map[string]*PathItem, []Diagnostic) {
+func parsePaths(node Node, defaults v2Defaults) (map[string]*PathItem, []Diagnostic) {
 	m, ok := node.(*MapNode)
 	if !ok {
 		return nil, []Diagnostic{diagInvalidType("paths", "object", node)}
@@ -273,28 +349,27 @@ func parsePaths(node Node, produces, consumes, schemes []string) (map[string]*Pa
 	var diags []Diagnostic
 	for _, entry := range m.Entries {
 		key := keyString(entry.Key)
-		if key == "" {
+		if key == "" || isExtensionKey(key) {
 			continue
 		}
 		pathMap, ok := entry.Value.(*MapNode)
 		if !ok {
-			diags = append(diags, diagInvalidType("paths."+key, "object", entry.Value))
+			// Validate reports a path item that is not an object.
 			continue
 		}
-		item, d := parsePathItem(pathMap, produces, consumes, schemes)
+		item, d := parsePathItem(pathMap, defaults)
 		diags = append(diags, d...)
 		paths[key] = item
 	}
 	return paths, diags
 }
 
-func parsePathItem(node *MapNode, produces, consumes, schemes []string) (*PathItem, []Diagnostic) {
+func parsePathItem(node *MapNode, defaults v2Defaults) (*PathItem, []Diagnostic) {
 	item := &PathItem{SourceLocation: nodeLoc(node)}
 	var diags []Diagnostic
 
 	// A path item may be a Reference Object ({"$ref": "..."}) in Swagger 2.0.
-	// Preserve the ref so it is not silently lost; downstream resolution is the
-	// transformer's concern (N-8).
+	// Preserve the ref; ResolvePathItemReference follows it.
 	item.Ref = v2ScalarString(findEntryValue(node, "$ref"), "path.$ref", &diags)
 	item.Summary = v2ScalarString(findEntryValue(node, "summary"), "path.summary", &diags)
 	item.Description = v2ScalarString(findEntryValue(node, "description"), "path.description", &diags)
@@ -303,6 +378,7 @@ func parsePathItem(node *MapNode, produces, consumes, schemes []string) (*PathIt
 		params, d := parseParameters(paramsNode)
 		diags = append(diags, d...)
 		item.Parameters = params
+		item.v2Parameters = params
 	}
 
 	for _, method := range []string{"get", "put", "post", "delete", "options", "head", "patch"} {
@@ -310,7 +386,7 @@ func parsePathItem(node *MapNode, produces, consumes, schemes []string) (*PathIt
 		if opNode == nil {
 			continue
 		}
-		op, d := parseOperation(opNode, produces, consumes, schemes)
+		op, d := parseOperation(opNode, defaults)
 		diags = append(diags, d...)
 		switch method {
 		case "get":
@@ -334,7 +410,7 @@ func parsePathItem(node *MapNode, produces, consumes, schemes []string) (*PathIt
 	return item, diags
 }
 
-func parseOperation(node Node, produces, consumes, schemes []string) (*Operation, []Diagnostic) {
+func parseOperation(node Node, defaults v2Defaults) (*Operation, []Diagnostic) {
 	m, ok := node.(*MapNode)
 	if !ok {
 		return nil, []Diagnostic{diagInvalidType("operation", "object", node)}
@@ -357,50 +433,27 @@ func parseOperation(node Node, produces, consumes, schemes []string) (*Operation
 	opProducesNode := findEntryValue(m, "produces")
 	opProduces := v2StringSlice(opProducesNode, "operation.produces", &diags)
 	if opProducesNode == nil && len(opProduces) == 0 {
-		opProduces = produces
+		opProduces = defaults.produces
 	}
 	opConsumesNode := findEntryValue(m, "consumes")
 	opConsumes := v2StringSlice(opConsumesNode, "operation.consumes", &diags)
 	if opConsumesNode == nil && len(opConsumes) == 0 {
-		opConsumes = consumes
+		opConsumes = defaults.consumes
 	}
 
 	// Swagger 2.0 lets an operation override the document-level transport
-	// schemes. The pipeline does not honor per-operation scheme overrides (the
-	// generated client uses the document-level server URL), so a differing
-	// override is surfaced as a warning rather than silently dropped (N-9).
-	opSchemesNode := findEntryValue(m, "schemes")
-	opSchemes := v2StringSlice(opSchemesNode, "operation.schemes", &diags)
-	if opSchemesNode != nil && !sameStringSet(opSchemes, schemes) {
-		loc := nodeLoc(opSchemesNode)
-		diags = append(diags, Diagnostic{
-			Severity:       SeverityWarning,
-			Summary:        "Operation-level schemes not honored",
-			Detail:         fmt.Sprintf("Operation %q declares schemes %v, which differ from the document-level schemes %v. The generated client uses the document-level server URL; per-operation scheme overrides are not supported.", op.OperationID, opSchemes, schemes),
-			SourceLocation: &loc,
-		})
-	}
-	op.Schemes = opSchemes
+	// schemes. buildServers reports the overrides the generated client cannot
+	// honor.
+	op.Schemes = v2StringSlice(findEntryValue(m, "schemes"), "operation.schemes", &diags)
 
+	// Body and formData parameters become a request body once references can
+	// be resolved (see normalizeV2RequestBodies).
+	op.v2 = &v2Operation{consumes: opConsumes}
 	if paramsNode := findEntryValue(m, "parameters"); paramsNode != nil {
 		params, d := parseParameters(paramsNode)
 		diags = append(diags, d...)
-		// Body/formData parameters are normalized into a requestBody; the rest
-		// remain as regular parameters.
-		var bodyOrFormData []Parameter
-		for i := range params {
-			p := &params[i]
-			if p.In == "body" || p.In == "formData" {
-				bodyOrFormData = append(bodyOrFormData, *p)
-			} else {
-				op.Parameters = append(op.Parameters, *p)
-			}
-		}
-		if len(bodyOrFormData) > 0 {
-			rb, rbDiags := buildRequestBody(bodyOrFormData, opConsumes)
-			diags = append(diags, rbDiags...)
-			op.RequestBody = rb
-		}
+		op.Parameters = params
+		op.v2.parameters = params
 	}
 
 	if responsesNode := findEntryValue(m, "responses"); responsesNode != nil {
@@ -419,7 +472,92 @@ func parseOperation(node Node, produces, consumes, schemes []string) (*Operation
 	return op, diags
 }
 
-func buildRequestBody(params []Parameter, consumes []string) (*RequestBody, []Diagnostic) {
+// normalizeV2RequestBodies turns the body and formData parameters of every
+// operation into a request body. It runs once references can be resolved,
+// because shared parameters are usually written as a $ref into the top-level
+// parameters section, and again when references into other files become
+// resolvable.
+func (spec *Spec) normalizeV2RequestBodies() []Diagnostic {
+	diags := make([]Diagnostic, 0, len(spec.Paths))
+	for _, path := range slices.Sorted(maps.Keys(spec.Paths)) {
+		diags = append(diags, spec.normalizeV2PathItem(spec.Paths[path])...)
+	}
+	return diags
+}
+
+func (spec *Spec) normalizeV2PathItem(item *PathItem) []Diagnostic {
+	if item == nil {
+		return nil
+	}
+	inherited, params, diags := spec.splitBodyParameters(item.v2Parameters)
+	if item.v2Parameters != nil {
+		item.Parameters = params
+	}
+	var skipped []string
+	for _, slot := range item.operationSlots() {
+		op := *slot.op
+		if op == nil || op.v2 == nil {
+			continue
+		}
+		body, params, splitDiags := spec.splitBodyParameters(op.v2.parameters)
+		diags = append(diags, splitDiags...)
+		op.Parameters = params
+		switch slot.method {
+		case "put", "post", "patch":
+			body = inheritBodyParameters(body, inherited)
+		default:
+			skipped = append(skipped, strings.ToUpper(slot.method))
+		}
+		rb, bodyDiags := buildRequestBody(body, op.v2.consumes, op.SourceLocation)
+		diags = append(diags, bodyDiags...)
+		op.RequestBody = rb
+	}
+	if len(inherited) > 0 && len(skipped) > 0 {
+		loc := inherited[0].SourceLocation
+		diags = append(diags, Diagnostic{
+			Severity: SeverityInfo,
+			Summary:  "Path-level body parameters not applied to every operation",
+			Detail: fmt.Sprintf("The path item declares body or formData parameters. They are applied to its PUT, POST and PATCH operations, but not to %s, which do not conventionally carry a request body.",
+				strings.Join(skipped, ", ")),
+			SourceLocation: &loc,
+		})
+	}
+	return diags
+}
+
+// splitBodyParameters separates body and formData parameters (resolved) from
+// the rest (kept as written).
+func (spec *Spec) splitBodyParameters(params []Parameter) (body, rest []Parameter, diags []Diagnostic) {
+	for i := range params {
+		resolved, refDiags := spec.ResolveParameterReference(&params[i])
+		diags = append(diags, refDiags...)
+		if resolved.In == "body" || resolved.In == "formData" {
+			body = append(body, *resolved)
+		} else {
+			rest = append(rest, params[i])
+		}
+	}
+	return body, rest, diags
+}
+
+// inheritBodyParameters adds the path item's body parameters that the
+// operation's own do not override. An operation that declares any body
+// parameter replaces an inherited request body as a whole; inherited form
+// fields are overridden one by one.
+func inheritBodyParameters(own, inherited []Parameter) []Parameter {
+	merged := slices.Clone(own)
+	for _, p := range inherited {
+		overridden := slices.ContainsFunc(own, func(o Parameter) bool {
+			return p.In == "body" || o.In == "body" || o.Name == p.Name
+		})
+		if !overridden {
+			merged = append(merged, p)
+		}
+	}
+	return merged
+}
+
+func buildRequestBody(params []Parameter, consumes []string, opLoc SourceLocation) (*RequestBody, []Diagnostic) {
 	var bodyParams, formDataParams []Parameter
 	for _, p := range params {
 		switch p.In {
@@ -448,7 +586,19 @@ func buildRequestBody(params []Parameter, consumes []string) (*RequestBody, []Di
 			Severity:       SeverityError,
 			Summary:        "Invalid parameter combination",
 			Detail:         "Swagger 2.0 operations cannot mix body and formData parameters",
-			SourceLocation: &params[0].SourceLocation,
+			SourceLocation: &opLoc,
+		})
+	}
+	if len(bodyParams) > 1 {
+		names := make([]string, len(bodyParams))
+		for i, p := range bodyParams {
+			names[i] = fmt.Sprintf("%q", p.Name)
+		}
+		diags = append(diags, Diagnostic{
+			Severity:       SeverityError,
+			Summary:        "Invalid parameter combination",
+			Detail:         fmt.Sprintf("A Swagger 2.0 operation can have only one body parameter, but this one has %d: %s.", len(bodyParams), strings.Join(names, ", ")),
+			SourceLocation: &opLoc,
 		})
 	}
 
@@ -520,7 +670,8 @@ func buildFormDataContent(formDataParams []Parameter, consumes []string) (map[st
 	}
 	for _, p := range formDataParams {
 		schema := p.Schema
-		if schema == nil {
+		if schema == nil || p.Name == "" {
+			// Validate reports a parameter without a name.
 			continue
 		}
 		if schema.Type == "string" && schema.Format == "binary" {
@@ -559,7 +710,7 @@ func buildMultipartEncoding(formSchema *Schema, formDataParams []Parameter) map[
 		for _, p := range formDataParams {
 			if p.Name == name {
 				enc.Style = p.Style
-				enc.Explode = p.Explode
+				enc.Explode = p.Explode != nil && *p.Explode
 				break
 			}
 		}
@@ -583,7 +734,7 @@ func parseResponses(node Node, produces []string) (map[string]*Response, []Diagn
 	var diags []Diagnostic
 	for _, entry := range m.Entries {
 		key := keyString(entry.Key)
-		if key == "" {
+		if key == "" || isExtensionKey(key) {
 			continue
 		}
 		resp, d := parseResponse(entry.Value, produces)
@@ -709,6 +860,12 @@ func parseParameter(node Node) (Parameter, []Diagnostic) {
 		param.Description = param.Schema.Description
 	}
 
+	// A path parameter is always required; Validate reports one that does not
+	// say so.
+	if param.In == "path" {
+		param.Required = true
+	}
+
 	param.Extensions = nodeExtensions(m)
 	// collectionFormat controls how array parameters serialize; translate it into
 	// the equivalent OpenAPI 3.0 style/explode values.
@@ -716,37 +873,42 @@ func parseParameter(node Node) (Parameter, []Diagnostic) {
 	return param, diags
 }
 
-// applyCollectionFormat maps Swagger 2.0 collectionFormat values to OpenAPI 3.0
-// Parameter.Style and Parameter.Explode. Values without a direct equivalent are
-// preserved as an x-collectionFormat extension.
+// applyCollectionFormat maps Swagger 2.0 collectionFormat values to Parameter
+// Style and Explode. A value OpenAPI 3.0 has no equivalent for is also kept as
+// an x-collectionFormat extension. An array without a collectionFormat is csv,
+// which is the Swagger 2.0 default; in OpenAPI 3.x it would be multi.
 func applyCollectionFormat(param *Parameter, m *MapNode, diags *[]Diagnostic) {
 	cf := v2ScalarString(findEntryValue(m, "collectionFormat"), "parameter.collectionFormat", diags)
 	if cf == "" {
-		return
+		if param.In == "body" || param.Schema == nil || param.Schema.Type != "array" {
+			return
+		}
+		cf = "csv"
 	}
+	explode := cf == "multi"
+	param.Explode = &explode
 	switch cf {
 	case "csv":
-		// For path/header parameters csv maps to the simple style; for query/cookie
-		// and legacy formData it maps to the form style.
+		// For path/header parameters csv maps to the simple style; for query
+		// and formData it maps to the form style.
+		param.Style = "form"
 		if param.In == "path" || param.In == "header" {
 			param.Style = "simple"
-		} else {
-			param.Style = "form"
 		}
-		param.Explode = false
-	case "ssv":
-		param.Style = "space"
-		param.Explode = false
-	case "tsv":
-		// OpenAPI 3.0 has no direct tab-separated style.
-		setExtensionIfAbsent(param, "x-collectionFormat", cf)
-	case "pipes":
-		param.Style = "pipe"
-		param.Explode = false
 	case "multi":
 		param.Style = "form"
-		param.Explode = true
+	case "ssv":
+		param.Style = styleSpace
+	case "pipes":
+		param.Style = stylePipe
+	case "tsv":
+		param.Style = styleTab
+		setExtensionIfAbsent(param, "x-collectionFormat", cf)
 	default:
+		// Kept as the style, so that whoever serializes the parameter reports
+		// that it cannot.
+		param.Style = cf
+		param.Explode = nil
 		setExtensionIfAbsent(param, "x-collectionFormat", cf)
 	}
 }
@@ -765,9 +927,20 @@ func setExtensionIfAbsent(param *Parameter, key string, value any) {
 func parameterSchemaFromType(m *MapNode) (*Schema, []Diagnostic) {
 	var diags []Diagnostic
 	schema := &Schema{
-		Type:           v2ScalarString(findEntryValue(m, "type"), "parameter.type", &diags),
-		Format:         v2ScalarString(findEntryValue(m, "format"), "parameter.format", &diags),
-		SourceLocation: nodeLoc(m),
+		Type:             v2SchemaType(findEntryValue(m, "type"), "parameter.type", &diags),
+		Format:           v2ScalarString(findEntryValue(m, "format"), "parameter.format", &diags),
+		MultipleOf:       v2ScalarNumber(findEntryValue(m, "multipleOf"), "parameter.multipleOf", &diags),
+		Maximum:          v2ScalarNumber(findEntryValue(m, "maximum"), "parameter.maximum", &diags),
+		Minimum:          v2ScalarNumber(findEntryValue(m, "minimum"), "parameter.minimum", &diags),
+		ExclusiveMaximum: v2ExclusiveBound(findEntryValue(m, "exclusiveMaximum"), "parameter.exclusiveMaximum", &diags),
+		ExclusiveMinimum: v2ExclusiveBound(findEntryValue(m, "exclusiveMinimum"), "parameter.exclusiveMinimum", &diags),
+		MaxLength:        v2ScalarSize(findEntryValue(m, "maxLength"), "parameter.maxLength", &diags),
+		MinLength:        v2ScalarSize(findEntryValue(m, "minLength"), "parameter.minLength", &diags),
+		Pattern:          v2ScalarString(findEntryValue(m, "pattern"), "parameter.pattern", &diags),
+		MaxItems:         v2ScalarSize(findEntryValue(m, "maxItems"), "parameter.maxItems", &diags),
+		MinItems:         v2ScalarSize(findEntryValue(m, "minItems"), "parameter.minItems", &diags),
+		UniqueItems:      v2ScalarBool(findEntryValue(m, "uniqueItems"), "parameter.uniqueItems", &diags),
+		SourceLocation:   nodeLoc(m),
 	}
 	if itemsNode := findEntryValue(m, "items"); itemsNode != nil {
 		items, d := parseSchema(itemsNode)
@@ -775,10 +948,10 @@ func parameterSchemaFromType(m *MapNode) (*Schema, []Diagnostic) {
 		diags = append(diags, d...)
 	}
 	if enumNode := findEntryValue(m, "enum"); enumNode != nil {
-		schema.Enum = v2AnySlice(enumNode, "parameter.enum", &diags)
+		schema.Enum = v2SchemaValues(enumNode, "parameter.enum", m, &diags)
 	}
 	if def := findEntryValue(m, "default"); def != nil {
-		schema.Default = nodeToNative(def)
+		schema.Default = schemaValueToNative(def, m)
 	}
 	// Swagger 2.0 "type: file" (allowed only for formData parameters) maps to
 	// OpenAPI 3.0's string/binary schema.
@@ -820,39 +993,34 @@ func parseSchema(node Node) (*Schema, []Diagnostic) {
 	diags := make([]Diagnostic, 0, 8)
 	schema := &Schema{
 		Ref:              v2ScalarString(findEntryValue(m, "$ref"), "schema.$ref", &diags),
-		Type:             v2NormalizeSchemaType(v2ScalarString(findEntryValue(m, "type"), "schema.type", &diags)),
+		Type:             v2SchemaType(findEntryValue(m, "type"), "schema.type", &diags),
 		Format:           v2ScalarString(findEntryValue(m, "format"), "schema.format", &diags),
 		Title:            v2ScalarString(findEntryValue(m, "title"), "schema.title", &diags),
 		Description:      v2ScalarString(findEntryValue(m, "description"), "schema.description", &diags),
-		Default:          nodeToNative(findEntryValue(m, "default")),
-		MultipleOf:       v2ScalarFloatPtr(findEntryValue(m, "multipleOf"), "schema.multipleOf", &diags),
-		Maximum:          v2ScalarFloatPtr(findEntryValue(m, "maximum"), "schema.maximum", &diags),
-		Minimum:          v2ScalarFloatPtr(findEntryValue(m, "minimum"), "schema.minimum", &diags),
-		MaxLength:        v2ScalarIntPtr(findEntryValue(m, "maxLength"), "schema.maxLength", &diags),
-		MinLength:        v2ScalarIntPtr(findEntryValue(m, "minLength"), "schema.minLength", &diags),
+		Default:          schemaValueToNative(findEntryValue(m, "default"), m),
+		MultipleOf:       v2ScalarNumber(findEntryValue(m, "multipleOf"), "schema.multipleOf", &diags),
+		Maximum:          v2ScalarNumber(findEntryValue(m, "maximum"), "schema.maximum", &diags),
+		Minimum:          v2ScalarNumber(findEntryValue(m, "minimum"), "schema.minimum", &diags),
+		MaxLength:        v2ScalarSize(findEntryValue(m, "maxLength"), "schema.maxLength", &diags),
+		MinLength:        v2ScalarSize(findEntryValue(m, "minLength"), "schema.minLength", &diags),
+		ExclusiveMaximum: v2ExclusiveBound(findEntryValue(m, "exclusiveMaximum"), "schema.exclusiveMaximum", &diags),
+		ExclusiveMinimum: v2ExclusiveBound(findEntryValue(m, "exclusiveMinimum"), "schema.exclusiveMinimum", &diags),
 		Pattern:          v2ScalarString(findEntryValue(m, "pattern"), "schema.pattern", &diags),
-		MaxItems:         v2ScalarIntPtr(findEntryValue(m, "maxItems"), "schema.maxItems", &diags),
-		MinItems:         v2ScalarIntPtr(findEntryValue(m, "minItems"), "schema.minItems", &diags),
+		MaxItems:         v2ScalarSize(findEntryValue(m, "maxItems"), "schema.maxItems", &diags),
+		MinItems:         v2ScalarSize(findEntryValue(m, "minItems"), "schema.minItems", &diags),
 		UniqueItems:      v2ScalarBool(findEntryValue(m, "uniqueItems"), "schema.uniqueItems", &diags),
-		MaxProperties:    v2ScalarInt(findEntryValue(m, "maxProperties"), "schema.maxProperties", &diags),
-		MinProperties:    v2ScalarInt(findEntryValue(m, "minProperties"), "schema.minProperties", &diags),
+		MaxProperties:    v2ScalarSize(findEntryValue(m, "maxProperties"), "schema.maxProperties", &diags),
+		MinProperties:    v2ScalarSize(findEntryValue(m, "minProperties"), "schema.minProperties", &diags),
 		Required:         v2StringSlice(findEntryValue(m, "required"), "schema.required", &diags),
-		Enum:             v2AnySlice(findEntryValue(m, "enum"), "schema.enum", &diags),
+		Enum:             v2SchemaValues(findEntryValue(m, "enum"), "schema.enum", m, &diags),
 		Nullable:         v2ScalarBool(findEntryValue(m, "x-nullable"), "schema.x-nullable", &diags),
 		ReadOnly:         v2ScalarBool(findEntryValue(m, "readOnly"), "schema.readOnly", &diags),
 		WriteOnly:        v2ScalarBool(findEntryValue(m, "writeOnly"), "schema.writeOnly", &diags),
 		Deprecated:       v2ScalarBool(findEntryValue(m, "deprecated"), "schema.deprecated", &diags),
-		Example:          nodeToNative(findEntryValue(m, "example")),
+		Example:          schemaValueToNative(findEntryValue(m, "example"), m),
 		ContentMediaType: v2ScalarString(findEntryValue(m, "contentMediaType"), "schema.contentMediaType", &diags),
 		ContentEncoding:  v2ScalarString(findEntryValue(m, "contentEncoding"), "schema.contentEncoding", &diags),
 		SourceLocation:   nodeLoc(node),
-	}
-
-	if exclusive := findEntryValue(m, "exclusiveMaximum"); exclusive != nil {
-		schema.ExclusiveMaximum = nodeToNative(exclusive)
-	}
-	if exclusive := findEntryValue(m, "exclusiveMinimum"); exclusive != nil {
-		schema.ExclusiveMinimum = nodeToNative(exclusive)
 	}
 
 	diags = append(diags, parseSchemaItems(m, schema)...)
@@ -887,24 +1055,27 @@ func parseSchemaSubList(items []Node) ([]*Schema, []Diagnostic) {
 
 func parseSchemaComposite(m *MapNode, schema *Schema) []Diagnostic {
 	var diags []Diagnostic
-	forEachSeq := func(node Node, target *[]*Schema) {
-		if seq, ok := node.(*SequenceNode); ok {
-			subs, d := parseSchemaSubList(seq.Items)
-			*target = append(*target, subs...)
-			diags = append(diags, d...)
+	for _, list := range []struct {
+		key    string
+		target *[]*Schema
+	}{
+		{"allOf", &schema.AllOf},
+		{"oneOf", &schema.OneOf},
+		{"anyOf", &schema.AnyOf},
+		{"prefixItems", &schema.PrefixItems},
+	} {
+		node := findEntryValue(m, list.key)
+		if node == nil {
+			continue
 		}
-	}
-	if allOfNode := findEntryValue(m, "allOf"); allOfNode != nil {
-		forEachSeq(allOfNode, &schema.AllOf)
-	}
-	if oneOfNode := findEntryValue(m, "oneOf"); oneOfNode != nil {
-		forEachSeq(oneOfNode, &schema.OneOf)
-	}
-	if anyOfNode := findEntryValue(m, "anyOf"); anyOfNode != nil {
-		forEachSeq(anyOfNode, &schema.AnyOf)
-	}
-	if prefixItemsNode := findEntryValue(m, "prefixItems"); prefixItemsNode != nil {
-		forEachSeq(prefixItemsNode, &schema.PrefixItems)
+		seq, ok := node.(*SequenceNode)
+		if !ok {
+			diags = append(diags, v2TypeMismatchDiag(node, "schema."+list.key, "array of schemas"))
+			continue
+		}
+		subs, d := parseSchemaSubList(seq.Items)
+		*list.target = subs
+		diags = append(diags, d...)
 	}
 	parseSchemaSingle := func(node Node, target **Schema) {
 		sub, d := parseSchema(node)
@@ -927,6 +1098,8 @@ func parseSchemaComposite(m *MapNode, schema *Schema) []Diagnostic {
 			sub, d := parseSchema(unevaluatedNode)
 			schema.UnevaluatedProperties = sub
 			diags = append(diags, d...)
+		} else {
+			diags = append(diags, v2TypeMismatchDiag(unevaluatedNode, "schema.unevaluatedProperties", "schema"))
 		}
 	}
 	return diags
@@ -946,7 +1119,7 @@ func parseSchemaObject(m *MapNode, schema *Schema) []Diagnostic {
 	}
 	if addPropsNode := findEntryValue(m, "additionalProperties"); addPropsNode != nil {
 		if ref := stringValue(addPropsNode); ref != "" && strings.HasPrefix(ref, "#") {
-			schema.AdditionalProperties = ref
+			schema.AdditionalProperties = &Schema{Ref: ref, SourceLocation: nodeLoc(addPropsNode)}
 		} else if scalar, ok := addPropsNode.(*ScalarNode); ok {
 			// additionalProperties is legitimately a boolean or a schema object.
 			// A boolean is stored directly; any other scalar is wrong-typed, so
@@ -955,7 +1128,7 @@ func parseSchemaObject(m *MapNode, schema *Schema) []Diagnostic {
 				schema.AdditionalProperties = b
 			} else {
 				schema.AdditionalProperties = scalar.Value
-				diags = append(diags, v2ScalarTypeMismatchDiag(addPropsNode, "schema.additionalProperties", "boolean or schema"))
+				diags = append(diags, v2TypeMismatchDiag(addPropsNode, "schema.additionalProperties", "boolean or schema"))
 			}
 		} else {
 			sub, d := parseSchema(addPropsNode)
@@ -982,7 +1155,7 @@ func parseSchemaMetadata(m *MapNode, schema *Schema) []Diagnostic {
 		schema.ExternalDocs = parseExternalDocs(extNode, &diags)
 	}
 	if constNode := findEntryValue(m, "const"); constNode != nil {
-		schema.Const = nodeToNative(constNode)
+		schema.Const = schemaValueToNative(constNode, m)
 	}
 	if examplesNode := findEntryValue(m, "examples"); examplesNode != nil {
 		examples, d := parseExampleMap(examplesNode)
@@ -1001,9 +1174,6 @@ func parseDiscriminator(node Node) (*Discriminator, []Diagnostic) {
 	if scalar, ok := node.(*ScalarNode); ok {
 		if v, isString := scalar.Value.(string); isString && v == "" {
 			loc := nodeLoc(node)
-			if loc.Path == "" {
-				loc.Path = "/discriminator"
-			}
 			return nil, []Diagnostic{{
 				Severity:       SeverityError,
 				Summary:        "Invalid discriminator",
@@ -1015,13 +1185,10 @@ func parseDiscriminator(node Node) (*Discriminator, []Diagnostic) {
 	m, ok := node.(*MapNode)
 	if !ok {
 		loc := nodeLoc(node)
-		if loc.Path == "" {
-			loc.Path = "/discriminator"
-		}
 		return nil, []Diagnostic{{
 			Severity:       SeverityWarning,
 			Summary:        "Invalid discriminator",
-			Detail:         fmt.Sprintf("discriminator must be a string or object, got %T", node),
+			Detail:         fmt.Sprintf("discriminator must be a string or object, got %s", describeNode(node)),
 			SourceLocation: &loc,
 		}}
 	}
@@ -1029,9 +1196,6 @@ func parseDiscriminator(node Node) (*Discriminator, []Diagnostic) {
 	propertyName := v2ScalarString(findEntryValue(m, "propertyName"), "discriminator.propertyName", &diags)
 	if propertyName == "" {
 		loc := nodeLoc(node)
-		if loc.Path == "" {
-			loc.Path = "/discriminator"
-		}
 		return nil, append(diags, Diagnostic{
 			Severity:       SeverityError,
 			Summary:        "Invalid discriminator",
@@ -1395,10 +1559,10 @@ func parseExternalDocs(node Node, diags *[]Diagnostic) *ExternalDocs {
 
 // findEntryValue returns the value node for the given key in a MapNode, or nil.
 // A duplicated key resolves to the last occurrence, matching the converters'
-// last-wins map assignment (H-2).
+// last-wins map assignment.
 func findEntryValue(m *MapNode, key string) Node {
 	for i := len(m.Entries) - 1; i >= 0; i-- {
-		if m.Entries[i].Key != nil && m.Entries[i].Key.Value == key {
+		if k, ok := entryKey(m.Entries[i]); ok && k == key {
 			return m.Entries[i].Value
 		}
 	}
@@ -1415,83 +1579,61 @@ func keyString(key *ScalarNode) string {
 	return key.Raw
 }
 
-func scalarValue(n Node) any {
-	if n == nil {
-		return nil
-	}
-	s, ok := n.(*ScalarNode)
-	if !ok {
-		return nil
-	}
-	return s.Value
-}
-
 func stringValue(n Node) string {
-	if n == nil {
-		return ""
-	}
-	s, ok := n.(*ScalarNode)
-	if !ok {
-		return ""
-	}
-	if v, ok := s.Value.(string); ok {
-		return v
-	}
-	if s.Raw != "" {
-		return s.Raw
-	}
-	return ""
+	s, _ := asString(n)
+	return s
 }
 
-// v2AnySlice extracts a sequence of arbitrary values from n, appending warning
+// v2SchemaValues extracts a sequence of values of schema from n, appending warning
 // diagnostics when the node is present but not a sequence or when an item is
-// not a scalar. The prior anySlice returned nil silently for a non-sequence
-// and nulled non-scalar items, so `enum: 5` produced zero diagnostics (M-2).
-func v2AnySlice(n Node, path string, diags *[]Diagnostic) []any {
+// not a scalar. The prior helper returned nil silently for a non-sequence
+// and nulled non-scalar items, so `enum: 5` produced zero diagnostics.
+func v2SchemaValues(n Node, path string, schema Node, diags *[]Diagnostic) []any {
 	if n == nil {
 		return nil
 	}
 	seq, ok := n.(*SequenceNode)
 	if !ok {
-		*diags = append(*diags, v2ScalarTypeMismatchDiag(n, path, "sequence"))
+		*diags = append(*diags, v2TypeMismatchDiag(n, path, "sequence"))
 		return nil
 	}
 	out := make([]any, 0, len(seq.Items))
 	for _, item := range seq.Items {
 		if _, ok := item.(*ScalarNode); !ok {
-			*diags = append(*diags, v2ScalarTypeMismatchDiag(item, path+" item", "scalar"))
+			*diags = append(*diags, v2TypeMismatchDiag(item, path+" item", "scalar"))
 			continue
 		}
-		out = append(out, scalarValue(item))
+		out = append(out, schemaValueToNative(item, schema))
 	}
 	return out
 }
 
 func diagInvalidType(path, want string, got Node) Diagnostic {
 	loc := nodeLoc(got)
-	if loc.Path == "" && path != "" {
-		loc.Path = "/" + path
-	}
 	return Diagnostic{
 		Severity:       SeverityError,
 		Summary:        "Invalid OpenAPI structure",
-		Detail:         fmt.Sprintf("%s must be a %s, got %T", path, want, got),
+		Detail:         fmt.Sprintf("%s must be %s, got %s", path, withArticle(want), describeNode(got)),
 		SourceLocation: &loc,
 	}
 }
 
-// v2ScalarTypeMismatchDiag returns a warning diagnostic for a scalar field whose
-// node is not the expected type. path is the JSON/YAML pointer segment used
-// when the node has no explicit source location.
-func v2ScalarTypeMismatchDiag(n Node, path, expected string) Diagnostic {
-	loc := nodeLoc(n)
-	if loc.Path == "" && path != "" {
-		loc.Path = "/" + path
+// withArticle prefixes a noun with "a" or "an".
+func withArticle(noun string) string {
+	if noun != "" && strings.ContainsRune("aeiou", rune(noun[0])) {
+		return "an " + noun
 	}
+	return "a " + noun
+}
+
+// v2TypeMismatchDiag returns a warning diagnostic for a field whose node is not
+// of the expected type. path names the field within its object.
+func v2TypeMismatchDiag(n Node, path, expected string) Diagnostic {
+	loc := nodeLoc(n)
 	return Diagnostic{
 		Severity:       SeverityWarning,
 		Summary:        fmt.Sprintf("Invalid %s value", path),
-		Detail:         fmt.Sprintf("%s must be a %s scalar, got %T", path, expected, n),
+		Detail:         fmt.Sprintf("%s must be %s, got %s; it is ignored", path, withArticle(expected), describeNode(n)),
 		SourceLocation: &loc,
 	}
 }
@@ -1504,21 +1646,29 @@ func v2ScalarString(n Node, path string, diags *[]Diagnostic) string {
 	}
 	v, ok := nodeString(n)
 	if !ok {
-		*diags = append(*diags, v2ScalarTypeMismatchDiag(n, path, "string"))
+		*diags = append(*diags, v2TypeMismatchDiag(n, path, "string"))
 	}
 	return v
 }
 
-// v2NormalizeSchemaType canonicalizes recognized noncanonical schema `type`
-// spellings ("String", "Boolean", the informal 64-bit integer alias "long")
-// so the transformer maps them to a real Terraform type instead of degrading
-// to Dynamic; the validator surfaces the rewrite as an Info diagnostic
-// (§3.13). Unrecognized values pass through untouched.
-func v2NormalizeSchemaType(raw string) string {
-	if canonical, ok := canonicalSchemaType(raw); ok {
-		return canonical
+// v2SchemaType reads a schema's type. Recognized noncanonical spellings
+// ("String", "Boolean", the informal 64-bit integer alias "long") become the
+// canonical primitive, so the transformer maps them to a real Terraform type
+// instead of degrading to Dynamic; the validator surfaces the rewrite as an
+// Info diagnostic. Unrecognized names pass through untouched. A list of
+// types is not valid Swagger 2.0, but it is read the way OpenAPI 3.1 defines
+// it; the validator reports that too.
+func v2SchemaType(n Node, path string, diags *[]Diagnostic) any {
+	if seq, ok := n.(*SequenceNode); ok {
+		types := make([]any, 0, len(seq.Items))
+		for _, item := range seq.Items {
+			if name, ok := schemaTypeString(item); ok {
+				types = append(types, canonicalSchemaTypeName(name))
+			}
+		}
+		return types
 	}
-	return raw
+	return canonicalSchemaTypeName(v2ScalarString(n, path, diags))
 }
 
 // v2ScalarBool extracts a boolean scalar from n, appending a warning diagnostic
@@ -1529,55 +1679,52 @@ func v2ScalarBool(n Node, path string, diags *[]Diagnostic) bool {
 	}
 	v, ok := nodeBool(n)
 	if !ok {
-		*diags = append(*diags, v2ScalarTypeMismatchDiag(n, path, "boolean"))
+		*diags = append(*diags, v2TypeMismatchDiag(n, path, "boolean"))
 	}
 	return v
 }
 
-// v2ScalarInt extracts an integer scalar from n, appending a warning diagnostic
-// to diags when the node is present but not a number.
-func v2ScalarInt(n Node, path string, diags *[]Diagnostic) int {
-	if n == nil {
-		return 0
-	}
-	v, ok := nodeInt(n)
-	if !ok {
-		*diags = append(*diags, v2ScalarTypeMismatchDiag(n, path, "integer"))
-	}
-	return v
-}
-
-// v2ScalarFloat extracts a numeric scalar from n, appending a warning
-// diagnostic to diags when the node is present but not a number.
-func v2ScalarFloat(n Node, path string, diags *[]Diagnostic) float64 {
-	if n == nil {
-		return 0
-	}
-	v, ok := nodeFloat(n)
-	if !ok {
-		*diags = append(*diags, v2ScalarTypeMismatchDiag(n, path, "number"))
-	}
-	return v
-}
-
-// v2ScalarFloatPtr and v2ScalarIntPtr wrap the scalar parsers so schema
-// constraints can distinguish a declared 0 bound from an absent one (G39):
-// nil node → nil pointer, otherwise a pointer to the parsed value (0
-// included).
-func v2ScalarFloatPtr(n Node, path string, diags *[]Diagnostic) *float64 {
+// v2ScalarSize extracts the value of a size keyword such as maxLength from n. It
+// appends a warning diagnostic to diags and returns nil, like for an absent
+// keyword, when the node is not a size: a made-up bound of 0 would reject every
+// non-empty value.
+func v2ScalarSize(n Node, path string, diags *[]Diagnostic) *int {
 	if n == nil {
 		return nil
 	}
-	v := v2ScalarFloat(n, path, diags)
+	v, ok := nodeSize(n)
+	if !ok {
+		*diags = append(*diags, v2TypeMismatchDiag(n, path, "non-negative integer"))
+		return nil
+	}
 	return &v
 }
 
-func v2ScalarIntPtr(n Node, path string, diags *[]Diagnostic) *int {
+// v2ScalarNumber extracts a number from n. Like v2ScalarSize, it warns about
+// and drops any other value.
+func v2ScalarNumber(n Node, path string, diags *[]Diagnostic) *json.Number {
 	if n == nil {
 		return nil
 	}
-	v := v2ScalarInt(n, path, diags)
+	v, ok := nodeNumber(n)
+	if !ok {
+		*diags = append(*diags, v2TypeMismatchDiag(n, path, "number"))
+		return nil
+	}
 	return &v
+}
+
+// v2ExclusiveBound extracts a boolean or number from n. It warns about and
+// drops any other value.
+func v2ExclusiveBound(n Node, path string, diags *[]Diagnostic) any {
+	if n == nil {
+		return nil
+	}
+	v, ok := nodeExclusiveBound(n)
+	if !ok {
+		*diags = append(*diags, v2TypeMismatchDiag(n, path, "boolean or number"))
+	}
+	return v
 }
 
 // swaggerVersion extracts the top-level Swagger 2.0 "swagger" version field. The
@@ -1596,7 +1743,7 @@ func swaggerVersion(n Node, path string, diags *[]Diagnostic) string {
 		}
 		return s.Raw
 	}
-	*diags = append(*diags, v2ScalarTypeMismatchDiag(n, path, "string"))
+	*diags = append(*diags, v2TypeMismatchDiag(n, path, "string"))
 	return ""
 }
 
@@ -1611,7 +1758,7 @@ func v2StringSlice(n Node, path string, diags *[]Diagnostic) []string {
 	}
 	seq, ok := n.(*SequenceNode)
 	if !ok {
-		*diags = append(*diags, v2ScalarTypeMismatchDiag(n, path, "sequence of strings"))
+		*diags = append(*diags, v2TypeMismatchDiag(n, path, "sequence of strings"))
 		return nil
 	}
 	out := make([]string, 0, len(seq.Items))
@@ -1619,7 +1766,7 @@ func v2StringSlice(n Node, path string, diags *[]Diagnostic) []string {
 		if str, ok := nodeString(item); ok {
 			out = append(out, str)
 		} else {
-			*diags = append(*diags, v2ScalarTypeMismatchDiag(item, path+" item", "string"))
+			*diags = append(*diags, v2TypeMismatchDiag(item, path+" item", "string"))
 		}
 	}
 	return out

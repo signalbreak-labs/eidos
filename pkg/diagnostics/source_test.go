@@ -187,7 +187,7 @@ securityDefinitions:
 
 			// Each case is a deliberately invalid spec that must emit at least
 			// one diagnostic; without this guard a regression that stops
-			// emitting a diagnostic would pass vacuously (L-23).
+			// emitting a diagnostic would pass vacuously.
 			if len(diags) == 0 {
 				t.Errorf("expected at least one diagnostic for %s, got none", tc.name)
 			}
@@ -300,5 +300,39 @@ func TestGoldenDiagnosticMessagesNilRoot(t *testing.T) {
 	got := formatDiagnostics(diags)
 	if got != want {
 		t.Errorf("golden mismatch (-got +want):\n-got:\n%s\n+want:\n%s", got, want)
+	}
+}
+
+func TestWithSourceLocation_KeepsDocumentPath(t *testing.T) {
+	loc := diagnostics.SourceLocation{File: "spec.yaml", Line: 3, Column: 7}
+	for _, tc := range []struct {
+		have     diagnostics.SourceLocation
+		wantPath string
+	}{
+		{have: diagnostics.SourceLocation{File: "spec.yaml", Path: "/servers"}, wantPath: "/servers"},
+		{have: diagnostics.SourceLocation{Path: "/servers"}, wantPath: "/servers"},
+		{have: diagnostics.SourceLocation{File: "other.yaml", Path: "/servers"}, wantPath: ""},
+	} {
+		have := tc.have
+		got := diagnostics.Diagnostic{SourceLocation: &have}.WithSourceLocation(loc)
+		want := loc
+		want.Path = tc.wantPath
+		if *got.SourceLocation != want {
+			t.Errorf("location from %+v = %+v, want %+v", tc.have, *got.SourceLocation, want)
+		}
+		if have != tc.have {
+			t.Errorf("the original location was changed to %+v", have)
+		}
+	}
+}
+
+func TestSourceLocationString_PathWithoutLine(t *testing.T) {
+	loc := diagnostics.SourceLocation{File: "spec.yaml", Path: "/servers"}
+	if got, want := loc.String(), "spec.yaml (/servers)"; got != want {
+		t.Errorf("String() = %q, want %q", got, want)
+	}
+	loc.Line = 3
+	if got, want := loc.String(), "spec.yaml:3"; got != want {
+		t.Errorf("String() = %q, want %q", got, want)
 	}
 }

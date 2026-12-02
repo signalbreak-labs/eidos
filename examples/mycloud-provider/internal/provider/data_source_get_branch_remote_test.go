@@ -4,15 +4,22 @@ import (
 	"context"
 	"testing"
 )
-import "github.com/hashicorp/terraform-plugin-framework/datasource"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
 
 // TestGetBranchDataSource_Read_Happy exercises GetBranchDataSource.readRemote against an httptest mock: happy path returns the success status with no errors.
 func TestGetBranchDataSource_Read_Happy(t *testing.T) {
-	r := &GetBranchDataSource{client: newMockClientStatus(t, 200, "{}")}
-	m := GetBranchDataSourceModel{}
+	r := &GetBranchDataSource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/organizations/example-id/projects/example-id/branches/example-id"}, 200, "{\"id\":1,\"name\":\"value of name\",\"protected\":true,\"sha\":\"value of sha\"}"))}
+	m := GetBranchDataSourceModel{Branch: types.StringValue("example-id"), Organization: types.StringValue("example-id"), Project: types.StringValue("example-id")}
 	resp := &datasource.ReadResponse{}
 	r.readRemote(context.Background(), &m, resp)
 	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "id", m.Id, types.Int64Value(1))
+	requireValue(t, "name", m.Name, types.StringValue("value of name"))
+	requireValue(t, "protected", m.Protected, types.BoolValue(true))
+	requireValue(t, "sha", m.Sha, types.StringValue("value of sha"))
 }
 
 // TestGetBranchDataSource_Read_NilClient exercises GetBranchDataSource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.

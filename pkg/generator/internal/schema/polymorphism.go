@@ -45,7 +45,7 @@ func DiscriminatedUnionValidators(s ir.SchemaIR) ast.Expr {
 	}
 	sort.Strings(keys)
 	args := make([]ast.Expr, 0, 1+len(keys))
-	args = append(args, astgen.Lit(transformer.ToSnakeCase(disc.PropertyName)))
+	args = append(args, astgen.Lit(transformer.SanitizeAttributeName(disc.PropertyName)))
 	for _, k := range keys {
 		args = append(args, astgen.Lit(k))
 	}
@@ -60,7 +60,7 @@ func DiscriminatedUnionValidators(s ir.SchemaIR) ast.Expr {
 
 // DynamicUnionElement normalizes a collection element type that is a union:
 // unions render as Dynamic elements because a typed collection element cannot
-// switch on alternatives (nested unions stay Dynamic by design, D2).
+// switch on alternatives (nested unions stay Dynamic by design).
 func DynamicUnionElement(elem ir.SchemaIR) ir.SchemaIR {
 	if elem.Union != nil {
 		return ir.SchemaIR{Type: ir.TypeDynamic}
@@ -124,7 +124,7 @@ func ContainsNestedDynamic(s ir.SchemaIR) bool {
 // DynamicAttribute is parsed by the framework as a Tuple, whose concrete
 // element types the response mapping (dynamicValueFromRaw -> inferTFTypes)
 // cannot reliably reproduce, causing "wrong final value type: tuple required"
-// at apply (G18, seen on GitLab protected_branch.allowed_to_merge and Grafana
+// at apply (seen on GitLab protected_branch.allowed_to_merge and Grafana
 // alert_rule.data). The emission rules mirrored here live in
 // resourceCollectionAttributeExpr / resourcePrimitiveAttributeExpr; keep them in
 // sync when the degradation policy changes.

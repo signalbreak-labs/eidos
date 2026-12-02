@@ -250,7 +250,7 @@ use_put_as_create: false
 	}
 	if cfg.Client.BaseURLTemplate != "https://api.mycloud.io/v1" ||
 		cfg.Client.UserAgent != "mycloud-terraform-provider/1.0.0" ||
-		cfg.Client.RetryMax != 4 {
+		cfg.Client.RetryMax == nil || *cfg.Client.RetryMax != 4 {
 		t.Errorf("unexpected client: %+v", cfg.Client)
 	}
 	if cfg.Client.Timeout == nil || cfg.Client.Timeout.Duration() != 45*time.Second {
@@ -388,7 +388,7 @@ pagination:
 
 func TestLoad_UnknownKeyRejected(t *testing.T) {
 	// Strict decoding rejects unknown keys that would otherwise silently drop a
-	// user's overrides (M-7). The key below is deliberately not a recognized
+	// user's overrides. The key below is deliberately not a recognized
 	// config field.
 	yamlInput := `
 provider:
@@ -529,7 +529,7 @@ resource_overrides:
 }
 
 func TestValidate_UnimplementedNamingTransformRejected(t *testing.T) {
-	// N-46: camelCase/PascalCase were validated and documented but never
+	// camelCase/PascalCase were validated and documented but never
 	// implemented (applyNamingOverrides treats transform as a no-op). They must
 	// fail loud instead of silently producing snake_case names.
 	for _, transform := range []string{"camelCase", "PascalCase"} {
@@ -550,7 +550,7 @@ func TestValidate_UnimplementedNamingTransformRejected(t *testing.T) {
 }
 
 func TestValidate_EmptySkipIncludePatternsRejected(t *testing.T) {
-	// M-15: a pasted trailing "- " (or an empty string threaded through an LLM)
+	// A pasted trailing "- " (or an empty string threaded through an LLM)
 	// would silently exclude every operation — MatchName("", opID) is false for
 	// every non-empty operationId — and generate a provider with zero resources.
 	// Both skip_operations and include_operations must reject empty entries
@@ -662,7 +662,7 @@ func TestValidate_InvalidPolymorphismStrategy(t *testing.T) {
 }
 
 func TestValidate_GenerateResourceRequiresOperation(t *testing.T) {
-	// N-45: generate_resource: true builds a resource from an operation. Without
+	// generate_resource: true builds a resource from an operation. Without
 	// one, applyResourceCreationOverrides silently continues and the opt-in does
 	// nothing. Validate must reject it fail-loud.
 	base := Config{Provider: ProviderConfig{Name: "test", Version: "1.0.0"}}
@@ -713,7 +713,7 @@ func TestValidate_GenerateResourceRequiresOperation(t *testing.T) {
 }
 
 func TestValidate_GenerateResourceFalseWarns(t *testing.T) {
-	// N-45: generate_resource: false is a documented no-op (the escape hatch is
+	// generate_resource: false is a documented no-op (the escape hatch is
 	// skip: true). It must surface a warning so the practitioner is pointed at
 	// the supported knob instead of a silent no-op.
 	disabled := false
@@ -949,7 +949,6 @@ func TestValidate_ListResourceOverrideRequiresOperationOrResource(t *testing.T) 
 		name      string
 		override  ListResourceOverride
 		wantError bool
-		wantWarn  bool
 	}{
 		{
 			name:      "both empty",
@@ -967,10 +966,9 @@ func TestValidate_ListResourceOverrideRequiresOperationOrResource(t *testing.T) 
 			wantError: false,
 		},
 		{
-			name:      "both set warns",
+			name:      "both set",
 			override:  ListResourceOverride{Operation: "listPets", Resource: "pets"},
 			wantError: false,
-			wantWarn:  true,
 		},
 	}
 
@@ -985,37 +983,10 @@ func TestValidate_ListResourceOverrideRequiresOperationOrResource(t *testing.T) 
 			if !tc.wantError && err != nil {
 				t.Fatalf("unexpected validation error: %v", err)
 			}
-			if tc.wantWarn && len(cfg.Warnings) != 1 {
-				t.Fatalf("warnings count = %d, want 1", len(cfg.Warnings))
-			}
-			if !tc.wantWarn && len(cfg.Warnings) != 0 {
-				t.Fatalf("warnings count = %d, want 0", len(cfg.Warnings))
-			}
-			if tc.wantWarn && !strings.Contains(cfg.Warnings[0], "both operation and resource are set") {
-				t.Errorf("warning = %q, want it to contain 'both operation and resource are set'", cfg.Warnings[0])
+			if len(cfg.Warnings) != 0 {
+				t.Errorf("warnings = %v, want none", cfg.Warnings)
 			}
 		})
-	}
-}
-
-func TestValidate_ListResourceOverrideBothOperationAndResourceWarning(t *testing.T) {
-	cfg := Config{
-		Provider: ProviderConfig{Name: "test", Version: "1.0.0"},
-		ListResourceOverrides: []ListResourceOverride{{
-			Operation: "listPets",
-			Resource:  "pets",
-		}},
-	}
-
-	if err := Validate(&cfg); err != nil {
-		t.Fatalf("Validate() = %v, want nil", err)
-	}
-
-	if len(cfg.Warnings) != 1 {
-		t.Fatalf("warnings count = %d, want 1", len(cfg.Warnings))
-	}
-	if !strings.Contains(cfg.Warnings[0], "both operation and resource are set") {
-		t.Errorf("warning = %q, want it to contain 'both operation and resource are set'", cfg.Warnings[0])
 	}
 }
 
@@ -1212,7 +1183,7 @@ func TestValidate_StateUpgradeConfig(t *testing.T) {
 }
 
 func TestLoadBytes_Empty(t *testing.T) {
-	// N-41: empty / whitespace / comment-only configs used to fail yaml's Decode
+	// Empty / whitespace / comment-only configs used to fail yaml's Decode
 	// with a bare "EOF". They must fail with an actionable message instead.
 	for _, tc := range []struct {
 		name string
@@ -1235,7 +1206,7 @@ func TestLoadBytes_Empty(t *testing.T) {
 }
 
 func TestLoadBytes_MultipleDocuments(t *testing.T) {
-	// N-40: a concatenated config or stray "---" silently drops everything after
+	// A concatenated config or stray "---" silently drops everything after
 	// the first document. It must be rejected fail-loud.
 	in := `
 provider:
@@ -1269,7 +1240,7 @@ func TestLoadBytes_MultipleDocumentsToleratedWhenEmpty(t *testing.T) {
 }
 
 func TestValidate_StateUpgradeRenamesDeterministic(t *testing.T) {
-	// N-42: iterating a Go map is non-deterministic; when several rename entries
+	// Iterating a Go map is non-deterministic; when several rename entries
 	// are invalid the reported error must be stable across runs. Sorted-key
 	// iteration makes the first offending key deterministic ("a", not "b").
 	cfg := Config{Provider: ProviderConfig{Name: "test", Version: "1.0.0"}}
@@ -1345,9 +1316,29 @@ func TestValidate_AuthConfig(t *testing.T) {
 			wantError: true,
 		},
 		{
-			name:      "oauth2 implicit requires token_url only",
-			auth:      []AuthConfig{{Scheme: "oauth2", Flow: "implicit", TokenURL: "https://auth.example.com/token"}},
+			name:      "oauth2 password missing token_url",
+			auth:      []AuthConfig{{Scheme: "oauth2", Flow: "password"}},
+			wantError: true,
+		},
+		{
+			name:      "oauth2 implicit has no token endpoint",
+			auth:      []AuthConfig{{Scheme: "oauth2", Flow: "implicit"}},
 			wantError: false,
+		},
+		{
+			name:      "OpenID Connect discovers the token endpoint",
+			auth:      []AuthConfig{{Scheme: "oauth2", Flow: "openIdConnect"}},
+			wantError: false,
+		},
+		{
+			name:      "named entries only need a scheme",
+			auth:      []AuthConfig{{Name: "a", Scheme: "apiKey"}, {Name: "b", Scheme: "oauth2"}, {Name: "c", Scheme: "oauth2", Flow: "client_credentials"}},
+			wantError: false,
+		},
+		{
+			name:      "named entry with an unknown flow",
+			auth:      []AuthConfig{{Name: "a", Scheme: "oauth2", Flow: "device"}},
+			wantError: true,
 		},
 		{
 			name:      "empty scheme",
@@ -1592,7 +1583,7 @@ func TestFormatDuration(t *testing.T) {
 		name          string
 		input         time.Duration
 		want          string
-		skipRoundTrip bool // N-43: MinInt64's magnitude (2^63 ns) is not parseable by time.ParseDuration, so the YAML round-trip is inherently lossy for it.
+		skipRoundTrip bool // MinInt64's magnitude (2^63 ns) is not parseable by time.ParseDuration, so the YAML round-trip is inherently lossy for it.
 	}{
 		{name: "zero", input: 0, want: "0s"},
 		{name: "minutes", input: 30 * time.Minute, want: "30m"},
@@ -1603,7 +1594,7 @@ func TestFormatDuration(t *testing.T) {
 		{name: "nanoseconds", input: 100 * time.Nanosecond, want: "100ns"},
 		{name: "negative", input: -(30 * time.Minute), want: "-30m"},
 		{name: "mixed-precision", input: 2*time.Hour + 3*time.Minute + 4*time.Second + 5*time.Millisecond + 6*time.Microsecond + 7*time.Nanosecond, want: "2h3m4s5ms6us7ns"},
-		// N-43: math.MinInt64 has no positive int64 counterpart; the magnitude
+		// math.MinInt64 has no positive int64 counterpart; the magnitude
 		// must be computed in uint64 or the output is malformed ("-").
 		{name: "min-int64", input: time.Duration(math.MinInt64), want: "-2562047h47m16s854ms775us808ns", skipRoundTrip: true},
 		{name: "negative-min-int64-plus-one", input: time.Duration(math.MinInt64 + 1), want: "-2562047h47m16s854ms775us807ns", skipRoundTrip: true},
@@ -2118,8 +2109,8 @@ client:
 	if cfg.Client.Timeout == nil || cfg.Client.Timeout.Duration() != 90*time.Second {
 		t.Errorf("timeout = %v, want 90s", cfg.Client.Timeout)
 	}
-	if cfg.Client.RetryMax != 7 {
-		t.Errorf("retry_max = %d, want 7", cfg.Client.RetryMax)
+	if cfg.Client.RetryMax == nil || *cfg.Client.RetryMax != 7 {
+		t.Errorf("retry_max = %v, want 7", cfg.Client.RetryMax)
 	}
 	if cfg.Client.RetryWaitMin == nil || cfg.Client.RetryWaitMin.Duration() != 2*time.Second {
 		t.Errorf("retry_wait_min = %v, want 2s", cfg.Client.RetryWaitMin)
@@ -2165,6 +2156,27 @@ func TestValidate_GoModule(t *testing.T) {
 	for _, want := range []string{"go_module.go_version", "go_module.toolchain", `go_module.require["golang.org/x/net"]`, `"not a path" is not a module path`} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q missing %q", err, want)
+		}
+	}
+}
+
+func TestValidateClientConfig(t *testing.T) {
+	tests := []struct {
+		client string
+		want   string // part of the error, or empty
+	}{
+		{"{retry_max: 0, timeout: 0s}", ""},
+		{"{retry_wait_min: 100ms, retry_wait_max: 100ms}", ""},
+		{"{retry_max: -1}", "retry_max"},
+		{"{timeout: -1s}", "timeout"},
+		{"{retry_wait_min: 0s}", "retry_wait_min"},
+		{"{retry_wait_max: -1s}", "retry_wait_max"},
+		{"{retry_wait_min: 2s, retry_wait_max: 1s}", "must not be longer"},
+	}
+	for _, tc := range tests {
+		_, err := LoadBytes([]byte("provider: {name: x, version: 0.1.0}\nclient: " + tc.client + "\n"))
+		if (err != nil) != (tc.want != "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("client: %s: error = %v, want %q", tc.client, err, tc.want)
 		}
 	}
 }

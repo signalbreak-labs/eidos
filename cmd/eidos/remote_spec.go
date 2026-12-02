@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"os"
+	"fmt"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -11,22 +11,17 @@ import (
 	"github.com/signalbreak-labs/eidos/pkg/specsource"
 )
 
-// Remote `--spec` fetching (PROJECT_DESIGN §23). `--spec` accepts a local file path
-// (the historical behavior) or an http(s) URL that is fetched with the same
-// hardening the deleted pkg/parser/ref_external.go applied to remote $refs:
-// an https-only scheme allowlist (http is an explicit opt-in), an SSRF guard
-// that rejects private/loopback/link-local hosts (re-applied on every redirect
-// target, with the validated IPs pinned so a DNS rebind cannot redirect the
-// dial, N-55), a 30s timeout, and a 10 MiB response cap. The fetch runs on the
-// command's context so a Ctrl-C aborts an in-flight download (N-53).
-//
-// The actual loading and hardening live in pkg/specsource, shared with the MCP
-// server (N-62), so the two entry points cannot drift again; this file keeps
-// only the CLI-facing surface: flag registration, the flag/config merge, and
-// thin wrappers. Credentials (Phase 2) are passed only via environment
-// variables, resolved at fetch time and never logged: bearer/basic/apiKey
-// headers and an OAuth2 client-credentials token. A URL that embeds userinfo is
-// rejected outright.
+// Spec loading for the commands that take --spec, which accepts a local file
+// path or an http(s) URL. The loading itself, including the hardening of remote
+// fetches, lives in pkg/specsource, shared with the MCP server so the two entry
+// points cannot drift apart. This file keeps only the CLI-facing surface: flag
+// registration, the flag/config merge, and thin wrappers. Credentials come only
+// from environment variables, are read at fetch time, and are never logged.
+
+// defaultMaxLocalSpecBytes is the size limit for local spec files. It is higher
+// than the one for remote specs because the user picks the file, and several
+// published specs (GitHub, Sentry, Cloudflare) are larger than 10 MiB.
+const defaultMaxLocalSpecBytes = 100 << 20
 
 // specAuth describes opt-in authentication for a remote spec fetch. It aliases
 // the shared type so the CLI's flag/config merge feeds directly into the
@@ -39,24 +34,30 @@ type specAuth = specsource.Auth
 type remoteSpecOptions struct {
 	// allowHTTP permits http:// URLs (opt-in; https is the default).
 	allowHTTP bool
-	// auth is nil for an unauthenticated fetch (Phase 1 MVP).
+	// maxBytes overrides the size limits for remote and local specs when
+	// positive.
+	maxBytes int64
+	// auth is nil for an unauthenticated fetch.
 	auth *specAuth
-	// skipHostCheck bypasses the SSRF host guard for unit tests that serve a
-	// spec from httptest (127.0.0.1, which the guard rejects). The CLI never
-	// sets it; it exists solely to make fetchRemoteSpec testable.
-	skipHostCheck bool
 }
 
 // shared converts the CLI option carrier into the shared fetch options. The
-// private-IP escape hatch has no flag; like the MCP it is read from
-// EIDOS_SPEC_ALLOW_PRIVATE=1 at fetch time.
-func (o remoteSpecOptions) shared() specsource.Options {
-	return specsource.Options{
-		AllowHTTP:     o.allowHTTP,
-		AllowPrivate:  os.Getenv("EIDOS_SPEC_ALLOW_PRIVATE") == "1",
-		SkipHostCheck: o.skipHostCheck,
-		Auth:          o.auth,
+// EIDOS_SPEC_* environment variables work the same way for the CLI and the MCP
+// server; a flag wins over its variable.
+func (o remoteSpecOptions) shared() (specsource.Options, error) {
+	opts := specsource.Options{MaxLocalBytes: defaultMaxLocalSpecBytes}
+	if err := opts.ApplyEnv(); err != nil {
+		return specsource.Options{}, err
 	}
+	opts.Auth = o.auth
+	opts.AllowHTTP = opts.AllowHTTP || o.allowHTTP
+	if o.maxBytes < 0 {
+		return specsource.Options{}, fmt.Errorf("--spec-max-bytes must be positive")
+	}
+	if o.maxBytes > 0 {
+		opts.MaxBytes, opts.MaxLocalBytes = o.maxBytes, o.maxBytes
+	}
+	return opts, nil
 }
 
 // remoteSpecFlags carries the opt-in remote-spec options shared by the generate
@@ -64,6 +65,7 @@ func (o remoteSpecOptions) shared() specsource.Options {
 // names, never values; the loader reads them at fetch time.
 type remoteSpecFlags struct {
 	allowHTTP       bool
+	maxBytes        int64
 	authScheme      string
 	tokenEnv        string
 	usernameEnv     string
@@ -77,7 +79,8 @@ type remoteSpecFlags struct {
 
 // registerRemoteSpecFlags binds the --spec-* flags on a command.
 func (f *remoteSpecFlags) register(cmd *cobra.Command) {
-	cmd.Flags().BoolVar(&f.allowHTTP, "spec-allow-http", false, "Permit http:// spec URLs (https is the default for remote specs)")
+	cmd.Flags().BoolVar(&f.allowHTTP, "spec-allow-http", false, "Permit http:// spec and token URLs (https is the default). Spec credentials are then sent unencrypted")
+	cmd.Flags().Int64Var(&f.maxBytes, "spec-max-bytes", 0, "Maximum spec size in bytes (default 104857600 for a local file, 10485760 for a URL; also settable with EIDOS_SPEC_MAX_BYTES)")
 	cmd.Flags().StringVar(&f.authScheme, "spec-auth-scheme", "", "Authenticate a remote spec fetch: bearer, basic, apiKey, or oauth2-client-credentials (credential values come from environment variables, never flags)")
 	cmd.Flags().StringVar(&f.tokenEnv, "spec-token-env", "", "Environment variable holding the bearer token for --spec-auth-scheme bearer")
 	cmd.Flags().StringVar(&f.usernameEnv, "spec-username-env", "", "Environment variable holding the username for --spec-auth-scheme basic")
@@ -93,7 +96,7 @@ func (f *remoteSpecFlags) register(cmd *cobra.Command) {
 // into the loader's options. Only non-empty flag values override config so an
 // absent flag inherits the config's auth section.
 func (f *remoteSpecFlags) options(cfg *config.Config) remoteSpecOptions {
-	opts := remoteSpecOptions{allowHTTP: f.allowHTTP}
+	opts := remoteSpecOptions{allowHTTP: f.allowHTTP, maxBytes: f.maxBytes}
 	auth := &specAuth{
 		Scheme:          f.authScheme,
 		HeaderName:      f.headerName,
@@ -141,25 +144,18 @@ func (f *remoteSpecFlags) options(cfg *config.Config) remoteSpecOptions {
 	return opts
 }
 
-// isRemoteSpecURL reports whether specArg names a remote http(s) URL rather
-// than a local file path. Non-http(s) schemes (e.g. file://, ftp://) are not
-// treated as remote and fall through to the local-file path, which reports a
-// sensible file-read error.
-func isRemoteSpecURL(specArg string) bool {
-	return specsource.IsURL(specArg)
-}
-
 // loadSpecBytes loads the spec named by specArg: a local file via the shared
 // resolver (the historical path) or a remote URL via a hardened HTTP fetch. It
 // returns the raw bytes and the HTTP Content-Type (empty for local files) so
 // callers can route JSON vs YAML parsing. The fetch runs on ctx so a Ctrl-C
-// aborts it (N-53). Credentials never appear in returned errors.
+// aborts it. Credentials never appear in returned errors.
 func loadSpecBytes(ctx context.Context, specArg string, opts remoteSpecOptions) ([]byte, string, error) {
-	return specsource.LoadSpec(ctx, specArg, opts.shared())
-}
-
-// fetchRemoteSpec downloads a remote spec URL through a freshly hardened
-// client. It returns the response body and the HTTP Content-Type header.
-func fetchRemoteSpec(ctx context.Context, rawURL string, opts remoteSpecOptions) ([]byte, string, error) {
-	return specsource.FetchURL(ctx, rawURL, opts.shared())
+	if specArg == "-" {
+		return nil, "", fmt.Errorf(`reading the spec from standard input with "-" is not supported; pass a file path, such as /dev/stdin`)
+	}
+	shared, err := opts.shared()
+	if err != nil {
+		return nil, "", err
+	}
+	return specsource.LoadSpec(ctx, specArg, shared)
 }

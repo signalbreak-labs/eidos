@@ -1,0 +1,20 @@
+provider:
+    name: mycloud-data
+    display_name: terraform-provider-mycloud-data
+    version: 0.1.0
+    description: Sample API for the fictional MyCloud provider, exposing data sets, fields, and record search.
+    protocol_version: 6
+servers:
+    - url: https://api.mycloud.example/v1
+datasource_overrides:
+    - operation: listDataSets
+      datasource_name: list_data_sets
+      description: List available data sets
+    - operation: listFields
+      datasource_name: list_fields
+      description: List fields for a data set version
+action_overrides:
+    - operation: searchRecords
+      name: search_records
+      description: Search records in a data set
+generate_terraform_tests: false

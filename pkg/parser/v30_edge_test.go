@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"encoding/json"
 	"testing"
 )
 
@@ -175,7 +176,7 @@ func TestConvertV30Edge_ParameterFields(t *testing.T) {
 	if p.Name != "id" || p.In != "query" || p.Description != "the id" || !p.Required || p.Deprecated || !p.AllowEmptyValue {
 		t.Errorf("param base fields = %+v", p)
 	}
-	if p.Style != "simple" || p.Explode || !p.AllowReserved {
+	if p.Style != "simple" || explodes(&p) || !p.AllowReserved {
 		t.Errorf("param style fields = %+v", p)
 	}
 	if p.Schema == nil || p.Schema.Type != "integer" {
@@ -243,7 +244,7 @@ func TestConvertV30Edge_Link(t *testing.T) {
 // TestConvertV30Edge_ZeroBounds asserts that schema constraints declared with
 // a zero value parse as present pointers, not as absent: `minimum: 0`
 // genuinely forbids negative values and must survive to the generated
-// validator (G39).
+// validator.
 func TestConvertV30Edge_ZeroBounds(t *testing.T) {
 	data := []byte(`openapi: 3.0.1
 info:
@@ -290,7 +291,7 @@ components:
 	if props == nil {
 		t.Fatal("Meter properties missing")
 	}
-	checkFloatPtr := func(name string, got *float64, want float64) {
+	checkNumberPtr := func(name string, got *json.Number, want json.Number) {
 		t.Helper()
 		if got == nil {
 			t.Fatalf("%s bound is nil; a declared 0 must parse as present", name)
@@ -308,8 +309,8 @@ components:
 			t.Fatalf("%s = %v, want %v", name, *got, want)
 		}
 	}
-	checkFloatPtr("minimum", props["ratio"].Minimum, 0)
-	checkFloatPtr("maximum", props["retryCeiling"].Maximum, 0)
+	checkNumberPtr("minimum", props["ratio"].Minimum, "0")
+	checkNumberPtr("maximum", props["retryCeiling"].Maximum, "0")
 	checkIntPtr("minLength", props["label"].MinLength, 0)
 	checkIntPtr("maxLength", props["code"].MaxLength, 0)
 	checkIntPtr("minItems", props["tags"].MinItems, 0)

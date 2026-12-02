@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
@@ -20,7 +20,7 @@ import (
 // validateIntBound/validatePatternProperties on a fractional exclusiveMinimum or
 // an invalid regex reachable via provider config attributes — surfaces as a
 // generation error instead of crashing the process. This mirrors the recover in
-// ResourceFile/DataSourceFile/ActionFile/EphemeralFile/ListResourceFile (M-56).
+// ResourceFile/DataSourceFile/ActionFile/EphemeralFile/ListResourceFile.
 func ProviderFile(pir ir.ProviderIR) (File, error) {
 	return ProviderFileWithClient(pir, "")
 }
@@ -47,13 +47,13 @@ func ProviderFileWithClient(pir ir.ProviderIR, clientImport string) (File, error
 // providerPackageName returns the Go identifier used for the provider struct.
 // It is lower-camelCase so the struct remains unexported, e.g. "mycloudProvider".
 // The name is sanitized so a digit-leading ProviderIR.Name (e.g. "2fa") cannot
-// produce the invalid Go identifier "2faProvider" (M-10).
+// produce the invalid Go identifier "2faProvider".
 func providerPackageName(pir ir.ProviderIR) string {
 	return naming.SanitizeGoIdentifier(naming.CamelCase(pir.Name)) + "Provider"
 }
 
 // providerModelName returns the Go identifier used for the provider config model
-// struct, e.g. "mycloudProviderModel". Sanitized for digit-leading names (M-10).
+// struct, e.g. "mycloudProviderModel". Sanitized for digit-leading names.
 func providerModelName(pir ir.ProviderIR) string {
 	return naming.SanitizeGoIdentifier(naming.CamelCase(pir.Name)) + "ProviderModel"
 }
@@ -87,20 +87,6 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 	// attributes are always emitted (see providerConfigAttributes), so the import
 	// is unconditional.
 	f.AddImport("github.com/hashicorp/terraform-plugin-framework/types", "types")
-	// The schema/validator package is referenced by schema.AddValidators when a
-	// provider config attribute or block emits a Validators field
-	// (validator.Int64/Float64/Object/Map …). Gate it precisely on the config
-	// schema so it is neither missing when a constraint is declared (M-8) nor
-	// imported unused. The log_* trace-logging attributes never carry
-	// constraints, so checking the declared ConfigSchema is equivalent to
-	// checking every rendered attribute.
-	if objectSchemaNeedsValidators(pir.ConfigSchema) {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework/schema/validator", "validator")
-	}
-	for _, imp := range standardValidatorImports(pir.ConfigSchema) {
-		f.AddImport(imp[0], imp[1])
-	}
-
 	providerStruct := providerPackageName(pir)
 	modelStruct := providerModelName(pir)
 
@@ -133,6 +119,7 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 	f.AddCommentf("%s is the generated Terraform provider implementation.", providerStruct)
 	f.AddDecl(astgen.TypeDecl(providerStruct, astgen.StructType(
 		astgen.Field("configured", astgen.Ident("bool"), ""),
+		astgen.Field("version", astgen.Ident("string"), ""),
 	)))
 
 	// Provider config model.
@@ -146,24 +133,43 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 			modelFieldTags(attr),
 		))
 	}
+	for _, block := range pir.ConfigSchema.Blocks {
+		modelFields = append(modelFields, astgen.Field(
+			naming.GoFieldName(block.Name),
+			modelBlockFieldType(block),
+			fmt.Sprintf("tfsdk:%q", block.Name),
+		))
+	}
 	f.AddDecl(astgen.TypeDecl(modelStruct, astgen.StructType(modelFields...)))
 
 	schemaValues, err := providerSchemaValues(pir)
 	if err != nil {
 		return nil, err
 	}
+	for _, imp := range schema.UsedSchemaImports(schemaValues) {
+		f.AddImport(imp[0], imp[1])
+	}
 
 	// New constructor.
-	f.AddComment("New returns a new instance of the generated provider.")
-	f.AddDecl(astgen.FuncDeclFull(
-		"New",
+	newProviderType := astgen.FuncType(
 		astgen.Params(),
 		astgen.Results(astgen.Field("", astgen.QualExpr("tfframeworkprovider", "Provider"), "")),
-		astgen.Block(astgen.Return(astgen.UnaryPtr(astgen.CompositeLit(astgen.Ident(providerStruct))))),
+	)
+	f.AddComment("New returns a constructor of the generated provider, which reports the given version.")
+	f.AddDecl(astgen.FuncDeclFull(
+		"New",
+		astgen.Params(astgen.Field("version", astgen.Ident("string"), "")),
+		astgen.Results(astgen.Field("", newProviderType, "")),
+		astgen.Block(astgen.Return(astgen.FuncLit(newProviderType, astgen.Block(
+			astgen.Return(astgen.UnaryPtr(astgen.CompositeLit(
+				astgen.Ident(providerStruct),
+				astgen.KeyValue("version", astgen.Ident("version")),
+			))),
+		)))),
 	))
 
 	// Metadata method.
-	f.AddComment("Metadata returns the provider type name.")
+	f.AddComment("Metadata returns the provider type name and version.")
 	f.AddDecl(astgen.MethodDecl(
 		"Metadata", "p", astgen.StarExpr(astgen.Ident(providerStruct)),
 		astgen.Params(
@@ -175,6 +181,10 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 		astgen.Block(astgen.AssignStmt(
 			[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "TypeName")},
 			[]ast.Expr{astgen.Lit(providerTypeName(pir))},
+			token.ASSIGN,
+		), astgen.AssignStmt(
+			[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "Version")},
+			[]ast.Expr{astgen.Selector(astgen.Ident("p"), "version")},
 			token.ASSIGN,
 		)),
 	))
@@ -200,7 +210,7 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 	))
 
 	// Configure method.
-	wireClient := clientImport != "" && (AnyResourceWired(pir.Resources) || AnyDataSourceWired(pir.DataSources) || AnyEphemeralWired(pir.EphemeralResources) || AnyActionWired(pir.Actions) || AnyListResourceWired(pir.ListResources))
+	wireClient := clientImport != "" && ProviderUsesClient(pir)
 	if wireClient {
 		f.AddImport(clientImport, "client")
 	}
@@ -225,117 +235,11 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 		),
 	}
 	if wireClient {
-		// Construct the API client and hand it to resources (and future wired
-		// data sources) via the framework provider-data mechanism. An endpoint
-		// attribute, when declared, overrides the base URL baked into the
-		// client from the spec's servers — the generated acceptance tests use
-		// it to point the provider at their mock server.
-		configureBody = append(configureBody,
-			astgen.AssignSingle(astgen.Ident("opts"), astgen.CompositeLit(
-				astgen.SliceType(astgen.QualExpr("client", "ClientOption")),
-			)),
-		)
-		if providerHasEndpointAttr(pir) {
-			endpoint := astgen.Selector(astgen.Ident("config"), "Endpoint")
-			configureBody = append(configureBody, astgen.If(
-				astgen.Binary(
-					astgen.Unary(token.NOT, astgen.Call(astgen.Selector(endpoint, "IsNull"))),
-					token.LAND,
-					astgen.Unary(token.NOT, astgen.Call(astgen.Selector(endpoint, "IsUnknown"))),
-				),
-				astgen.AssignStmt(
-					[]ast.Expr{astgen.Ident("opts")},
-					[]ast.Expr{astgen.Call(
-						astgen.Ident("append"),
-						astgen.Ident("opts"),
-						astgen.Call(
-							astgen.QualExpr("client", "WithBaseURL"),
-							astgen.Call(astgen.Selector(endpoint, "ValueString")),
-						),
-					)},
-					token.ASSIGN,
-				),
-			))
-		}
-		// Construct request interceptors from the decoded auth config and add
-		// them to opts so wired resources authenticate against the API. Only
-		// scheme types with a generated interceptor (apiKey, HTTP basic/bearer,
-		// OAuth2 client_credentials) contribute here; each interceptor is
-		// guarded on its credential being set so an Optional auth attribute left
-		// unset does not send an empty credential.
-		// generator.yaml `auth:` env-var hints become fallbacks for unset
-		// credential attributes, read before the interceptor guards below.
-		envStmts, err := authEnvFallbackStmts(pir.SecurityIR.Schemes)
+		clientStmts, err := clientConfigureStmts(f, pir)
 		if err != nil {
 			return nil, err
 		}
-		if len(envStmts) > 0 {
-			f.AddImport("os", "")
-			configureBody = append(configureBody, envStmts...)
-		}
-		authStmts, err := authConfigureStmts(pir.SecurityIR.Schemes)
-		if err != nil {
-			return nil, err
-		}
-		configureBody = append(configureBody, authStmts...)
-		// Several global security requirements are OR'd alternatives (any one
-		// suffices). Hand them to the client so requests without a
-		// per-operation selection apply the first fully configured
-		// alternative rather than every configured scheme.
-		if len(pir.SecurityIR.DefaultRequirements) > 1 && len(authStmts) > 0 {
-			configureBody = append(configureBody, astgen.AssignStmt(
-				[]ast.Expr{astgen.Ident("opts")},
-				[]ast.Expr{astgen.Call(
-					astgen.Ident("append"),
-					astgen.Ident("opts"),
-					astgen.Call(
-						astgen.QualExpr("client", "WithDefaultSecurity"),
-						securityAlternativesArgs(securityAlternatives(pir.SecurityIR.DefaultRequirements))...,
-					),
-				)},
-				token.ASSIGN,
-			))
-		}
-		// Wire HTTP trace logging: build a client.LoggingConfig from the
-		// generator-owned log_* attributes (over generator.yaml defaults baked
-		// from ClientIR.Logging) and attach it when a log file is configured.
-		configureBody = append(configureBody, loggingConfigureStmts(pir)...)
-		// Wire TLS verification control: when the practitioner sets the
-		// generator-owned tls_skip_verify attribute, attach
-		// client.WithTLSSkipVerify so the client disables certificate
-		// verification.
-		configureBody = append(configureBody, tlsConfigureStmts(pir)...)
-		configureBody = append(configureBody,
-			astgen.AssignSingle(astgen.Ident("c"), astgen.Call(
-				astgen.QualExpr("client", "New"),
-				astgen.Ellipsis(astgen.Ident("opts")),
-			)),
-			astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "DataSourceData")},
-				[]ast.Expr{astgen.Ident("c")},
-				token.ASSIGN,
-			),
-			astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "ResourceData")},
-				[]ast.Expr{astgen.Ident("c")},
-				token.ASSIGN,
-			),
-			astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "EphemeralResourceData")},
-				[]ast.Expr{astgen.Ident("c")},
-				token.ASSIGN,
-			),
-			astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "ActionData")},
-				[]ast.Expr{astgen.Ident("c")},
-				token.ASSIGN,
-			),
-			astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "ListResourceData")},
-				[]ast.Expr{astgen.Ident("c")},
-				token.ASSIGN,
-			),
-		)
+		configureBody = append(configureBody, clientStmts...)
 	}
 	configureBody = append(configureBody, astgen.AssignStmt(
 		[]ast.Expr{astgen.Selector(astgen.Ident("p"), "configured")},
@@ -352,6 +256,12 @@ func generateProviderFile(pir ir.ProviderIR, clientImport string) (*ast.File, er
 		astgen.Results(),
 		astgen.Block(configureBody...),
 	))
+	if wireClient {
+		for _, d := range clientConfigureDecls() {
+			f.AddComment(d.doc)
+			f.AddDecl(d.decl)
+		}
+	}
 
 	// DataSources method.
 	f.AddComment("DataSources returns the data sources registered with this provider.")
@@ -534,27 +444,20 @@ func ephemeralRegistrationBody(ephemerals []ir.EphemeralResourceIR) *ast.BlockSt
 //
 // The framework requires every registered ListResource type name to match a
 // managed Resource type name; a list resource whose type name has no matching
-// managed resource fails the whole provider schema load (G12). Only list
-// resources that pair with a managed resource are registered: the IR marks
-// them Registerable after pairListResourceRegistrations renames promoted
-// lists to their CRUD group's managed resource. The type-name check is kept
-// as a defensive fallback so an IR built without the pairing pass cannot
-// register an unpairable list.
+// managed resource fails the whole provider schema load. Only list
+// resources with a managed resource of the same type name are registered, which
+// pairListResourceRegistrations gives them by renaming promoted lists to their
+// CRUD group's managed resource.
 func listRegistrationBody(listResources []ir.ListResourceIR, resources []ir.ResourceIR) *ast.BlockStmt {
-	managed := make(map[string]struct{}, len(resources))
-	for _, r := range resources {
-		managed[r.TypeName] = struct{}{}
-	}
+	managed := managedTypeNames(resources)
 	factoryType := astgen.FuncType(
 		astgen.Params(),
 		astgen.Results(astgen.Field("", astgen.QualExpr("list", "ListResource"), "")),
 	)
 	factories := make([]ast.Expr, 0, len(listResources))
 	for _, lr := range listResources {
-		if !lr.Registerable {
-			if _, ok := managed[lr.TypeName]; !ok {
-				continue
-			}
+		if !managed[lr.TypeName] {
+			continue
 		}
 		factories = append(factories, astgen.FuncLit(
 			factoryType,
@@ -780,6 +683,27 @@ func providerConfigAttributes(pir ir.ProviderIR) []ir.AttributeIR {
 	return attrs
 }
 
+// redactedHeaders returns the headers to redact in the trace log besides the
+// client's defaults: those from generator.yaml and the headers that the spec's
+// API keys are sent in.
+func redactedHeaders(pir ir.ProviderIR) []string {
+	var headers []string
+	if l := pir.ClientIR.Logging; l != nil {
+		headers = append(headers, l.RedactHeaders...)
+	}
+	for _, scheme := range pir.SecurityIR.Schemes {
+		if scheme.Type != ir.SecuritySchemeAPIKey {
+			continue
+		}
+		in, name := apiKeyLocation(scheme)
+		listed := slices.ContainsFunc(headers, func(h string) bool { return strings.EqualFold(h, name) })
+		if strings.EqualFold(in, "header") && !listed {
+			headers = append(headers, name)
+		}
+	}
+	return headers
+}
+
 // loggingConfigureStmts builds the Configure statements that construct a
 // client.LoggingConfig from the log_* model fields — seeded with the
 // generator.yaml logging defaults baked into ClientIR.Logging — and append
@@ -821,15 +745,15 @@ func loggingConfigureStmts(pir ir.ProviderIR) []ast.Stmt {
 		if l.MaxBodyBytes > 0 {
 			litElems = append(litElems, astgen.KeyValue("MaxBodyBytes", astgen.IntLit(l.MaxBodyBytes)))
 		}
-		if len(l.RedactHeaders) > 0 {
-			redact := make([]ast.Expr, 0, len(l.RedactHeaders))
-			for _, h := range l.RedactHeaders {
-				redact = append(redact, astgen.Lit(h))
-			}
-			litElems = append(litElems, astgen.KeyValue("RedactHeaders", astgen.CompositeLit(
-				astgen.SliceType(astgen.Ident("string")), redact...,
-			)))
+	}
+	if headers := redactedHeaders(pir); len(headers) > 0 {
+		redact := make([]ast.Expr, 0, len(headers))
+		for _, h := range headers {
+			redact = append(redact, astgen.Lit(h))
 		}
+		litElems = append(litElems, astgen.KeyValue("RedactHeaders", astgen.CompositeLit(
+			astgen.SliceType(astgen.Ident("string")), redact...,
+		)))
 	}
 
 	stmts := []ast.Stmt{
@@ -838,7 +762,7 @@ func loggingConfigureStmts(pir ir.ProviderIR) []ast.Stmt {
 		)),
 	}
 
-	// override emits `if !config.<ModelField>.IsNull() && !config.<ModelField>.IsUnknown()
+	// override emits `if !config.<ModelField>.IsNull()
 	// { loggingConfig.<TargetField> = <value> }` for a practitioner attribute,
 	// unless the provider declares a colliding config attribute of its own.
 	override := func(attrName, targetField string, value func(configField ast.Expr) ast.Expr) {
@@ -847,11 +771,7 @@ func loggingConfigureStmts(pir ir.ProviderIR) []ast.Stmt {
 		}
 		configField := astgen.Selector(astgen.Ident("config"), naming.GoFieldName(attrName))
 		stmts = append(stmts, astgen.If(
-			astgen.Binary(
-				astgen.Unary(token.NOT, astgen.Call(astgen.Selector(configField, "IsNull"))),
-				token.LAND,
-				astgen.Unary(token.NOT, astgen.Call(astgen.Selector(configField, "IsUnknown"))),
-			),
+			astgen.Unary(token.NOT, astgen.Call(astgen.Selector(configField, "IsNull"))),
 			astgen.AssignStmt(
 				[]ast.Expr{astgen.Selector(loggingConfig, targetField)},
 				[]ast.Expr{value(configField)},
@@ -907,15 +827,7 @@ func tlsConfigureStmts(pir ir.ProviderIR) []ast.Stmt {
 	field := astgen.Selector(astgen.Ident("config"), naming.GoFieldName("tls_skip_verify"))
 	return []ast.Stmt{
 		astgen.If(
-			astgen.Binary(
-				astgen.Binary(
-					astgen.Unary(token.NOT, astgen.Call(astgen.Selector(field, "IsNull"))),
-					token.LAND,
-					astgen.Unary(token.NOT, astgen.Call(astgen.Selector(field, "IsUnknown"))),
-				),
-				token.LAND,
-				astgen.Call(astgen.Selector(field, "ValueBool")),
-			),
+			astgen.Call(astgen.Selector(field, "ValueBool")),
 			astgen.AssignStmt(
 				[]ast.Expr{astgen.Ident("opts")},
 				[]ast.Expr{astgen.Call(
@@ -936,7 +848,9 @@ func providerAttributeExprWithPath(attr ir.AttributeIR, parentPath string) ast.E
 	path := fullAttrPath(parentPath, attr.Name)
 	expr := frameworkAttributeExpr(attr, path)
 	if expr == nil {
-		expr = astgen.CompositeLit(astgen.QualExpr("schema", "StringAttribute"))
+		// validateProviderConfig rejects everything that has no expression. A
+		// made-up type here would not match the model field's.
+		panic(fmt.Sprintf("provider config attribute %q has no framework type", path))
 	}
 	return expr
 }
@@ -958,15 +872,15 @@ func frameworkAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Expr {
 		// framework's own guidance. An enclosing collection's
 		// ContainsNestedDynamic check promotes any collection ancestor, so this
 		// DynamicAttribute is only reached in an object-or-top-level context
-		// where it is valid.
+		// where it is valid. modelFieldType makes the model field Dynamic, too.
 		if schema.ContainsNestedDynamic(elem) {
 			return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), attributeValues(attr, nil)...)
 		}
 		switch s.Collection.Kind {
 		case ir.List:
-			if schema.IsPrimitiveSchema(elem) {
+			if schema.HasElementType(elem) {
 				d := schema.AddValidators(attributeValues(attr, []ast.Expr{
-					astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+					astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 				}), attr, "List")
 				return astgen.CompositeLit(astgen.QualExpr("schema", "ListAttribute"), d...)
 			}
@@ -976,13 +890,13 @@ func frameworkAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Expr {
 						astgen.QualExpr("schema", "NestedAttributeObject"),
 						astgen.KeyValue("Attributes", nestedAttributesMapFromSchema(elem, attrPath)),
 					)),
-				}), attr, "Object")
+				}), attr, "List")
 				return astgen.CompositeLit(astgen.QualExpr("schema", "ListNestedAttribute"), d...)
 			}
 		case ir.Set:
-			if schema.IsPrimitiveSchema(elem) {
+			if schema.HasElementType(elem) {
 				d := schema.AddValidators(attributeValues(attr, []ast.Expr{
-					astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+					astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 				}), attr, "Set")
 				return astgen.CompositeLit(astgen.QualExpr("schema", "SetAttribute"), d...)
 			}
@@ -992,13 +906,13 @@ func frameworkAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Expr {
 						astgen.QualExpr("schema", "NestedAttributeObject"),
 						astgen.KeyValue("Attributes", nestedAttributesMapFromSchema(elem, attrPath)),
 					)),
-				}), attr, "Object")
+				}), attr, "Set")
 				return astgen.CompositeLit(astgen.QualExpr("schema", "SetNestedAttribute"), d...)
 			}
 		case ir.Map:
-			if schema.IsPrimitiveSchema(elem) {
+			if schema.HasElementType(elem) {
 				d := schema.AddValidators(attributeValues(attr, []ast.Expr{
-					astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+					astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 				}), attr, "Map")
 				return astgen.CompositeLit(astgen.QualExpr("schema", "MapAttribute"), d...)
 			}
@@ -1008,36 +922,20 @@ func frameworkAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Expr {
 						astgen.QualExpr("schema", "NestedAttributeObject"),
 						astgen.KeyValue("Attributes", nestedAttributesMapFromSchema(elem, attrPath)),
 					)),
-				}), attr, "Object")
+				}), attr, "Map")
 				return astgen.CompositeLit(astgen.QualExpr("schema", "MapNestedAttribute"), d...)
 			}
 		}
 	}
 
-	// Primitive types.
-	if s.Type != "" {
-		switch s.Type {
-		case ir.TypeString:
-			d := schema.AddValidators(attributeValues(attr, nil), attr, "String")
-			return astgen.CompositeLit(astgen.QualExpr("schema", "StringAttribute"), d...)
-		case ir.TypeInt:
-			d := schema.AddValidators(attributeValues(attr, nil), attr, "Int64")
-			return astgen.CompositeLit(astgen.QualExpr("schema", "Int64Attribute"), d...)
-		case ir.TypeFloat:
-			d := schema.AddValidators(attributeValues(attr, nil), attr, "Float64")
-			return astgen.CompositeLit(astgen.QualExpr("schema", "Float64Attribute"), d...)
-		case ir.TypeBool:
-			d := schema.AddValidators(attributeValues(attr, nil), attr, "Bool")
-			return astgen.CompositeLit(astgen.QualExpr("schema", "BoolAttribute"), d...)
-		case ir.TypeDynamic:
-			return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), attributeValues(attr, nil)...)
-		}
+	if expr := frameworkPrimitiveAttributeExpr(attr); expr != nil {
+		return expr
 	}
 
 	// Union types (oneOf/anyOf): a discriminated union renders via the
 	// dynamic-union strategy as a SingleNestedAttribute merging all variant
-	// fields plus the discriminator attribute, with a DiscriminatorValidator
-	// (D2); any other union falls back to DynamicAttribute because the
+	// fields plus the discriminator attribute, with a DiscriminatorValidator;
+	// any other union falls back to DynamicAttribute because the
 	// plugin-framework provider schema has no first-class union attribute. When
 	// a schema has both Type and Union set, the primitive Type branch wins.
 	if s.Union != nil {
@@ -1062,6 +960,28 @@ func frameworkAttributeExpr(attr ir.AttributeIR, attrPath string) ast.Expr {
 	return nil
 }
 
+// frameworkPrimitiveAttributeExpr returns the expression for an attribute of a
+// primitive type, or nil for other attributes.
+func frameworkPrimitiveAttributeExpr(attr ir.AttributeIR) ast.Expr {
+	switch attr.Schema.Type {
+	case ir.TypeString:
+		d := schema.AddValidators(attributeValues(attr, nil), attr, "String")
+		return astgen.CompositeLit(astgen.QualExpr("schema", "StringAttribute"), d...)
+	case ir.TypeInt:
+		d := schema.AddValidators(attributeValues(attr, nil), attr, "Int64")
+		return astgen.CompositeLit(astgen.QualExpr("schema", "Int64Attribute"), d...)
+	case ir.TypeFloat:
+		d := schema.AddValidators(attributeValues(attr, nil), attr, "Float64")
+		return astgen.CompositeLit(astgen.QualExpr("schema", "Float64Attribute"), d...)
+	case ir.TypeBool:
+		d := schema.AddValidators(attributeValues(attr, nil), attr, "Bool")
+		return astgen.CompositeLit(astgen.QualExpr("schema", "BoolAttribute"), d...)
+	case ir.TypeDynamic:
+		return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), attributeValues(attr, nil)...)
+	}
+	return nil
+}
+
 // providerBlockExpr returns an ast.Expr for a provider/schema Block.
 // parentPath is the dotted path of the enclosing attribute and is propagated to
 // the block's nested attribute maps.
@@ -1079,8 +999,12 @@ func providerBlockExpr(block ir.BlockIR, parentPath string) (ast.Expr, error) {
 	}
 
 	path := fullAttrPath(parentPath, block.Name)
-	elems := []ast.Expr{
-		astgen.KeyValue("Attributes", nestedAttributesMap(block.Schema, path)),
+	attributes := astgen.KeyValue("Attributes", nestedAttributesMap(block.Schema, path))
+	elems := []ast.Expr{attributes}
+	if block.NestingMode != ir.NestingSingle {
+		elems = []ast.Expr{astgen.KeyValue("NestedObject", astgen.CompositeLit(
+			astgen.QualExpr("schema", "NestedBlockObject"), attributes,
+		))}
 	}
 	if block.Description != "" {
 		elems = append(elems, astgen.KeyValue("MarkdownDescription", astgen.Lit(block.Description)))
@@ -1090,6 +1014,18 @@ func providerBlockExpr(block ir.BlockIR, parentPath string) (ast.Expr, error) {
 	}
 
 	return astgen.CompositeLit(astgen.QualExpr("schema", kind), elems...), nil
+}
+
+// modelBlockFieldType returns the model field type of a provider config block.
+func modelBlockFieldType(block ir.BlockIR) ast.Expr {
+	switch block.NestingMode {
+	case ir.NestingList:
+		return astgen.QualExpr("types", "List")
+	case ir.NestingSet:
+		return astgen.QualExpr("types", "Set")
+	default:
+		return astgen.QualExpr("types", "Object")
+	}
 }
 
 // attributeValues builds the common field dictionary for an attribute.
@@ -1151,7 +1087,7 @@ func nestedAttributesMapFromSchema(s ir.SchemaIR, parentPath string) ast.Expr {
 // conflict resolved the way the ephemeral merge does: Computed wins and Required
 // is cleared to Optional. The plugin-framework rejects an attribute that is both
 // Required and Computed at startup, so the emit path defends this invariant even
-// if hostile IR reaches it (N-25). The transformer enforces the invariant today,
+// if hostile IR reaches it. The transformer enforces the invariant today,
 // but hand-written IR or a future transformer change could violate it; an
 // attribute renderer that prefers Computed produces a framework-valid schema
 // rather than one the provider fails to load.
@@ -1161,302 +1097,6 @@ func normalizeAttributeFlags(attr ir.AttributeIR) ir.AttributeIR {
 		attr.Optional = true
 	}
 	return attr
-}
-
-// objectSchemaNeedsValidators reports whether any attribute or nested block in
-// the object schema emits a Validators field. It is used to decide whether the
-// generated file needs the schema/validator package import.
-func objectSchemaNeedsValidators(s ir.ObjectSchemaIR) bool {
-	for _, attr := range s.Attributes {
-		if schemaIRNeedsValidators(attr.Schema) {
-			return true
-		}
-		if attrNeedsStandardValidators(attr) {
-			return true
-		}
-	}
-	for _, block := range s.Blocks {
-		if blockNeedsValidators(block) {
-			return true
-		}
-	}
-	return false
-}
-
-// attrNeedsStandardValidators reports whether the attribute emits at least one
-// standard framework-validators library call (OneOf, Between, LengthBetween,
-// RegexMatches, collection size/element validators) derived from a spec
-// constraint. It is gated on user-settable attributes: validators only run
-// against practitioner configuration, so Computed-only attributes (data source
-// result fields, response-only resources attributes) never contribute.
-func attrNeedsStandardValidators(attr ir.AttributeIR) bool {
-	if attr.Schema.Union != nil {
-		merged := schema.MergedDiscriminatedUnion(attr.Schema)
-		if merged == nil {
-			// A non-merged union renders as a DynamicAttribute with no
-			// Validators.
-			return false
-		}
-		// A merged discriminated union renders its variant attributes inside a
-		// SingleNestedAttribute, so those nested attributes' validators
-		// contribute too.
-		return objectSchemaNeedsValidators(ir.ObjectSchemaIR{Attributes: merged.Attributes, Blocks: merged.Blocks})
-	}
-	return schema.HasStandardValidators(attr, attributeValidatorKind(attr.Schema))
-}
-
-// schemaIRNeedsValidators reports whether the given schema emits a Validators
-// field when rendered as a Terraform plugin-framework attribute. It mirrors the
-// render-kind decision in the framework attribute renderers and the per-kind
-// validator expr functions in validators.go, so the schema/validator import is
-// registered only when a validator.<Kind> slice is actually emitted.
-//
-// Kinds that never emit validators (String, Bool, List, Set, Dynamic) return
-// false. Notably, union schemas render as DynamicAttribute with no Validators,
-// so a Union.Discriminator never emits a validator here (discriminator
-// validation is currently dropped — see H-9); and PatternProperties only emits
-// when the schema renders as a Map attribute (Map-of-primitive).
-func schemaIRNeedsValidators(s ir.SchemaIR) bool {
-	if schemaEmitsValidators(s) {
-		return true
-	}
-	if s.Collection != nil {
-		// A collection whose element is, or contains at any depth, a dynamic
-		// renders as a DynamicAttribute with no Validators field — mirroring
-		// frameworkAttributeExpr's ContainsNestedDynamic early return — so it
-		// must not contribute a validator import (M-9): importing schema/validator
-		// for such a collection would leave it unused and break the generated
-		// provider's compile. Object-like elements (after union normalization)
-		// render their nested attributes in a map, each of which may emit
-		// validators. Primitive elements render as bare type references with no
-		// validators, so they are not recursed.
-		elem := schema.DynamicUnionElement(s.Collection.ElementType)
-		if !schema.ContainsNestedDynamic(elem) && schema.IsObjectLike(elem) {
-			if objectSchemaNeedsValidators(ir.ObjectSchemaIR{
-				Attributes: elem.Attributes,
-				Blocks:     elem.Blocks,
-			}) {
-				return true
-			}
-		}
-	}
-	if schema.IsObjectLike(s) {
-		return objectSchemaNeedsValidators(ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks})
-	}
-	return false
-}
-
-// schemaEmitsValidators reports whether the schema, rendered as a single
-// framework attribute, emits a non-empty Validators slice that references the
-// schema/validator package. The kind is determined by attributeValidatorKind,
-// which mirrors the framework attribute renderers; the per-kind emission check
-// delegates to the validator expr functions in validators.go.
-func schemaEmitsValidators(s ir.SchemaIR) bool {
-	switch attributeValidatorKind(s) {
-	case "Int64":
-		return len(schema.Int64ValidatorExprs(s)) > 0
-	case "Float64":
-		return len(schema.Float64ValidatorExprs(s)) > 0
-	case "Object":
-		return len(schema.ObjectValidatorExprs(s)) > 0
-	case "Map":
-		return len(schema.MapValidatorExprs(s)) > 0
-	}
-	return false
-}
-
-// attributeValidatorKind returns the validator "kind" string that the framework
-// attribute renderers pass to addValidators for the given schema, mirroring the
-// render-kind decision in frameworkResourceAttributeExpr and its siblings. The
-// kind determines which per-kind validator expr function (if any) is consulted.
-// Kinds that never emit validators (String, Bool, List, Set, Dynamic) are still
-// returned so callers can distinguish them from unrendered schemas ("").
-func attributeValidatorKind(s ir.SchemaIR) string {
-	if s.Collection != nil {
-		elem := s.Collection.ElementType
-		switch s.Collection.Kind {
-		case ir.List:
-			if schema.IsPrimitiveSchema(elem) {
-				return "List"
-			}
-			if schema.IsObjectLike(elem) {
-				return "Object"
-			}
-		case ir.Set:
-			if schema.IsPrimitiveSchema(elem) {
-				return "Set"
-			}
-			if schema.IsObjectLike(elem) {
-				return "Object"
-			}
-		case ir.Map:
-			if schema.IsPrimitiveSchema(elem) {
-				return "Map"
-			}
-			if schema.IsObjectLike(elem) {
-				return "Object"
-			}
-		}
-	}
-	if s.Type != "" {
-		switch s.Type {
-		case ir.TypeString:
-			return "String"
-		case ir.TypeInt:
-			return "Int64"
-		case ir.TypeFloat:
-			return "Float64"
-		case ir.TypeBool:
-			return "Bool"
-		case ir.TypeDynamic:
-			return "Dynamic"
-		}
-	}
-	if s.Union != nil {
-		// A discriminated union renders as a SingleNestedAttribute via the
-		// dynamic-union strategy (D2), so its validators attach through the
-		// "Object" path; any other union renders as DynamicAttribute with no
-		// validators.
-		if schema.MergedDiscriminatedUnion(s) != nil {
-			return "Object"
-		}
-		return "Dynamic"
-	}
-	if schema.IsObjectLike(s) {
-		return "Object"
-	}
-	return ""
-}
-
-// blockNeedsValidators reports whether a nested block emits block-size validators
-// or contains attributes/blocks that emit validators.
-func blockNeedsValidators(block ir.BlockIR) bool {
-	if block.MinItems != nil || block.MaxItems != nil {
-		return true
-	}
-	return objectSchemaNeedsValidators(block.Schema)
-}
-
-// blockValidatorPackageImports returns which framework-validators subpackages are
-// needed by blocks in the schema (listvalidator for list blocks, setvalidator for
-// set blocks) because of MinItems/MaxItems constraints.
-func blockValidatorPackageImports(s ir.ObjectSchemaIR) (needsList, needsSet bool) {
-	for _, block := range s.Blocks {
-		if block.MinItems != nil || block.MaxItems != nil {
-			switch block.NestingMode {
-			case ir.NestingList:
-				needsList = true
-			case ir.NestingSet:
-				needsSet = true
-			}
-		}
-		nl, ns := blockValidatorPackageImports(block.Schema)
-		if nl {
-			needsList = true
-		}
-		if ns {
-			needsSet = true
-		}
-	}
-	return
-}
-
-// standardValidatorImportPaths maps a framework-validators subpackage alias
-// (or "regexp") to its import path, for the standard schema-constraint
-// validators emitted by schema.AddValidators.
-func standardValidatorImportPath(alias string) string {
-	if alias == "regexp" {
-		return "regexp"
-	}
-	return "github.com/hashicorp/terraform-plugin-framework-validators/" + alias
-}
-
-// standardValidatorImports returns the (import path, alias) pairs the standard
-// validators (stringvalidator.OneOf, int64validator.Between, …) require for an
-// object schema, sorted by alias for deterministic output. The walk mirrors
-// the render decision — only attributes that actually render through an
-// AddValidators call with a matching kind contribute — so an alias is never
-// registered without a referencing expression (an unused import would fail the
-// generated provider's compilation).
-func standardValidatorImports(s ir.ObjectSchemaIR) [][2]string {
-	seen := make(map[string]bool)
-	var aliases []string
-	collectStandardValidatorImports(s, func(alias string) {
-		if alias == "" || seen[alias] {
-			return
-		}
-		seen[alias] = true
-		aliases = append(aliases, alias)
-	})
-	sort.Strings(aliases)
-	out := make([][2]string, 0, len(aliases))
-	for _, alias := range aliases {
-		out = append(out, [2]string{standardValidatorImportPath(alias), alias})
-	}
-	return out
-}
-
-// collectStandardValidatorImports walks an object schema's attributes and
-// blocks, invoking add for each framework-validators alias (or "regexp") the
-// standard validators reference. It mirrors attributeValidatorKind and the
-// nested-shape recursion in schemaIRNeedsValidators so the alias set matches
-// what the renderers actually emit.
-func collectStandardValidatorImports(s ir.ObjectSchemaIR, add func(alias string)) {
-	for _, attr := range s.Attributes {
-		collectAttrStandardValidatorImports(attr, add)
-	}
-	for _, block := range s.Blocks {
-		collectStandardValidatorImports(block.Schema, add)
-	}
-}
-
-// collectAttrStandardValidatorImports contributes the standard-validator
-// imports for one attribute and recurses into the shapes whose nested
-// attributes also render through AddValidators: object-like attributes,
-// merged discriminated unions (rendered as a merged SingleNestedAttribute),
-// and collections with object-like elements. Non-merged unions render as
-// DynamicAttribute with no validators, and dynamic-element collections are
-// promoted to DynamicAttribute by the renderer (G12), so neither contributes.
-func collectAttrStandardValidatorImports(attr ir.AttributeIR, add func(alias string)) {
-	sch := attr.Schema
-	if sch.Union != nil {
-		if merged := schema.MergedDiscriminatedUnion(sch); merged != nil {
-			collectStandardValidatorImports(ir.ObjectSchemaIR{Attributes: merged.Attributes, Blocks: merged.Blocks}, add)
-		}
-		return
-	}
-	kind := attributeValidatorKind(sch)
-	for _, alias := range schema.StandardValidatorPackages(attr, kind) {
-		add(alias)
-	}
-	if sch.Collection != nil {
-		elem := schema.DynamicUnionElement(sch.Collection.ElementType)
-		if !schema.ContainsNestedDynamic(elem) && schema.IsObjectLike(elem) {
-			collectStandardValidatorImports(ir.ObjectSchemaIR{Attributes: elem.Attributes, Blocks: elem.Blocks}, add)
-		}
-	}
-	if schema.IsObjectLike(sch) {
-		collectStandardValidatorImports(ir.ObjectSchemaIR{Attributes: sch.Attributes, Blocks: sch.Blocks}, add)
-	}
-}
-
-// objectSchemaNeedsBlockSizeValidators reports whether any block at any depth in
-// the object schema has a MinItems/MaxItems constraint, which is the only
-// condition under which the schema/validator package is referenced by block
-// size validators ([]validator.List / []validator.Set). It is used by renderers
-// whose attributes never emit per-attribute validators (datasource, ephemeral)
-// to gate the schema/validator import precisely, avoiding "imported and not
-// used" when only attributes (not blocks) carry validator-bearing constraints.
-func objectSchemaNeedsBlockSizeValidators(s ir.ObjectSchemaIR) bool {
-	for _, block := range s.Blocks {
-		if block.MinItems != nil || block.MaxItems != nil {
-			return true
-		}
-		if objectSchemaNeedsBlockSizeValidators(block.Schema) {
-			return true
-		}
-	}
-	return false
 }
 
 // primitiveAttrType maps an IR primitive type to its Terraform Plugin Go attr.Type.
@@ -1490,7 +1130,7 @@ func modelFieldType(attr ir.AttributeIR) ast.Expr {
 
 	// Union types and TypeNull are represented in the model as Dynamic values
 	// because the model cannot express a static type for them — except a
-	// discriminated union, which renders as a SingleNestedAttribute (D2) and
+	// discriminated union, which renders as a SingleNestedAttribute and
 	// therefore needs a types.Object model field.
 	if s.Union != nil || s.Type == ir.TypeNull {
 		if s.Union != nil && schema.MergedDiscriminatedUnion(s) != nil {
@@ -1503,9 +1143,7 @@ func modelFieldType(attr ir.AttributeIR) ast.Expr {
 		// The schema generator degrades a collection to a DynamicAttribute when
 		// its element cannot be rendered as a typed framework collection: when
 		// the element is a union (collapsed to dynamic via DynamicUnionElement),
-		// is dynamic/null, is a nested collection (the list-element builder
-		// cannot render list-of-list, so the schema falls back to
-		// DynamicAttribute via G2), or contains a dynamic at any depth
+		// is dynamic/null, or contains a dynamic at any depth
 		// (fwtype.ContainsCollectionWithDynamic rejects it). The model field
 		// type must track that predicate exactly so the tfsdk Go field type
 		// matches the schema attribute type — a types.List field under a
@@ -1513,7 +1151,7 @@ func modelFieldType(attr ir.AttributeIR) ast.Expr {
 		// dataSourceCollectionAttributeExpr and its resource/ephemeral/action
 		// peers, which use DynamicUnionElement + ContainsNestedDynamic.
 		elem := schema.DynamicUnionElement(s.Collection.ElementType)
-		if elem.Collection != nil || schema.ContainsNestedDynamic(elem) {
+		if schema.ContainsNestedDynamic(elem) {
 			return astgen.QualExpr("types", "Dynamic")
 		}
 		switch s.Collection.Kind {
@@ -1551,43 +1189,48 @@ func modelFieldType(attr ir.AttributeIR) ast.Expr {
 }
 
 // modelFieldTags returns the struct tags for a model field: the tfsdk tag
-// (the Terraform attribute name) plus a json tag carrying the wire name when it
-// differs, so the JSON converter can emit/read the API's original property name
-// (G18).
+// (the Terraform attribute name) plus a jsonname tag carrying the wire name when it
+// differs, so the JSON converter can emit/read the API's original property name.
 func modelFieldTags(attr ir.AttributeIR) string {
 	tags := fmt.Sprintf("tfsdk:%q", attr.Name)
 	if attr.WireName != "" && attr.WireName != attr.Name {
-		tags += fmt.Sprintf(" json:%q", attr.WireName)
+		// Not "json": encoding/json never sees the models, and go vet
+		// rejects two fields with the same json name. Attributes for the
+		// request and the response value of one property have that.
+		tags += fmt.Sprintf(" jsonname:%q", attr.WireName)
 	}
 	if attr.WirePath != "" {
 		tags += fmt.Sprintf(" jsonpath:%q", attr.WirePath)
+	}
+	if attr.WireDirection != "" {
+		tags += fmt.Sprintf(" jsondir:%q", attr.WireDirection)
 	}
 	return tags
 }
 
 // resourceStructName returns the generated resource struct name for an IR resource.
 func resourceStructName(r ir.ResourceIR) string {
-	return naming.GoTypeName(r.Name) + "Resource"
+	return constructTypeStem(kindResourceFile, r.Name) + "Resource"
 }
 
 // dataSourceStructName returns the generated data source struct name.
 func dataSourceStructName(ds ir.DataSourceIR) string {
-	return naming.GoTypeName(ds.Name) + "DataSource"
+	return constructTypeStem(kindDataSourceFile, ds.Name) + "DataSource"
 }
 
 // functionStructName returns the generated function struct name.
 func functionStructName(fn ir.FunctionIR) string {
-	return naming.GoTypeName(fn.Name) + "Function"
+	return constructTypeStem(kindFunctionFile, fn.Name) + "Function"
 }
 
 // ephemeralResourceStructName returns the generated ephemeral resource struct name.
 func ephemeralResourceStructName(er ir.EphemeralResourceIR) string {
-	return naming.GoTypeName(er.Name) + "EphemeralResource"
+	return constructTypeStem(kindEphemeralFile, er.Name) + "EphemeralResource"
 }
 
 // listResourceStructName returns the generated list resource struct name.
 func listResourceStructName(lr ir.ListResourceIR) string {
-	return naming.GoTypeName(lr.Name) + "ListResource"
+	return constructTypeStem(kindListFile, lr.Name) + "ListResource"
 }
 
 // litOrOmit returns the trimmed string as an ast.Expr, or nil when the input

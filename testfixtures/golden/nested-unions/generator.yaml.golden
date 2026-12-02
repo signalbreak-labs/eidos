@@ -1,0 +1,19 @@
+provider:
+    name: nested-unions
+    display_name: terraform-provider-nested-unions
+    version: 0.1.0
+    protocol_version: 6
+servers:
+    - url: https://api.example.com
+resource_overrides:
+    - operation: createGroup
+      resource_name: group
+      id_attribute: name
+      import_format: '{name}'
+      computed_attributes:
+        - match
+        - string
+        - match_rule
+        - value
+      description: Manages the group resource.
+generate_terraform_tests: false

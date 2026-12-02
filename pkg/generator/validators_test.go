@@ -2,7 +2,7 @@ package generator
 
 import (
 	"bytes"
-	"fmt"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/signalbreak-labs/eidos/pkg/generator/internal/schema"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
@@ -39,8 +38,8 @@ func TestValidatorsFile_NoValidators(t *testing.T) {
 // multipleOf constraints cause the corresponding float64/int64 validators to be
 // generated.
 func TestValidatorsFile_ExclusiveBounds(t *testing.T) {
-	floatVal := 1.5
-	intVal := 7.0
+	floatVal := json.Number("1.5")
+	intVal := json.Number("7")
 	providerIR := ir.ProviderIR{
 		Name:     "mycloud",
 		TypeName: "mycloud",
@@ -81,86 +80,7 @@ func TestValidatorsFile_ExclusiveBounds(t *testing.T) {
 		"type float64ExclusiveMinimumValidator struct",
 		"type float64ExclusiveMaximumValidator struct",
 		"type float64MultipleOfValidator struct",
-		"type int64ExclusiveMinimumValidator struct",
-		"type int64ExclusiveMaximumValidator struct",
 		"type int64MultipleOfValidator struct",
-	}
-	for _, want := range wantSubstrings {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated validators.go missing %q\n%s", want, got)
-		}
-	}
-}
-
-// TestValidatorsFile_DiscriminatorConditionalPatternProperties verifies that
-// union discriminators, conditional schemas, and patternProperties cause the
-// corresponding object/map validators to be generated.
-func TestValidatorsFile_DiscriminatorConditionalPatternProperties(t *testing.T) {
-	providerIR := ir.ProviderIR{
-		Name:     "mycloud",
-		TypeName: "mycloud",
-		ConfigSchema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{
-					Name:     "pet",
-					Optional: true,
-					Schema: ir.SchemaIR{
-						Union: &ir.UnionType{
-							Discriminator: &ir.DiscriminatorIR{
-								PropertyName: "petType",
-								Mapping:      map[string]string{"cat": "Cat", "dog": "Dog"},
-							},
-							Variants: []ir.SchemaIR{
-								{Attributes: []ir.AttributeIR{{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}}}},
-							},
-						},
-					},
-				},
-				{
-					Name:     "conditional",
-					Optional: true,
-					Schema: ir.SchemaIR{
-						Attributes: []ir.AttributeIR{
-							{Name: "a", Schema: ir.SchemaIR{Type: ir.TypeBool}},
-							{Name: "b", Schema: ir.SchemaIR{Type: ir.TypeString}},
-						},
-						IfSchema: &ir.SchemaIR{Attributes: []ir.AttributeIR{
-							{Name: "a", Schema: ir.SchemaIR{Type: ir.TypeBool, Const: schemaConstBoolPtr(true)}},
-						}},
-						ThenSchema: &ir.SchemaIR{Attributes: []ir.AttributeIR{
-							{Name: "b", Schema: ir.SchemaIR{Type: ir.TypeString, Required: true}},
-						}},
-						DependentRequired: map[string][]string{"a": {"b"}},
-					},
-				},
-				{
-					Name:     "pattern_props",
-					Optional: true,
-					Schema: ir.SchemaIR{
-						Collection: &ir.CollectionType{
-							Kind:        ir.Map,
-							ElementType: ir.SchemaIR{Type: ir.TypeString},
-						},
-						PatternProperties: map[string]*ir.SchemaIR{
-							"^prefix_": {Type: ir.TypeString},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	file := ValidatorsFile(providerIR)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	wantSubstrings := []string{
-		"type discriminatorValidator struct",
-		"type conditionalValidator struct",
-		"type patternPropertiesValidator struct",
 	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(got, want) {
@@ -173,8 +93,8 @@ func TestValidatorsFile_DiscriminatorConditionalPatternProperties(t *testing.T) 
 // custom validator and confirms the generated validators.go compiles and the
 // provider schema validates.
 func TestValidatorsFile_SchemaValidation(t *testing.T) {
-	floatVal := 1.5
-	intVal := 7.0
+	floatVal := json.Number("1.5")
+	intVal := json.Number("7")
 	providerIR := ir.ProviderIR{
 		Name:     "mycloud",
 		TypeName: "mycloud",
@@ -233,11 +153,9 @@ func TestValidatorsFile_SchemaValidation(t *testing.T) {
 							Optional: true,
 							Schema: ir.SchemaIR{
 								Attributes: []ir.AttributeIR{
-									{Name: "a", Optional: true, Schema: ir.SchemaIR{Type: ir.TypeBool}},
+									{Name: "a", Optional: true, AlsoRequires: []string{"b"}, Schema: ir.SchemaIR{Type: ir.TypeBool}},
 									{Name: "b", Optional: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
 								},
-								IfSchema:          &ir.SchemaIR{},
-								DependentRequired: map[string][]string{"a": {"b"}},
 							},
 						},
 						{
@@ -248,9 +166,7 @@ func TestValidatorsFile_SchemaValidation(t *testing.T) {
 									Kind:        ir.Map,
 									ElementType: ir.SchemaIR{Type: ir.TypeString},
 								},
-								PatternProperties: map[string]*ir.SchemaIR{
-									"^prefix_": {Type: ir.TypeString},
-								},
+								PropertyNames: &ir.SchemaIR{Pattern: "^prefix_"},
 							},
 						},
 					},
@@ -281,142 +197,6 @@ func TestValidatorsFile_SchemaValidation(t *testing.T) {
 	if !strings.Contains(string(out), "PASS") {
 		t.Fatalf("expected test to pass, got:\n%s", out)
 	}
-}
-
-// TestValidatorsFile_Float64MultipleOfTolerance verifies the generated float64
-// multipleOf validator uses a tolerance-based remainder check instead of a
-// direct floating-point equality.
-func TestValidatorsFile_Float64MultipleOfTolerance(t *testing.T) {
-	factor := 0.1
-	pir := ir.ProviderIR{
-		Name:     "mycloud",
-		TypeName: "mycloud",
-		ConfigSchema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{
-					Name:     "float_attr",
-					Optional: true,
-					Schema: ir.SchemaIR{
-						Type:       ir.TypeFloat,
-						MultipleOf: &factor,
-					},
-				},
-			},
-		},
-	}
-
-	got := renderValidatorsFile(t, pir)
-	if !strings.Contains(got, `remainder := math.Mod(value, v.factor)`) {
-		t.Errorf("generated validators.go missing remainder declaration\n%s", got)
-	}
-	if !strings.Contains(got, `math.Abs(remainder) > 1e-09`) {
-		t.Errorf("generated validators.go missing tolerance lower-bound check\n%s", got)
-	}
-	if !strings.Contains(got, `math.Abs(remainder-v.factor) > 1e-09`) {
-		t.Errorf("generated validators.go missing tolerance upper-bound check\n%s", got)
-	}
-}
-
-// TestValidatorsFile_Float64MultipleOfZeroDiagnostic verifies the generated
-// float64 multipleOf validator reports an invalid-configuration diagnostic when
-// the factor is zero.
-func TestValidatorsFile_Float64MultipleOfZeroDiagnostic(t *testing.T) {
-	factor := 0.0
-	pir := ir.ProviderIR{
-		Name:     "mycloud",
-		TypeName: "mycloud",
-		ConfigSchema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{
-					Name:     "float_attr",
-					Optional: true,
-					Schema: ir.SchemaIR{
-						Type:       ir.TypeFloat,
-						MultipleOf: &factor,
-					},
-				},
-			},
-		},
-	}
-
-	got := renderValidatorsFile(t, pir)
-	if !strings.Contains(got, "Invalid Validator Configuration") {
-		t.Errorf("generated validators.go missing invalid-configuration diagnostic\n%s", got)
-	}
-	if !strings.Contains(got, "multipleOf factor must not be zero") {
-		t.Errorf("generated validators.go missing zero-factor message\n%s", got)
-	}
-}
-
-// TestValidatorsFile_Int64MultipleOfZeroDiagnostic verifies the generated int64
-// multipleOf validator reports an invalid-configuration diagnostic when the
-// factor is zero.
-func TestValidatorsFile_Int64MultipleOfZeroDiagnostic(t *testing.T) {
-	factor := 0.0
-	pir := ir.ProviderIR{
-		Name:     "mycloud",
-		TypeName: "mycloud",
-		ConfigSchema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{
-					Name:     "int_attr",
-					Optional: true,
-					Schema: ir.SchemaIR{
-						Type:       ir.TypeInt,
-						MultipleOf: &factor,
-					},
-				},
-			},
-		},
-	}
-
-	got := renderValidatorsFile(t, pir)
-	if !strings.Contains(got, "Invalid Validator Configuration") {
-		t.Errorf("generated validators.go missing invalid-configuration diagnostic\n%s", got)
-	}
-	if !strings.Contains(got, "multipleOf factor must not be zero") {
-		t.Errorf("generated validators.go missing zero-factor message\n%s", got)
-	}
-}
-
-// TestValidatorsFile_Int64NonIntegerBoundPanics verifies that fractional bounds
-// on integer schemas are rejected at generation time instead of being
-// silently truncated.
-func TestValidatorsFile_Int64NonIntegerBoundPanics(t *testing.T) {
-	bound := 7.5
-	defer func() {
-		r := recover()
-		if r == nil {
-			t.Fatal("expected panic for non-integer int bound")
-		}
-		if !strings.Contains(fmt.Sprint(r), "non-integer bound") {
-			t.Fatalf("unexpected panic message: %v", r)
-		}
-	}()
-	_ = schema.Int64ValidatorExprs(ir.SchemaIR{Type: ir.TypeInt, ExclusiveMinimum: &bound})
-}
-
-// TestValidatorsFile_InvalidPatternPropertiesPanics verifies that invalid
-// patternProperties regular expressions are rejected at generation time.
-func TestValidatorsFile_InvalidPatternPropertiesPanics(t *testing.T) {
-	defer func() {
-		r := recover()
-		if r == nil {
-			t.Fatal("expected panic for invalid patternProperties pattern")
-		}
-		if !strings.Contains(fmt.Sprint(r), "invalid patternProperties pattern") {
-			t.Fatalf("unexpected panic message: %v", r)
-		}
-	}()
-	_ = schema.MapValidatorExprs(ir.SchemaIR{
-		Collection: &ir.CollectionType{
-			Kind:        ir.Map,
-			ElementType: ir.SchemaIR{Type: ir.TypeString},
-		},
-		PatternProperties: map[string]*ir.SchemaIR{
-			"[invalid": {Type: ir.TypeString},
-		},
-	})
 }
 
 // TestValidatorsFile_ConditionalIfSchemaOnlyNoPlaceholder verifies that a
@@ -541,7 +321,7 @@ import (
 )
 
 func TestValidatorsSchemaValidation(t *testing.T) {
-	p := New()
+	p := New("test")()
 	var providerResp tfframeworkprovider.SchemaResponse
 	p.Schema(context.Background(), tfframeworkprovider.SchemaRequest{}, &providerResp)
 	if diags := providerResp.Schema.ValidateImplementation(context.Background()); diags.HasError() {
@@ -559,10 +339,4 @@ func TestValidatorsSchemaValidation(t *testing.T) {
 	if err := os.WriteFile(testPath, []byte(content), 0o600); err != nil {
 		t.Fatalf("write validators schema validation test: %v", err)
 	}
-}
-
-// schemaConstBoolPtr returns a pointer to a bool suitable for SchemaIR.Const.
-func schemaConstBoolPtr(v bool) *any {
-	a := any(v)
-	return &a
 }

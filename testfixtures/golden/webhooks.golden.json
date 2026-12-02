@@ -3,125 +3,137 @@
     {
       "path": ".github/workflows/release.yml",
       "reason": "GitHub Actions release workflow",
-      "body_hash": "ebc69fe3a4b0068d"
+      "sha256": "0fcfce0be4df1d23f55728be4de05b21205cef5591f6a30cbdf506452ecc4b37",
+      "same_as": "mycloud"
     },
     {
       "path": ".goreleaser.yml",
       "reason": "GoReleaser release configuration",
-      "body_hash": "8de0cbf5d01c2a68"
+      "sha256": "ecd56553ddfe7c122a31c33a54b05084be4216d409e676fe372d91e9751e2969",
+      "same_as": "mycloud"
     },
     {
       "path": "GNUmakefile",
       "reason": "build and test automation",
-      "body_hash": "771e0e9e2aefba94"
+      "sha256": "8ff8104d8cb16d7fd5f80861ce1f11f55241c54eb8361fb59f2f04912f7d2e88",
+      "same_as": "mycloud"
     },
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "87848b6da5e7f451"
+      "sha256": "1e0e84ecfb8354bd0db058115287bc40622c728d1b3b75f2b98119e077b2f3bb"
     },
     {
       "path": "docs/data-sources/list_pets.md",
       "reason": "documentation for data source list_pets",
-      "body_hash": "668b7cffe0dea40e"
+      "sha256": "c4171bb6444c5154fda285a4f24b45f47e95f8a528954d632d306bc107c90064"
     },
     {
       "path": "docs/index.md",
       "reason": "provider overview and authentication guide",
-      "body_hash": "e797479d00906577"
+      "sha256": "e0fe4a0ad139a28d2eab7fc976df424159ccb4a62ae39ccfc5d49919be794520"
     },
     {
       "path": "examples/data-sources/list_pets/data-source.tf",
       "reason": "example for data source list_pets",
-      "body_hash": "5cf8815fa57bd38e"
+      "sha256": "5d4ae199f2aea3ab9a44bfa9629689aa114f652025f262d6f8b4f77ffa229abf"
     },
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "36d7d21b36e2cda0"
+      "sha256": "e65ba88f5f52a1758cca06f99f3040ca315ea550a173b98993da025e6e32eeda"
     },
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "e23252f563e70ce6"
+      "sha256": "d16c5fef405e9b99c8829a6cea889da80153e185b137a9a2ded3e96fb48ed7d4",
+      "same_as": "link-example"
     },
     {
       "path": "internal/client/client.go",
       "reason": "generated HTTP client",
-      "body_hash": "b9f31b28016f3c61"
+      "sha256": "f92f77860077ea0610d8f6bb77fdbca9d54caba40df26b5e4221233b0eff6339",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/client_test.go",
       "reason": "generated HTTP client unit tests",
-      "body_hash": "940d24cf1640184b"
+      "sha256": "176917594d8bc35f9062b70a0142643347153b8477e535ee6607adccf5cc00d1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/errors.go",
       "reason": "typed API error helpers",
-      "body_hash": "7b69b0dda148a6d5"
+      "sha256": "0150e7fcdcb9e12c7e4106bf1a6ff6f33c20ea4f091d8038b1d63fc6777c2182",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging.go",
       "reason": "request/response trace logging",
-      "body_hash": "9defaf534cc08195"
+      "sha256": "b30898112ee5f5bad6513b73f2f13552b4036363b26b378b7e400922fa1605e1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging_test.go",
       "reason": "trace logging unit tests",
-      "body_hash": "3d1b897c8a09d762"
-    },
-    {
-      "path": "internal/client/models.go",
-      "reason": "request/response model structs",
-      "body_hash": "1efd23827e83c14f"
+      "sha256": "8551156e0f55dd5a9de7a2847cac35d26845989c2afbca4c5ab022a405554af2",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/pagination.go",
       "reason": "pagination helpers",
-      "body_hash": "6c9d24e71e7e339c"
+      "sha256": "efc5d309b5451f0d50fb6a8193ba51e9bf706033543dd64cc9a31beb73a9a1ae",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/retry.go",
       "reason": "retry logic with exponential backoff",
-      "body_hash": "bf53c919903fb008"
+      "sha256": "f5a0f1f5fd588e018cd4d2059e962a0a2bea581fb5f4e70849feedb088336252",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/data_source_list_pets.go",
       "reason": "data source webhooks-api_list_pets",
-      "body_hash": "c9ded78bb30e5f7c"
+      "sha256": "9fcc0eb8e3a2208a54c69e72237babf40c5b999ce7aa48ccf0d59e22f75bbb53"
     },
     {
       "path": "internal/provider/data_source_list_pets_test.go",
       "reason": "unit tests for data source list_pets",
-      "body_hash": "b33b6d5720afeeb1"
+      "sha256": "4daa801a05bcd01a9a306a0bfd99096af0793708937471629d589a81b32d97c5",
+      "same_as": "mycloud-pets"
     },
     {
       "path": "internal/provider/provider.go",
       "reason": "provider schema and registration",
-      "body_hash": "dfc096c5f784f3ec"
+      "sha256": "19dbb97de968d2faa2644506d61bd4c37a84ef8d675d1a153a5449943e790da3"
     },
     {
       "path": "internal/provider/provider_test.go",
       "reason": "provider-level unit tests",
-      "body_hash": "a32197ccef1d759f"
+      "sha256": "b026d0cfb59b46efa2b5066afc404ec90dd70de855fddc55652eefb60b392d7f",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/validators.go",
       "reason": "custom schema validators",
-      "body_hash": "94a192299dab9088"
+      "sha256": "783c0b154279a6e9ef28c94686e5fdc3bea0b7ab4f64646a40ebbb3c20146f16",
+      "same_as": "mycloud"
     },
     {
       "path": "main.go",
       "reason": "provider server entrypoint",
-      "body_hash": "8b6af95b72ab5c32"
+      "sha256": "c2c3163d7295edbebc55dab025d912d731474e0d2a3d33498d7ce869a45a16ad",
+      "same_as": "mycloud"
     },
     {
       "path": "terraform-registry-manifest.json",
       "reason": "Terraform Registry manifest",
-      "body_hash": "76ac85aa7f3a523b"
+      "sha256": "f809ab383cca0a5f83072981c64208cbd7fa67e986a86ee02dd2c82333221e32",
+      "same_as": "mycloud"
     }
   ],
   "warnings": [
-    "OpenAPI webhook \"newPet\" is parsed but not mapped to a Terraform construct"
+    "OpenAPI webhook \"newPet\" is parsed but not mapped to a Terraform construct",
+    "Data source \"webhooks-api_list_pets\" is not wired to a remote API endpoint"
   ]
 }

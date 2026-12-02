@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/format"
 	"go/token"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -109,7 +110,7 @@ func TestValidateStateUpgrades(t *testing.T) {
 				}
 				return r
 			}(),
-			wantErr: `rename value "missing" is not a current schema attribute`,
+			wantErr: `attribute rename target "missing" is not in the current schema`,
 		},
 		{
 			name: "rename key collides with current attribute",
@@ -120,7 +121,7 @@ func TestValidateStateUpgrades(t *testing.T) {
 				}
 				return r
 			}(),
-			wantErr: "duplicate prior attribute name",
+			wantErr: `rename of "tag" to "name" needs a name that another attribute already has`,
 		},
 		{
 			name: "duplicate rename values in same upgrade",
@@ -131,7 +132,7 @@ func TestValidateStateUpgrades(t *testing.T) {
 				}
 				return r
 			}(),
-			wantErr: "multiple renames target current attribute",
+			wantErr: `renames of "a" and "b" have the same target "name"`,
 		},
 		{
 			name: "cross-version value conflict",
@@ -144,7 +145,7 @@ func TestValidateStateUpgrades(t *testing.T) {
 				}
 				return r
 			}(),
-			wantErr: "rename value \"name\" already targeted",
+			wantErr: `attribute rename target "name" is not in schema version 1`,
 		},
 		{
 			name: "cross-version key conflict",
@@ -157,7 +158,7 @@ func TestValidateStateUpgrades(t *testing.T) {
 				}
 				return r
 			}(),
-			wantErr: "rename key \"old_name\" already used",
+			wantErr: `rename of "old_name" to "name" needs a name that another attribute already has`,
 		},
 		{
 			name: "schema version mismatch",
@@ -201,7 +202,7 @@ func TestValidateStateUpgrades(t *testing.T) {
 				}}
 				return r
 			}(),
-			wantErr: `block rename value "missing_block" is not a current schema block`,
+			wantErr: `block rename target "missing_block" is not in the current schema`,
 		},
 		{
 			name: "added attribute not in current schema",
@@ -213,7 +214,7 @@ func TestValidateStateUpgrades(t *testing.T) {
 				}}
 				return r
 			}(),
-			wantErr: `added_attributes "nonexistent" is not a current schema attribute`,
+			wantErr: `added_attributes "nonexistent" is not in the current schema`,
 		},
 		{
 			name: "added attribute also a rename target",
@@ -238,22 +239,21 @@ func TestValidateStateUpgrades(t *testing.T) {
 				}}
 				return r
 			}(),
-			wantErr: `removed_attributes "tag" is still a current schema attribute`,
+			wantErr: `removed_attributes "tag" is still in the current schema`,
 		},
 		{
 			name: "removed block collides with prior attribute name",
 			r: func() ir.ResourceIR {
 				r := base
-				// "name" is a current attribute; declaring it as a removed block
-				// synthesizes a Dynamic prior attribute named "name", colliding with
-				// the prior attribute "name".
+				// "name" is an attribute before the step too, and attributes and
+				// blocks share their names.
 				r.StateUpgrades = []ir.StateUpgradeIR{{
 					FromVersion:   0,
 					RemovedBlocks: []string{"name"},
 				}}
 				return r
 			}(),
-			wantErr: `removed block "name" collides with another prior attribute name`,
+			wantErr: `"name" would be both an attribute and a block`,
 		},
 	}
 
@@ -311,7 +311,7 @@ func TestResourceFile_StateUpgrade_SchemaValidation(t *testing.T) {
 }
 
 // TestResourceFile_StateUpgrade_ObjectAttrNoAttrImport is a regression test for
-// H-10: a resource with state upgrades plus an object-like attribute must NOT
+// A resource with state upgrades plus an object-like attribute must NOT
 // import the terraform-plugin-framework/attr package. stateUpgradeNeedsAttr
 // previously returned true whenever any attribute was object-like, registering
 // the attr import, but the only attr.-referencing paths (the defensive
@@ -342,7 +342,7 @@ func TestResourceFile_StateUpgrade_ObjectAttrNoAttrImport(t *testing.T) {
 	got := buf.String()
 
 	if strings.Contains(got, `terraform-plugin-framework/attr"`) {
-		t.Errorf("generated resource file imports attr package for state-upgrade resource with object attribute (H-10 regression); stateUpgradeNeedsAttr should be false because priorSchemaForUpgrade includes every current attribute\ncontent:\n%s", got)
+		t.Errorf("generated resource file imports attr package for state-upgrade resource with object attribute (regression); stateUpgradeNeedsAttr should be false because priorSchemaForUpgrade includes every current attribute\ncontent:\n%s", got)
 	}
 	// The state-upgrade machinery is still emitted.
 	for _, want := range []string{
@@ -357,7 +357,7 @@ func TestResourceFile_StateUpgrade_ObjectAttrNoAttrImport(t *testing.T) {
 }
 
 // TestResourceFile_StateUpgrade_ObjectAttrCompiles is a compile-time regression
-// test for H-10: a resource with state upgrades plus an object-like attribute
+// test: a resource with state upgrades plus an object-like attribute
 // must compile. Previously the unused attr import caused a build failure.
 func TestResourceFile_StateUpgrade_ObjectAttrCompiles(t *testing.T) {
 	skipIfNoNetwork(t)
@@ -392,7 +392,7 @@ func TestResourceFile_StateUpgrade_ObjectAttrCompiles(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go test failed for state-upgrade resource with object attribute (H-10 regression): %v\n%s", err, out)
+		t.Fatalf("go test failed for state-upgrade resource with object attribute (regression): %v\n%s", err, out)
 	}
 	if !strings.Contains(string(out), "PASS") {
 		t.Fatalf("expected test to pass, got:\n%s", out)
@@ -442,95 +442,48 @@ func TestResourceSchemaVersion(t *testing.T) {
 	}
 }
 
-// TestPriorSchemaForUpgrade verifies that the prior schema is computed by
-// applying reverse renames to the current schema.
-func TestPriorSchemaForUpgrade(t *testing.T) {
-	r := sampleUpgradableResourceIR()
-	prior := priorSchemaForUpgrade(r, r.StateUpgrades[0])
-
-	if len(prior.Attributes) != len(r.Schema.Attributes) {
-		t.Fatalf("prior attribute count = %d, want %d", len(prior.Attributes), len(r.Schema.Attributes))
-	}
-
-	wants := []string{"id", "old_name", "tag"}
-	for _, want := range wants {
-		found := false
-		for _, attr := range prior.Attributes {
-			if attr.Name == want {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("prior schema missing attribute %q", want)
-		}
-	}
-}
-
-// TestPriorSchemaForUpgrade_BlockChanges verifies that block renames, added
-// fields, and removed fields are modeled in the prior schema: renamed blocks
-// appear under their old name, added attributes/blocks are omitted, and removed
-// attributes/blocks are synthesized as Dynamic attributes.
-func TestPriorSchemaForUpgrade_BlockChanges(t *testing.T) {
-	r := sampleUpgradableResourceWithBlocksIR()
-	// Add an extra block to rename and an extra attribute to remove.
-	r.Schema.Blocks = append(r.Schema.Blocks, ir.BlockIR{
-		Name:        "metadata",
-		NestingMode: ir.NestingSingle,
+// TestPriorVersions verifies that each prior version undoes all the steps
+// since then: renames can form chains and swap names, a removed name can be
+// used again, and removed, added and write-only fields are left out.
+func TestPriorVersions(t *testing.T) {
+	str := ir.SchemaIR{Type: ir.TypeString}
+	r := ir.ResourceIR{
+		Name: "widget",
 		Schema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{{Name: "owner", Optional: true, Schema: ir.SchemaIR{Type: ir.TypeString}}},
+			Attributes: []ir.AttributeIR{
+				{Name: "label", Schema: str}, {Name: "a", Schema: str}, {Name: "b", Schema: str},
+				{Name: "kind", Schema: str}, {Name: "password_wo", WriteOnly: true, Schema: str},
+			},
+			Blocks: []ir.BlockIR{{Name: "config"}, {Name: "extra"}},
 		},
-	})
-	upgrade := ir.StateUpgradeIR{
-		FromVersion:       0,
-		BlockRenames:      map[string]string{"old_config": "config"},
-		AddedAttributes:   []string{"category"},
-		AddedBlocks:       []string{"metadata"},
-		RemovedAttributes: []string{"legacy_id"},
-		RemovedBlocks:     []string{"obsolete_block"},
+		StateUpgrades: []ir.StateUpgradeIR{
+			{FromVersion: 2, Renames: map[string]string{"a": "b", "b": "a"}, AddedBlocks: []string{"extra"}},
+			{FromVersion: 0, Renames: map[string]string{"title": "name"}, RemovedAttributes: []string{"kind"}, BlockRenames: map[string]string{"cfg": "settings"}},
+			{FromVersion: 1, Renames: map[string]string{"name": "label"}, AddedAttributes: []string{"kind"}, BlockRenames: map[string]string{"settings": "config"}, RemovedBlocks: []string{"old"}},
+		},
 	}
-	prior := priorSchemaForUpgrade(r, upgrade)
-
-	priorAttrNames := map[string]struct{}{}
-	for _, a := range prior.Attributes {
-		priorAttrNames[a.Name] = struct{}{}
+	if err := validateStateUpgrades(r); err != nil {
+		t.Fatal(err)
 	}
-	priorBlockNames := map[string]struct{}{}
-	for _, b := range prior.Blocks {
-		priorBlockNames[b.Name] = struct{}{}
+	versions, err := priorVersions(r)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Renamed block appears under its old name; not under the new name.
-	if _, ok := priorBlockNames["old_config"]; !ok {
-		t.Errorf("prior schema missing renamed block under old name %q", "old_config")
+	want := []priorVersion{
+		{version: 0, attrs: map[string]string{"label": "title", "a": "b", "b": "a"}, blocks: map[string]string{"config": "cfg"}},
+		{version: 1, attrs: map[string]string{"label": "name", "a": "b", "b": "a"}, blocks: map[string]string{"config": "settings"}},
+		{version: 2, attrs: map[string]string{"label": "label", "a": "b", "b": "a", "kind": "kind"}, blocks: map[string]string{"config": "config"}},
 	}
-	if _, ok := priorBlockNames["config"]; ok {
-		t.Errorf("prior schema should not contain block under new name %q (it was renamed)", "config")
+	if len(versions) != len(want) {
+		t.Fatalf("got %d versions, want %d", len(versions), len(want))
 	}
-
-	// Added attribute is omitted from the prior schema.
-	if _, ok := priorAttrNames["category"]; ok {
-		t.Errorf("prior schema should omit added attribute %q", "category")
-	}
-	// Added block is omitted from the prior schema blocks.
-	if _, ok := priorBlockNames["metadata"]; ok {
-		t.Errorf("prior schema should omit added block %q", "metadata")
-	}
-
-	// Removed attribute and removed block are synthesized as Dynamic prior
-	// attributes (carrying the old name) so historical state decodes.
-	for _, name := range []string{"legacy_id", "obsolete_block"} {
-		found := false
-		for _, a := range prior.Attributes {
-			if a.Name == name {
-				found = true
-				if a.Schema.Type != ir.TypeDynamic {
-					t.Errorf("prior attribute %q should be Dynamic, got %v", name, a.Schema.Type)
-				}
-			}
+	for i, w := range want {
+		got := versions[i]
+		if got.version != w.version || !maps.Equal(got.attrs, w.attrs) || !maps.Equal(got.blocks, w.blocks) {
+			t.Errorf("version %d = %v %v, want %v %v", got.version, got.attrs, got.blocks, w.attrs, w.blocks)
 		}
-		if !found {
-			t.Errorf("prior schema missing synthesized Dynamic attribute for removed field %q", name)
+		if len(got.schema.Attributes) != len(w.attrs) || len(got.schema.Blocks) != len(w.blocks) {
+			t.Errorf("version %d: schema = %+v", got.version, got.schema)
 		}
 	}
 }
@@ -587,31 +540,6 @@ func TestResourceFile_StateUpgrade_AddedAttribute_Render(t *testing.T) {
 	}
 	if !strings.Contains(got, "types.StringNull()") {
 		t.Errorf("generated upgrader missing types.StringNull() for added attribute\ncontent:\n%s", got)
-	}
-}
-
-// TestReverseRename verifies reverseRename.
-func TestReverseRename(t *testing.T) {
-	renames := map[string]string{"old_name": "name", "legacy_id": "id"}
-	cases := []struct {
-		current string
-		want    string
-		wantOk  bool
-	}{
-		{"name", "old_name", true},
-		{"id", "legacy_id", true},
-		{"tag", "", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.current, func(t *testing.T) {
-			got, ok := reverseRename(renames, tc.current)
-			if ok != tc.wantOk {
-				t.Errorf("reverseRename(%q) ok = %v, want %v", tc.current, ok, tc.wantOk)
-			}
-			if got != tc.want {
-				t.Errorf("reverseRename(%q) = %q, want %q", tc.current, got, tc.want)
-			}
-		})
 	}
 }
 
@@ -707,18 +635,18 @@ func TestResourceFile_StateUpgrade_WithBlocks_Render(t *testing.T) {
 		"OldName",
 		"Config",
 		"Alternatives",
-		"Tags",
+		"Labels",
 		"tfsdk:\"old_name\"",
 		"tfsdk:\"config\"",
 		"tfsdk:\"alternatives\"",
-		"tfsdk:\"tags\"",
+		"tfsdk:\"labels\"",
 		"var prior WidgetResourceModelV0",
 		"var upgraded WidgetResourceModel",
 		"upgraded.Id = prior.Id",
 		"upgraded.Name = prior.OldName",
 		"upgraded.Config = prior.Config",
 		"upgraded.Alternatives = prior.Alternatives",
-		"upgraded.Tags = prior.Tags",
+		"upgraded.Labels = prior.Labels",
 	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(got, want) {
@@ -738,33 +666,16 @@ func TestResourceFile_StateUpgrade_WithBlocks_Render(t *testing.T) {
 	}
 }
 
-// TestResourceFile_StateUpgrade_MissingBlock_NullInit_Render verifies that when a
-// block exists in the current schema but is absent from the prior schema, the
-// generated upgrader initializes it with a framework null constructor rather
-// than copying from prior state. This exercises the defensive else branch in
-// stateUpgraderFunc that depends on nullValueForBlock.
+// TestResourceFile_StateUpgrade_MissingBlock_NullInit_Render verifies that a
+// block that a prior version does not have becomes null.
 func TestResourceFile_StateUpgrade_MissingBlock_NullInit_Render(t *testing.T) {
 	r := sampleUpgradableResourceWithBlocksIR()
-	upgrade := r.StateUpgrades[0]
-	priorSchema := priorSchemaForUpgrade(r, upgrade)
-	// Simulate a migration that added the "tags" set-nested block after the prior
-	// schema version by removing it from the computed prior schema.
-	filtered := priorSchema.Blocks[:0]
-	var missingBlock *ir.BlockIR
-	for i := range priorSchema.Blocks {
-		if priorSchema.Blocks[i].Name == "tags" {
-			b := priorSchema.Blocks[i]
-			missingBlock = &b
-			continue
-		}
-		filtered = append(filtered, priorSchema.Blocks[i])
+	r.StateUpgrades[0].AddedBlocks = []string{"labels"}
+	versions, err := priorVersions(r)
+	if err != nil {
+		t.Fatal(err)
 	}
-	priorSchema.Blocks = filtered
-	if missingBlock == nil {
-		t.Fatal("expected to find tags block in prior schema")
-	}
-
-	got := renderFuncDecl(t, stateUpgraderFunc(r, upgrade, priorSchema))
+	got := renderFuncDecl(t, stateUpgraderFunc(r, versions[0]))
 
 	// Blocks that remain in the prior schema are copied directly.
 	for _, want := range []string{
@@ -778,7 +689,7 @@ func TestResourceFile_StateUpgrade_MissingBlock_NullInit_Render(t *testing.T) {
 
 	// The missing block should be null-initialized with the correct constructor.
 	wantSubstrings := []string{
-		"upgraded.Tags =",
+		"upgraded.Labels =",
 		"types.SetNull(",
 		"types.ObjectType{",
 		"AttrTypes:",
@@ -807,7 +718,7 @@ func TestNullValueForBlock(t *testing.T) {
 				NestingMode: ir.NestingSingle,
 				Schema:      ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{{Name: "enabled", Schema: ir.SchemaIR{Type: ir.TypeBool}}}},
 			},
-			want: []string{"types.ObjectNull(", "types.ObjectType{", "AttrTypes:", `"enabled":`, "types.BoolType"},
+			want: []string{"types.ObjectNull(map[string]attr.Type{", `"enabled":`, "types.BoolType"},
 		},
 		{
 			name: "list",
@@ -844,7 +755,7 @@ func TestNullValueForBlock(t *testing.T) {
 				},
 			},
 			want: []string{
-				"types.ObjectNull(",
+				"types.ObjectNull(map[string]attr.Type{",
 				"types.ObjectType{",
 				"AttrTypes:",
 				`"enabled":`,
@@ -1072,7 +983,7 @@ func sampleUpgradableResourceWithBlocksIR() ir.ResourceIR {
 			},
 		},
 		{
-			Name:        "tags",
+			Name:        "labels",
 			NestingMode: ir.NestingSet,
 			Schema: ir.ObjectSchemaIR{
 				Attributes: []ir.AttributeIR{
@@ -1146,7 +1057,7 @@ import (
 )
 
 func TestUpgradableResourceSchemaValidation(t *testing.T) {
-	p := New()
+	p := New("test")()
 	resources := p.Resources(context.Background())
 	for _, rf := range resources {
 		r := rf()

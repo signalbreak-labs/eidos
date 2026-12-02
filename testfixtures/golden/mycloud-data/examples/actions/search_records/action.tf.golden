@@ -1,0 +1,9 @@
+action "mycloud-data_search_records" "example" {
+  config {
+    criteria = "example"
+    dataset  = "example"
+    rows     = 0
+    start    = 0
+    version  = "example"
+  }
+}

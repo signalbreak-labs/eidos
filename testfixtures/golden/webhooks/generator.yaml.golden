@@ -1,0 +1,13 @@
+provider:
+    name: webhooks-api
+    display_name: terraform-provider-webhooks-api
+    version: 0.1.0
+    description: Spec exercising OpenAPI 3.1 webhooks.
+    protocol_version: 6
+servers:
+    - url: https://example.com
+datasource_overrides:
+    - operation: listPets
+      datasource_name: list_pets
+      description: List pets
+generate_terraform_tests: false

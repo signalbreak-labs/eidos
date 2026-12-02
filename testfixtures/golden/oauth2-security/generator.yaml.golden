@@ -1,0 +1,27 @@
+provider:
+    name: oauth2-security-api
+    display_name: terraform-provider-oauth2-security-api
+    version: 0.1.0
+    description: Spec covering multiple OAuth2 flows and an optional API key.
+    protocol_version: 6
+servers:
+    - url: https://api.example.com
+datasource_overrides:
+    - operation: getProtected
+      datasource_name: get_protected
+      description: Access a protected resource
+action_overrides:
+    - operation: createProtected
+      name: create_protected
+      description: Modify a protected resource
+auth:
+    - name: apiKey
+      scheme: apiKey
+      header_name: X-API-Key
+    - name: oauth2_authorizationCode
+      scheme: oauth2
+      token_url: https://api.example.com/oauth/token
+    - name: oauth2_clientCredentials
+      scheme: oauth2
+      token_url: https://api.example.com/oauth/token
+generate_terraform_tests: false

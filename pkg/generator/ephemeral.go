@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -13,6 +13,7 @@ import (
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/naming"
 	"github.com/signalbreak-labs/eidos/pkg/generator/internal/schema"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
+	"github.com/signalbreak-labs/eidos/pkg/transformer"
 )
 
 // ErrUnknownEphemeralBlockNesting is the sentinel returned (via panic, then
@@ -20,7 +21,7 @@ import (
 // resource block has a NestingMode the generator does not recognize. Ephemeral
 // blocks fail closed — like resource/datasource/action blocks — rather than
 // silently degrading to SingleNestedBlock, so an unexpected IR shape is surfaced
-// instead of producing a wrong schema (N-24).
+// instead of producing a wrong schema.
 var ErrUnknownEphemeralBlockNesting = errors.New("unknown ephemeral block nesting mode")
 
 // EphemeralFile returns the generated internal/provider/ephemeral_<name>.go file
@@ -28,7 +29,7 @@ var ErrUnknownEphemeralBlockNesting = errors.New("unknown ephemeral block nestin
 // EphemeralResourceIR. clientImport is the import path of the generated
 // internal/client package, used when the Open body is wired to the API client.
 func EphemeralFile(er ir.EphemeralResourceIR, clientImport string) File {
-	relPath := path.Join("internal", "provider", fmt.Sprintf("ephemeral_%s.go", naming.SnakeCase(er.Name)))
+	relPath := constructGoPath(kindEphemeralFile, er.Name, "")
 	file, err := renderEntitySafely(func() (*ast.File, error) {
 		return generateEphemeralFile(er, clientImport), nil
 	})
@@ -83,7 +84,7 @@ func generateEphemeralFile(er ir.EphemeralResourceIR, clientImport string) *ast.
 			),
 		)))
 	}
-	if er.HasRenew {
+	if wiring.renew != nil {
 		f.AddDecl(astgen.VarDeclGen(astgen.VarSpec(
 			"_",
 			astgen.QualExpr("ephemeral", "EphemeralResourceWithRenew"),
@@ -93,7 +94,7 @@ func generateEphemeralFile(er ir.EphemeralResourceIR, clientImport string) *ast.
 			),
 		)))
 	}
-	if er.HasClose {
+	if wiring.close != nil {
 		f.AddDecl(astgen.VarDeclGen(astgen.VarSpec(
 			"_",
 			astgen.QualExpr("ephemeral", "EphemeralResourceWithClose"),
@@ -124,11 +125,11 @@ func generateEphemeralFile(er ir.EphemeralResourceIR, clientImport string) *ast.
 	// ephemeralModelAttributes. When config and result disagree on an
 	// attribute's shape the merge degrades it to Dynamic, and the model field
 	// must be types.Dynamic to match the schema's DynamicAttribute — a typed
-	// field under a DynamicAttribute fails state decoding at runtime (N-22).
+	// field under a DynamicAttribute fails state decoding at runtime.
 	// ephemeralMergedAttributes already deduplicates by name, so no seen map is
 	// needed here. The prior seen map was redundant and, worse, marked a name
 	// seen before skipAttrForModel was applied, which could suppress a later
-	// same-name field (L-36).
+	// same-name field.
 	for _, attr := range ephemeralMergedAttributes(er) {
 		if schema.SkipAttrForModel(attr) {
 			continue
@@ -139,6 +140,7 @@ func generateEphemeralFile(er ir.EphemeralResourceIR, clientImport string) *ast.
 			modelFieldTags(attr),
 		))
 	}
+	modelFields = append(modelFields, blockModelFields(ephemeralMergedBlocks(er))...)
 	f.AddDecl(astgen.TypeDecl(modelName, astgen.StructType(modelFields...)))
 
 	// New constructor.
@@ -168,6 +170,7 @@ func generateEphemeralFile(er ir.EphemeralResourceIR, clientImport string) *ast.
 	))
 
 	// Schema method.
+	schemaValues := ephemeralSchemaValues(er)
 	f.AddComment("Schema returns the ephemeral resource schema.")
 	f.AddDecl(astgen.MethodDecl(
 		"Schema", "e", astgen.StarExpr(astgen.Ident(structName)),
@@ -179,7 +182,7 @@ func generateEphemeralFile(er ir.EphemeralResourceIR, clientImport string) *ast.
 		astgen.Results(),
 		astgen.Block(astgen.AssignStmt(
 			[]ast.Expr{astgen.Selector(astgen.Ident("resp"), "Schema")},
-			[]ast.Expr{astgen.CompositeLit(astgen.QualExpr("ephemeralschema", "Schema"), ephemeralSchemaValues(er)...)},
+			[]ast.Expr{astgen.CompositeLit(astgen.QualExpr("ephemeralschema", "Schema"), schemaValues...)},
 			token.ASSIGN,
 		)),
 	))
@@ -207,20 +210,14 @@ func generateEphemeralFile(er ir.EphemeralResourceIR, clientImport string) *ast.
 		f.AddDecl(openHelperDecl)
 	}
 
-	// Renew method. Wired when the open is wired and the renew mapping resolves
-	// (bodiless, parameters resolvable): the body reads the parameter values
-	// Open stashed in ephemeral private state and calls the renew endpoint.
-	if er.HasRenew {
+	// Renew and Close are only implemented when their requests can be sent.
+	if wiring.renew != nil {
 		f.AddComment("Renew extends the lifetime of the ephemeral resource.")
-		f.AddDecl(ephemeralLifecycleMethodDecl(er, wiring, structName, "Renew", "renewing"))
+		f.AddDecl(ephemeralLifecycleMethodDecl(structName, "Renew", wiredEphemeralLifecycleBody(er, wiring, wiring.renew, "renewing")))
 	}
-
-	// Close method. Wired on the same terms as Renew: the body reads the
-	// parameter values Open stashed in ephemeral private state and calls the
-	// close/revoke endpoint.
-	if er.HasClose {
-		f.AddComment("Close cleans up the ephemeral resource.")
-		f.AddDecl(ephemeralLifecycleMethodDecl(er, wiring, structName, "Close", "closing"))
+	if wiring.close != nil {
+		f.AddComment("Close ends the ephemeral resource in the API.")
+		f.AddDecl(ephemeralLifecycleMethodDecl(structName, "Close", wiredEphemeralLifecycleBody(er, wiring, wiring.close, "closing")))
 	}
 
 	// Configure method. Wired ephemeral resources implement
@@ -237,53 +234,45 @@ func generateEphemeralFile(er ir.EphemeralResourceIR, clientImport string) *ast.
 	// The model struct references types.* for every attribute field. An
 	// ephemeral resource whose config and result schemas are both empty
 	// produces an empty model and must not import types, or the import is
-	// unused and the generated provider does not compile (the §6 latent
-	// unused-import bug). Blocks are schema-only and do not contribute model
-	// fields, so only attributes gate the import.
+	// unused and the generated provider does not compile.
 	if len(modelFields) > 0 {
 		f.AddImport("github.com/hashicorp/terraform-plugin-framework/types", "types")
 	}
 	if wiring.wired {
 		addWiredEphemeralImports(f, wiring, clientImport)
 	}
-	// The schema/validator package is only referenced by ephemeralBlockExpr when a
-	// List/Set block emits a validator.List/validator.Set composite, which in turn
-	// only happens when MinItems/MaxItems is set. Register the import only then to
-	// avoid "imported and not used" compile errors for plain blocks.
-	if ephemeralNeedsValidatorImport(er) {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework/schema/validator", "validator")
-	}
-	for _, block := range ephemeralMergedBlocks(er) {
-		if block.NestingMode == ir.NestingList && (block.MinItems != nil || block.MaxItems != nil) {
-			f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/listvalidator", "listvalidator")
-		}
-		if block.NestingMode == ir.NestingSet && (block.MinItems != nil || block.MaxItems != nil) {
-			f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/setvalidator", "setvalidator")
-		}
+	for _, imp := range schema.UsedSchemaImports(schemaValues) {
+		f.AddImport(imp[0], imp[1])
 	}
 
 	return f.AST()
 }
 
-// addWiredEphemeralImports registers the imports a wired ephemeral resource's
-// generated code references. Wired Open bodies build and send HTTP requests
-// through the generated client and decode JSON responses; bytes is imported
-// only when the open sends a JSON request body (bytes.NewReader wrapping the
-// marshaled payload), a bodiless open never references bytes.
+// addWiredEphemeralImports registers the imports of the methods of a wired
+// ephemeral resource.
 func addWiredEphemeralImports(f *astgen.File, wiring ephemeralWiringPlan, clientImport string) {
 	f.AddImport(clientImport, "client")
-	f.AddImports("encoding/json", "fmt", "io", "net/http")
-	if wiring.needsJSONBody {
-		f.AddImport("bytes", "")
+	f.AddImports("fmt", "net/http")
+	requests := []requestPlan{wiring.open}
+	for _, lifecycle := range []*lifecyclePlan{wiring.renew, wiring.close} {
+		if lifecycle == nil {
+			continue
+		}
+		requests = append(requests, lifecycle.requestPlan)
+		if slices.ContainsFunc(lifecycle.queryParams, func(p paramSubstitution) bool { return p.separator != "" }) {
+			f.AddImport("strings", "")
+		}
 	}
-	if wiring.needsStrings {
-		f.AddImport("strings", "")
+	for _, request := range requests {
+		if request.hasBody {
+			f.AddImports("bytes", "encoding/json")
+		}
+		if len(request.subs) > 0 {
+			f.AddImports("net/url", "strings")
+		}
 	}
-	if wiring.needsStrconv {
+	if wiring.open.needsStrconv() {
 		f.AddImport("strconv", "")
-	}
-	if wiring.needsURL {
-		f.AddImport("net/url", "")
 	}
 }
 
@@ -299,29 +288,11 @@ func ephemeralOpenPlan(er ir.EphemeralResourceIR, wiring ephemeralWiringPlan, mo
 	}
 	return wiredEphemeralOpenBody(wiring, modelName),
 		"openRemote performs the open HTTP exchange and decodes the response into config. Extracted from Open so the request/response logic is unit-testable without a tfsdk.Config.",
-		wiredEphemeralOpenHelperDecl(er, wiring.open, modelName, structName)
+		wiredEphemeralOpenHelperDecl(er, wiring, modelName, structName)
 }
 
-// ephemeralLifecycleMethodDecl returns the Renew or Close method declaration
-// for an ephemeral resource: the wired body when the open is wired and the
-// lifecycle mapping resolved, otherwise the honest scaffold body.
-func ephemeralLifecycleMethodDecl(er ir.EphemeralResourceIR, wiring ephemeralWiringPlan, structName, method, kind string) *ast.FuncDecl {
-	var plan *crudOperationPlan
-	if method == "Renew" {
-		plan = wiring.renew
-	} else {
-		plan = wiring.close
-	}
-	body := []ast.Stmt{
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "AddError"),
-			astgen.Lit("Generated provider scaffold"),
-			astgen.Lit(method+" is not wired to a remote API endpoint."),
-		)),
-	}
-	if wiring.wired && plan != nil {
-		body = wiredEphemeralLifecycleBody(er, *plan, kind)
-	}
+// ephemeralLifecycleMethodDecl returns the declaration of Renew or Close.
+func ephemeralLifecycleMethodDecl(structName, method string, body []ast.Stmt) *ast.FuncDecl {
 	return astgen.MethodDecl(
 		method, "e", astgen.StarExpr(astgen.Ident(structName)),
 		astgen.Params(
@@ -334,30 +305,9 @@ func ephemeralLifecycleMethodDecl(er ir.EphemeralResourceIR, wiring ephemeralWir
 	)
 }
 
-// ephemeralNeedsValidatorImport reports whether any merged block of the
-// ephemeral resource emits a validator.List/validator.Set composite literal,
-// or any attribute is a discriminated union emitting a DiscriminatorValidator
-// ([]validator.Object, D2) — the only references to the schema/validator
-// package in the generated ephemeral schema. A List/Set block emits a
-// validator only when MinItems/MaxItems is set; SingleNestedBlock never does.
-// This keeps the import gated to the exact condition under which it is used,
-// avoiding "imported and not used" compile failures for ephemeral resources
-// that contain plain blocks.
-func ephemeralNeedsValidatorImport(er ir.EphemeralResourceIR) bool {
-	for _, block := range ephemeralMergedBlocks(er) {
-		if block.NestingMode == ir.NestingSingle {
-			continue
-		}
-		if block.MinItems != nil || block.MaxItems != nil {
-			return true
-		}
-	}
-	return schema.ObjectSchemaHasDiscriminatedUnion(er.ConfigSchema) || schema.ObjectSchemaHasDiscriminatedUnion(er.ResultSchema)
-}
-
 // ephemeralResourceModelName returns the generated model struct name for an ephemeral resource.
 func ephemeralResourceModelName(er ir.EphemeralResourceIR) string {
-	return naming.GoTypeName(er.Name) + "EphemeralResourceModel"
+	return constructTypeStem(kindEphemeralFile, er.Name) + "EphemeralResourceModel"
 }
 
 // ephemeralResourceTypeName returns the Terraform ephemeral resource type name. It prefers
@@ -414,46 +364,26 @@ func ephemeralSchemaValues(er ir.EphemeralResourceIR) []ast.Expr {
 // ephemeralMergedAttributes returns the merged top-level attributes for an
 // ephemeral resource schema. Config attributes keep their Required/Optional
 // flags; result attributes are marked Computed. Attributes present in both
-// schemas are merged so they can be configured and computed. The config
+// schemas are merged: an optional one can be configured or computed, and a
+// required one stays required, since the API needs its value. The config
 // schema takes precedence for the type definition; if the result schema
-// defines the same attribute with an incompatible type, the merged attribute
-// degrades to Dynamic (G2) rather than panicking.
+// defines the same attribute with another type, the result gets an attribute
+// of its own (transformer.SeparateResults).
 func ephemeralMergedAttributes(er ir.EphemeralResourceIR) []ir.AttributeIR {
+	config, result, _ := transformer.SeparateResults(er.ConfigSchema.Attributes, er.ResultSchema.Attributes)
 	byName := make(map[string]ir.AttributeIR)
-	for _, attr := range er.ConfigSchema.Attributes {
+	for _, attr := range config {
 		byName[attr.Name] = attr
 	}
-	for _, attr := range er.ResultSchema.Attributes {
+	for _, attr := range result {
 		if existing, ok := byName[attr.Name]; ok {
-			if !ephemeralAttributeTypesCompatible(existing, attr) {
-				// The config and result schemas disagree on the shape of this
-				// attribute (e.g. an object on the request side and a primitive
-				// on the response side). The plugin-framework ephemeral schema
-				// has no first-class union attribute, so degrade the merged
-				// attribute to a DynamicAttribute instead of panicking (G2): a
-				// conflicting config/result value can only be represented as
-				// dynamic, and generation must stay honest rather than crash.
-				// The attribute-level Name/WireName/Description/Sensitive are
-				// preserved; only the schema shape is reset to dynamic.
-				existing.Schema = ir.SchemaIR{
-					Type:        ir.TypeDynamic,
-					Description: existing.Schema.Description,
-				}
-				if existing.Required {
-					existing.Required = false
-					existing.Optional = true
-				}
-				existing.Computed = true
-				byName[attr.Name] = existing
-				continue
+			// Same attribute in config and result. The config schema's IR
+			// (including SchemaIR type) takes precedence.
+			existing.Computed = !existing.Required
+			existing.Sensitive = existing.Sensitive || attr.Sensitive
+			if existing.WireName == "" {
+				existing.WireName = attr.WireName
 			}
-			// Same attribute in config and result: allow optional+computed.
-			// The config schema's IR (including SchemaIR type) takes precedence.
-			if existing.Required {
-				existing.Required = false
-				existing.Optional = true
-			}
-			existing.Computed = true
 			byName[attr.Name] = existing
 			continue
 		}
@@ -467,76 +397,6 @@ func ephemeralMergedAttributes(er ir.EphemeralResourceIR) []ir.AttributeIR {
 	}
 	sort.Slice(attrs, func(i, j int) bool { return attrs[i].Name < attrs[j].Name })
 	return attrs
-}
-
-// ephemeralAttributeTypesCompatible reports whether the config and result
-// attributes describe the same structural type. Metadata such as
-// Required/Optional/Computed/Description is ignored.
-func ephemeralAttributeTypesCompatible(config, result ir.AttributeIR) bool {
-	return ephemeralSchemaTypesEqual(config.Schema, result.Schema)
-}
-
-// ephemeralSchemaTypesEqual reports whether two schema IR values describe the
-// same structural type recursively. Metadata such as Required/Optional,
-// Descriptions, and validators are ignored.
-//
-// Object-like schemas are compared by building a map of the config-side
-// attributes keyed by name and then verifying that the result-side attributes
-// match by name and type. This runs in O(n) time and O(n) additional space,
-// where n is the number of attributes in the object; the cost is acceptable
-// for typical Terraform schemas.
-func ephemeralSchemaTypesEqual(a, b ir.SchemaIR) bool {
-	if a.Type != b.Type {
-		return false
-	}
-
-	if (a.Collection == nil) != (b.Collection == nil) {
-		return false
-	}
-	if a.Collection != nil {
-		if a.Collection.Kind != b.Collection.Kind {
-			return false
-		}
-		return ephemeralSchemaTypesEqual(a.Collection.ElementType, b.Collection.ElementType)
-	}
-
-	if (a.Union == nil) != (b.Union == nil) {
-		return false
-	}
-	if a.Union != nil {
-		// Union compatibility is intentionally shallow: only the presence of a
-		// Union definition is matched. The discriminator and individual value
-		// schemas are not compared, so structurally different unions will be
-		// treated as compatible. Providers with complex union definitions
-		// should validate them independently.
-		return true
-	}
-
-	aObject := schema.IsObjectLike(a)
-	bObject := schema.IsObjectLike(b)
-	if aObject != bObject {
-		return false
-	}
-	if aObject {
-		if len(a.Attributes) != len(b.Attributes) {
-			return false
-		}
-		aAttrs := make(map[string]ir.AttributeIR, len(a.Attributes))
-		for _, attr := range a.Attributes {
-			aAttrs[attr.Name] = attr
-		}
-		for _, attr := range b.Attributes {
-			other, ok := aAttrs[attr.Name]
-			if !ok {
-				return false
-			}
-			if !ephemeralAttributeTypesCompatible(other, attr) {
-				return false
-			}
-		}
-	}
-
-	return true
 }
 
 // ephemeralMergedBlocks returns the merged top-level blocks for an ephemeral
@@ -580,7 +440,7 @@ func ephemeralAttributeExprWithPath(attr ir.AttributeIR, parentPath, resourceNam
 		// A nested attribute that cannot be represented (e.g. a nested
 		// collection) is dropped by the nested map builder; a top-level
 		// attribute should never be nil because the framework expr falls back
-		// to DynamicAttribute (G2).
+		// to DynamicAttribute.
 		if parentPath == "" {
 			panic(fmt.Sprintf("ephemeral resource %q attribute %q: schema has no recognizable type or nested shape", resourceName, attrPath))
 		}
@@ -615,8 +475,8 @@ func ephemeralFrameworkAttributeExpr(attr ir.AttributeIR, attrPath, resourceName
 
 	// Union types (oneOf/anyOf): a discriminated union renders via the
 	// dynamic-union strategy as a SingleNestedAttribute merging all variant
-	// fields plus the discriminator attribute, with a DiscriminatorValidator
-	// (D2); any other union falls back to DynamicAttribute because the
+	// fields plus the discriminator attribute, with a DiscriminatorValidator;
+	// any other union falls back to DynamicAttribute because the
 	// plugin-framework ephemeral schema has no first-class union attribute.
 	// When a schema has both Type and Union set, the primitive Type branch wins.
 	if s.Union != nil {
@@ -639,10 +499,9 @@ func ephemeralFrameworkAttributeExpr(attr ir.AttributeIR, attrPath, resourceName
 	}
 
 	// Unrepresentable shapes (e.g. a nested collection) cannot map to a
-	// framework attribute. At the top level a DynamicAttribute is valid and
-	// honest; nested inside a collection it would be rejected by the
-	// framework, so the nested map builder drops it (G2).
-	if strings.Contains(attrPath, ".") {
+	// framework attribute. A DynamicAttribute is valid and honest, but inside a collection it would be rejected by the
+	// framework, so the nested map builder drops it.
+	if insideCollection(attrPath) {
 		return nil
 	}
 	return astgen.CompositeLit(astgen.QualExpr("ephemeralschema", "DynamicAttribute"), ephemeralAttributeValues(attr, nil)...)
@@ -650,14 +509,14 @@ func ephemeralFrameworkAttributeExpr(attr ir.AttributeIR, attrPath, resourceName
 
 // ephemeralCollectionAttributeExpr maps a collection-typed attribute to its
 // framework attribute, or nil when the shape falls through to the
-// primitive/union/unrepresentable handling below (G12).
+// primitive/union/unrepresentable handling below.
 func ephemeralCollectionAttributeExpr(attr ir.AttributeIR, attrPath, resourceName string) ast.Expr {
 	elem := schema.DynamicUnionElement(attr.Schema.Collection.ElementType)
 	// A collection whose element is dynamic/null cannot be represented as a
 	// framework collection (List{ElementType: DynamicType} is rejected by
-	// the framework); treat it as an unrepresentable shape (G12).
+	// the framework); treat it as an unrepresentable shape.
 	if elem.Type == ir.TypeDynamic || elem.Type == ir.TypeNull {
-		if strings.Contains(attrPath, ".") {
+		if insideCollection(attrPath) {
 			return nil
 		}
 		return astgen.CompositeLit(astgen.QualExpr("ephemeralschema", "DynamicAttribute"), ephemeralAttributeValues(attr, nil)...)
@@ -687,9 +546,9 @@ func ephemeralCollectionAttributeExpr(attr ir.AttributeIR, attrPath, resourceNam
 // ephemeralListElementAttributeExpr maps a List/Set element to its framework
 // attribute (List*Attribute or Set*Attribute).
 func ephemeralListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attrPath, resourceName, kind string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := ephemeralAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("ephemeralschema", kind+"Attribute"), d...)
 	}
@@ -697,7 +556,7 @@ func ephemeralListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, at
 		d := ephemeralAttributeValues(attr, []ast.Expr{
 			astgen.KeyValue("NestedObject", astgen.CompositeLit(
 				astgen.QualExpr("ephemeralschema", "NestedAttributeObject"),
-				astgen.KeyValue("Attributes", ephemeralNestedAttributesMapFromSchema(elem, attrPath, resourceName)),
+				astgen.KeyValue("Attributes", ephemeralNestedAttributesMapFromSchema(elem, elementPath(attrPath), resourceName)),
 			)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("ephemeralschema", kind+"NestedAttribute"), d...)
@@ -708,9 +567,9 @@ func ephemeralListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, at
 // ephemeralMapElementAttributeExpr maps a Map element to its framework
 // attribute (MapAttribute or MapNestedAttribute).
 func ephemeralMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, attrPath, resourceName string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := ephemeralAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("ephemeralschema", "MapAttribute"), d...)
 	}
@@ -718,7 +577,7 @@ func ephemeralMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, att
 		d := ephemeralAttributeValues(attr, []ast.Expr{
 			astgen.KeyValue("NestedObject", astgen.CompositeLit(
 				astgen.QualExpr("ephemeralschema", "NestedAttributeObject"),
-				astgen.KeyValue("Attributes", ephemeralNestedAttributesMapFromSchema(elem, attrPath, resourceName)),
+				astgen.KeyValue("Attributes", ephemeralNestedAttributesMapFromSchema(elem, elementPath(attrPath), resourceName)),
 			)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("ephemeralschema", "MapNestedAttribute"), d...)
@@ -739,10 +598,10 @@ func ephemeralPrimitiveAttributeExpr(attr ir.AttributeIR, attrPath string) ast.E
 	case ir.TypeBool:
 		return astgen.CompositeLit(astgen.QualExpr("ephemeralschema", "BoolAttribute"), ephemeralAttributeValues(attr, nil)...)
 	case ir.TypeDynamic:
-		// A DynamicAttribute is only valid at the top level; nested inside a
+		// A DynamicAttribute is valid in objects, but inside a
 		// collection it is rejected by the framework, so the nested map
-		// builder drops it (G12).
-		if strings.Contains(attrPath, ".") {
+		// builder drops it.
+		if insideCollection(attrPath) {
 			return nil
 		}
 		return astgen.CompositeLit(astgen.QualExpr("ephemeralschema", "DynamicAttribute"), ephemeralAttributeValues(attr, nil)...)
@@ -757,8 +616,7 @@ func ephemeralPrimitiveAttributeExpr(attr ir.AttributeIR, attrPath string) ast.E
 func ephemeralBlockExpr(block ir.BlockIR, resourceName string) ast.Expr {
 	// Blocks are always top-level for ephemeral resources; block.Name is both the
 	// Terraform block name and the parent path for nested attributes.
-	pathForNesting := block.Name
-	attrs := ephemeralNestedAttributesMap(block.Schema, pathForNesting, resourceName)
+	attrs := ephemeralNestedAttributesMap(block.Schema, blockAttributesPath("", block), resourceName)
 
 	var kind string
 	var elems []ast.Expr
@@ -812,7 +670,7 @@ func ephemeralBlockExpr(block ir.BlockIR, resourceName string) ast.Expr {
 // expressions for an ephemeral resource block's MinItems/MaxItems cardinality
 // constraints. validatorPkg is the named validator package (e.g. "listvalidator"
 // or "setvalidator") whose SizeAtLeast/SizeAtMost helpers are emitted. The
-// caller selects validatorPkg based on the block's NestingMode (L-35: the prior
+// caller selects validatorPkg based on the block's NestingMode (the prior
 // signature took four string parameters, two of which were unused).
 func ephemeralBlockSizeValidatorExprs(block ir.BlockIR, validatorPkg string) []ast.Expr {
 	if block.NestingMode == ir.NestingSingle {
@@ -844,7 +702,7 @@ func ephemeralAttributeValues(attr ir.AttributeIR, extra []ast.Expr) []ast.Expr 
 	// Resolve a Required+Computed conflict before emitting flags. The top-level
 	// merge (ephemeralMergedAttributes) already does this, but nested attributes
 	// bypass the merge; the renderer still must never produce a
-	// framework-invalid schema (N-25).
+	// framework-invalid schema.
 	attr = normalizeAttributeFlags(attr)
 
 	elems := []ast.Expr{}
@@ -888,7 +746,7 @@ func ephemeralNestedAttributesMap(s ir.ObjectSchemaIR, parentPath, resourceName 
 		if expr == nil {
 			// Nested attribute is unrepresentable (e.g. a nested collection);
 			// drop it from the schema rather than emitting a framework-invalid
-			// DynamicAttribute inside a collection (G2).
+			// DynamicAttribute inside a collection.
 			continue
 		}
 		elems = append(elems, astgen.KeyValueExpr(

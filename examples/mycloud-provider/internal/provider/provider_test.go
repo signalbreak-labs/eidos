@@ -8,7 +8,7 @@ import tfframeworkprovider "github.com/hashicorp/terraform-plugin-framework/prov
 
 // TestProviderSchemaValidation verifies that the generated provider schema is valid.
 func TestProviderSchemaValidation(t *testing.T) {
-	p := New()
+	p := New("test")()
 	var resp tfframeworkprovider.SchemaResponse
 	p.Schema(context.Background(), tfframeworkprovider.SchemaRequest{}, &resp)
 	diags := resp.Schema.ValidateImplementation(context.Background())
@@ -19,7 +19,7 @@ func TestProviderSchemaValidation(t *testing.T) {
 
 // TestProviderMetadata verifies that the generated provider reports the expected type name.
 func TestProviderMetadata(t *testing.T) {
-	p := New()
+	p := New("test")()
 	var resp tfframeworkprovider.MetadataResponse
 	p.Metadata(context.Background(), tfframeworkprovider.MetadataRequest{}, &resp)
 	if resp.TypeName != "mycloud" {

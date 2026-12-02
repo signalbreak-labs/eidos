@@ -3,6 +3,7 @@ package generator
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -20,30 +21,44 @@ import (
 // Terraform Registry renders resource/data source navigation automatically, so
 // the index no longer lists every construct with links.
 func ProviderDocsIndex(pir ir.ProviderIR) File {
-	name := providerDocsTypeName(pir)
+	return safeFile("docs/index.md", func() File {
+		name := providerDocsTypeName(pir)
 
-	// The example configuration shows the spec-declared provider attributes and
-	// blocks; generator-owned housekeeping attributes (log_*, tls_skip_verify)
-	// are documented in the Schema section below but do not clutter the common
-	// configuration example.
+		// Provider config attributes are never Computed or WriteOnly
+		// (validateProviderConfig enforces this), so the Arguments section lists
+		// every settable parameter.
+		arguments, _, blocks, nested := renderDocsSections(providerConfigAttributes(pir), providerConfigAttributes(pir), pir.ConfigSchema.Blocks)
+
+		return Template("docs/index.md", indexTemplate, map[string]any{
+			"ProviderName":    name,
+			"Description":     plainTextSummary(pir.Description),
+			"Subcategory":     docsSubcategory(pir.Docs),
+			"DescriptionBody": pageBody(pir.Description, pir.Docs),
+			"ExampleArgs":     providerExampleArguments(pir),
+			"Arguments":       arguments,
+			"Blocks":          blocks,
+			"NestedSchemas":   nested,
+		})
+	})
+}
+
+// providerExampleArguments returns the body of the example provider block. It
+// has the spec-declared provider attributes and blocks; generator-owned
+// housekeeping attributes (log_*, tls_skip_verify) are documented in the Schema
+// section of docs/index.md but do not clutter the common configuration example.
+func providerExampleArguments(pir ir.ProviderIR) string {
 	var h hclBuilder
 	h.indent = 1
-	writeHCLBody(&h, pir.ConfigSchema)
-
-	// Provider config attributes are never Computed or WriteOnly
-	// (validateProviderConfig enforces this), so the Arguments section lists
-	// every settable parameter.
-	arguments, _, blocks, nested := renderDocsSections(providerConfigAttributes(pir), providerConfigAttributes(pir), pir.ConfigSchema.Blocks)
-
-	return Template("docs/index.md", indexTemplate, map[string]any{
-		"ProviderName":    name,
-		"Description":     plainTextSummary(pir.Description),
-		"DescriptionBody": bodyDescription(pir.Description),
-		"ExampleArgs":     h.b.String(),
-		"Arguments":       arguments,
-		"Blocks":          blocks,
-		"NestedSchemas":   nested,
-	})
+	example := pir
+	if i := slices.IndexFunc(pir.ConfigSchema.Attributes, func(a ir.AttributeIR) bool { return a.Name == EndpointAttribute }); i >= 0 {
+		// Configure rejects the usual placeholder: it is not a URL.
+		RemoveEndpoint(&example)
+		if pir.ConfigSchema.Attributes[i].Required {
+			h.writeLinef("%s = %q", EndpointAttribute, exampleEndpoint)
+		}
+	}
+	writeHCLBody(&h, example.ConfigSchema)
+	return h.b.String()
 }
 
 // ProviderDocsFiles returns all Markdown documentation files for a provider:
@@ -66,32 +81,33 @@ func ProviderDocsFiles(pir ir.ProviderIR) []File {
 // single managed resource.
 func ResourceDocsFile(r ir.ResourceIR) File {
 	path := fmt.Sprintf("docs/resources/%s.md", naming.SnakeCase(r.Name))
-	arguments, attributes, blocks, nestedSchemas := renderDocsSchema(r.Schema)
-	// A configured timeouts block is part of the resource schema, so its
-	// attributes must be documented too — without this the block was silently
-	// absent from all generated docs (117/117 resources in the gigavuecore
-	// audit, G39).
-	blocks, nestedSchemas = appendTimeoutsDocs(r, blocks, nestedSchemas)
-	data := map[string]any{
-		"ResourceName":    resourceDocsTypeName(r),
-		"ProviderName":    providerDocsTypeNameFromResource(r),
-		"Description":     escapeDescription(r.Description),
-		"DescriptionBody": bodyDescription(r.Description),
-		"ExampleArgs":     renderExampleArguments(r.Schema.Attributes),
-		"Arguments":       arguments,
-		"Attributes":      attributes,
-		"Blocks":          blocks,
-		"NestedSchemas":   nestedSchemas,
-		"Importable":      ResourceImportable(r),
-		"ImportFormat":    docsImportFormat(r.ImportIDFormat),
-		"Notes":           resourceDocsNotes(r),
-	}
-	return Template(path, resourceTemplate, data)
+	return safeFile(path, func() File {
+		arguments, attributes, blocks, nestedSchemas := renderDocsSchema(r.Schema)
+		// A configured timeouts block is part of the resource schema, so its
+		// attributes must be documented too.
+		blocks, nestedSchemas = appendTimeoutsDocs(r, blocks, nestedSchemas)
+		data := map[string]any{
+			"ResourceName":    resourceDocsTypeName(r),
+			"ProviderName":    providerDocsTypeNameFromResource(r),
+			"Description":     plainTextSummary(r.Description),
+			"Subcategory":     docsSubcategory(r.Docs),
+			"DescriptionBody": pageBody(r.Description, r.Docs),
+			"ExampleArgs":     renderExampleArguments(r.Schema.Attributes),
+			"Arguments":       arguments,
+			"Attributes":      attributes,
+			"Blocks":          blocks,
+			"NestedSchemas":   nestedSchemas,
+			"Importable":      ResourceImportable(r),
+			"ImportFormat":    docsImportFormat(r.ImportIDFormat),
+			"Notes":           resourceDocsNotes(r),
+		}
+		return Template(path, resourceTemplate, data)
+	})
 }
 
 // article returns the indefinite article ("a" or "an") for a word, per its
 // first letter. Used for timeout descriptions so "update" renders "An update
-// timeout" rather than "A update timeout" (§3.8).
+// timeout" rather than "A update timeout".
 func article(word string) string {
 	if word == "" {
 		return "A"
@@ -109,7 +125,7 @@ func article(word string) string {
 // SingleNestedBlock whose attributes are optional Int64 values carrying the
 // per-operation timeout in seconds.
 func appendTimeoutsDocs(r ir.ResourceIR, blocks, nestedSchemas string) (string, string) {
-	if !resourceHasTimeouts(r) {
+	if !r.HasTimeoutsBlock() {
 		return blocks, nestedSchemas
 	}
 	attrs := make([]ir.AttributeIR, 0, 4)
@@ -147,20 +163,23 @@ func ResourceDocsFiles(resources []ir.ResourceIR) []File {
 // a single data source.
 func DataSourceDocsFile(ds ir.DataSourceIR) File {
 	path := fmt.Sprintf("docs/data-sources/%s.md", naming.SnakeCase(ds.Name))
-	arguments, attributes, blocks, nestedSchemas := renderDocsSchema(ds.Schema)
-	data := map[string]any{
-		"DataSourceName":  dataSourceDocsTypeName(ds),
-		"ProviderName":    providerDocsTypeNameFromDataSource(ds),
-		"Description":     escapeDescription(ds.Description),
-		"DescriptionBody": bodyDescription(ds.Description),
-		"ExampleArgs":     renderExampleArguments(ds.Schema.Attributes),
-		"Arguments":       arguments,
-		"Attributes":      attributes,
-		"Blocks":          blocks,
-		"NestedSchemas":   nestedSchemas,
-		"Notes":           dataSourceDocsNotes(ds),
-	}
-	return Template(path, dataSourceTemplate, data)
+	return safeFile(path, func() File {
+		arguments, attributes, blocks, nestedSchemas := renderDocsSchema(ds.Schema)
+		data := map[string]any{
+			"DataSourceName":  dataSourceDocsTypeName(ds),
+			"ProviderName":    providerDocsTypeNameFromDataSource(ds),
+			"Description":     plainTextSummary(ds.Description),
+			"Subcategory":     docsSubcategory(ds.Docs),
+			"DescriptionBody": pageBody(ds.Description, ds.Docs),
+			"ExampleArgs":     renderExampleArguments(ds.Schema.Attributes),
+			"Arguments":       arguments,
+			"Attributes":      attributes,
+			"Blocks":          blocks,
+			"NestedSchemas":   nestedSchemas,
+			"Notes":           dataSourceDocsNotes(ds),
+		}
+		return Template(path, dataSourceTemplate, data)
+	})
 }
 
 // DataSourceDocsFiles returns the generated data source documentation files for
@@ -242,7 +261,7 @@ func dataSourceDocsTypeName(ds ir.DataSourceIR) string {
 // data sources, which the Registry renders in its own navigation.
 const indexTemplate = `---
 page_title: "{{.ProviderName}} Provider"
-subcategory: ""
+subcategory: {{.Subcategory}}
 description: |-
   {{.Description}}
 ---
@@ -280,7 +299,7 @@ The following arguments are supported:
 // for a single docs/resources/<name>.md file.
 const resourceTemplate = `---
 page_title: "{{.ResourceName}} Resource - {{.ProviderName}}"
-subcategory: ""
+subcategory: {{.Subcategory}}
 description: |-
   {{.Description}}
 ---
@@ -336,7 +355,7 @@ terraform import {{.ResourceName}}.example{{.ImportFormat}}
 // for a single docs/data-sources/<name>.md file.
 const dataSourceTemplate = `---
 page_title: "{{.DataSourceName}} Data Source - {{.ProviderName}}"
-subcategory: ""
+subcategory: {{.Subcategory}}
 description: |-
   {{.Description}}
 ---
@@ -449,8 +468,7 @@ func writeDocsAttributeRows(b *strings.Builder, attrs []ir.AttributeIR, argument
 			// attribute is an argument the server also echoes, and belongs in
 			// Arguments only; the Attributes section lists Computed-only
 			// attributes. Without this, every Optional+Computed attribute is
-			// duplicated under both sections (599 attrs / 101 resources in the
-			// gigavuecore audit, G39).
+			// duplicated under both sections.
 			if !attr.Computed || attr.Required || attr.Optional {
 				continue
 			}
@@ -469,7 +487,7 @@ func writeDocsAttributeRows(b *strings.Builder, attrs []ir.AttributeIR, argument
 // objects link to a nested-schema section (returned for rendering later) rather
 // than being expanded inline.
 func writeDocsAttributeRow(b *strings.Builder, attr ir.AttributeIR, qualifier string, path []string) (docsNestedType, bool) {
-	fmt.Fprintf(b, "* `%s` (%s, %s)", attr.Name, docsTypeLabel(attr.Schema), qualifier)
+	fmt.Fprintf(b, "* `%s` (%s, %s%s)", attr.Name, docsTypeLabel(attr.Schema), qualifier, docsFlags(attr))
 	if attr.Description != "" {
 		fmt.Fprintf(b, " - %s", escapeDescription(attr.Description))
 	}
@@ -608,7 +626,7 @@ func writeDocsNestedSection(b *strings.Builder, nt docsNestedType) {
 // qualifier is implied by the Required:/Optional:/Read-Only: group header, so it
 // is not repeated inline; the description and any deeper nested-schema link are.
 func writeDocsNestedChildAttr(b *strings.Builder, attr ir.AttributeIR, childPath []string) (docsNestedType, bool) {
-	fmt.Fprintf(b, "* `%s` (%s)", attr.Name, docsTypeLabel(attr.Schema))
+	fmt.Fprintf(b, "* `%s` (%s%s)", attr.Name, docsTypeLabel(attr.Schema), docsFlags(attr))
 	if attr.Description != "" {
 		fmt.Fprintf(b, " - %s", escapeDescription(attr.Description))
 	}
@@ -624,6 +642,40 @@ func writeDocsNestedChildAttr(b *strings.Builder, attr ir.AttributeIR, childPath
 	}
 	fmt.Fprintln(b)
 	return docsNestedType{}, false
+}
+
+// docsFlags returns what else is worth knowing about an attribute, to follow its
+// type.
+func docsFlags(attr ir.AttributeIR) string {
+	var flags strings.Builder
+	if attr.Sensitive {
+		flags.WriteString(", sensitive")
+	}
+	if attr.WriteOnly {
+		flags.WriteString(", write-only")
+	}
+	if attr.Deprecated {
+		flags.WriteString(", deprecated")
+	}
+	return flags.String()
+}
+
+// withoutSecrecy returns copies of attrs that are neither sensitive nor
+// write-only, at any depth. Schemas of actions and list resources cannot mark
+// attributes as such, so their documentation must not claim it.
+func withoutSecrecy(attrs []ir.AttributeIR) []ir.AttributeIR {
+	out := slices.Clone(attrs)
+	for i := range out {
+		attr := &out[i]
+		attr.Sensitive, attr.WriteOnly = false, false
+		attr.Schema.Attributes = withoutSecrecy(attr.Schema.Attributes)
+		if attr.Schema.Collection != nil {
+			collection := *attr.Schema.Collection
+			collection.ElementType.Attributes = withoutSecrecy(collection.ElementType.Attributes)
+			attr.Schema.Collection = &collection
+		}
+	}
+	return out
 }
 
 // docsChildQualifier returns the tfplugindocs child-group name for an attribute
@@ -732,17 +784,6 @@ func schemaTypeName(s ir.SchemaIR) string {
 	return "Dynamic"
 }
 
-// bodyDescription returns a description rendered as Markdown body text: line
-// breaks and markdown syntax are preserved so multi-paragraph or markdown-rich
-// provider/resource descriptions (headings, links, code fences) render as
-// intended on the Registry. It is used for the docs body, while
-// escapeDescription (single-line, escaped) remains for the YAML frontmatter and
-// inline attribute bullets.
-func bodyDescription(s string) string {
-	s = strings.TrimSpace(s)
-	return strings.ReplaceAll(s, "\r\n", "\n")
-}
-
 // collectionKindLabel returns a capitalized label for a collection kind.
 func collectionKindLabel(k ir.CollectionKind) string {
 	switch k {
@@ -796,22 +837,16 @@ func docsImportFormat(format string) string {
 	return " " + strings.TrimSpace(format)
 }
 
-// escapeDescription escapes characters that would break Terraform Registry
-// frontmatter or markdown rendering. It trims whitespace, collapses newlines,
-// and backslash-escapes markdown-special characters. The resulting value is
-// safe to place inside the YAML `|-` frontmatter block used by the templates
-// because it is a single line.
 // markdownLinkRe matches inline markdown links so plainTextSummary can reduce
 // them to their link text.
 var markdownLinkRe = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
 
 // plainTextSummary returns a short plain-text summary of a markdown
-// description for the docs/index.md registry front matter. The registry
-// renders the front-matter description as the provider page's subtitle, so a
-// full escaped markdown body (the previous behavior) displayed as literal
-// `\[eidos\](...) \#\# Example Usage` text. The summary takes the first
+// description for the front matter of documentation pages. The Registry shows
+// it as the subtitle of the page as it is, so Markdown would be visible. It is a
+// single line, so it cannot leave its YAML block. The summary takes the first
 // paragraph, strips markdown emphasis/link/heading syntax, collapses
-// whitespace, and truncates to summary length on a word boundary (§3.8).
+// whitespace, and truncates to summary length on a word boundary.
 func plainTextSummary(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -820,6 +855,7 @@ func plainTextSummary(s string) string {
 	if i := strings.IndexAny(s, "\n\r"); i >= 0 {
 		s = strings.TrimSpace(s[:i])
 	}
+	s = singleLine(s)
 	s = markdownLinkRe.ReplaceAllString(s, "$1")
 	s = strings.NewReplacer("**", "", "__", "", "`", "").Replace(s)
 	s = strings.TrimLeft(s, "# ") // a leading markdown heading marker
@@ -837,11 +873,27 @@ func plainTextSummary(s string) string {
 	return strings.TrimSpace(string(cut)) + "..."
 }
 
+// singleLine replaces every character that ends a line, in YAML or anywhere
+// else, and every other control character except a tab with a space.
+func singleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || r == '\ufeff' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// escapeDescription returns a description as Markdown text in a single line, in
+// which nothing has a special meaning: neither Markdown nor HTML, such as a
+// placeholder like <name>, which would not be visible.
 func escapeDescription(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
+	s = entityRe.ReplaceAllString(singleLine(strings.TrimSpace(s)), "&amp;$1")
 	replacer := strings.NewReplacer(
+		"\\", "\\\\",
 		"#", "\\#",
 		"*", "\\*",
 		"_", "\\_",
@@ -849,6 +901,11 @@ func escapeDescription(s string) string {
 		"]", "\\]",
 		"`", "\\`",
 		"|", "\\|",
+		"~~", "\\~\\~",
+		"<", "\\<",
 	)
 	return replacer.Replace(s)
 }
+
+// entityRe matches HTML entities such as &lt; and &#60;.
+var entityRe = regexp.MustCompile(`&(#?\w+;)`)

@@ -1,0 +1,45 @@
+package provider
+
+import "context"
+import (
+	datasource "github.com/hashicorp/terraform-plugin-framework/datasource"
+	schema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+)
+
+// Compile-time interface assertion.
+var _ datasource.DataSource = (*ListPetsDataSource)(nil)
+
+// ListPetsDataSource is the generated Terraform data source implementation.
+type ListPetsDataSource struct {
+}
+
+// ListPetsDataSourceModel describes the data source state shape.
+type ListPetsDataSourceModel struct {
+}
+
+// NewListPetsDataSource returns a new instance of the generated data source.
+func NewListPetsDataSource() datasource.DataSource {
+	return &ListPetsDataSource{}
+}
+
+// Metadata returns the data source type name.
+func (d *ListPetsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = "webhooks-api_list_pets"
+}
+
+// Schema returns the data source schema.
+func (d *ListPetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{MarkdownDescription: "List pets"}
+}
+
+// Read fetches remote state into the data source model.
+func (d *ListPetsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config ListPetsDataSourceModel
+	diags := req.Config.Get(ctx, &config)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.AddError("Generated provider scaffold", "Read is not wired to a remote API endpoint.")
+	resp.State.Set(ctx, &config)
+}

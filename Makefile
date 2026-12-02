@@ -165,4 +165,4 @@ mcp: build ## run: Run the eidos MCP server over stdio
 .PHONY: release-snapshot
 release-snapshot: ## build: Build a local snapshot via goreleaser (skip publish)
 	@printf "$(C_BUILD)▸ goreleaser snapshot (no publish)$(C_RESET)\n"
-	@goreleaser release --snapshot --clean --skip=publish
+	@goreleaser release --snapshot --clean --skip=publish,sbom

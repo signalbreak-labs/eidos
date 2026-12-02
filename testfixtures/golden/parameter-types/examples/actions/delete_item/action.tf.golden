@@ -1,0 +1,6 @@
+action "parameter-types-api_delete_item" "example" {
+  config {
+    item_id      = "example"
+    x_request_id = "example"
+  }
+}

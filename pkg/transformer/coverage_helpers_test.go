@@ -7,47 +7,6 @@ import (
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
-// TestHasFullCRUD verifies HasFullCRUD reports true only for operations that
-// belong to a complete create/read/delete CRUD group.
-func TestHasFullCRUD(t *testing.T) {
-	pathOps := map[string]map[HTTPMethod]Operation{
-		"/pets": {
-			MethodPost: op(MethodPost, "/pets"),
-			MethodGet:  op(MethodGet, "/pets"),
-		},
-		"/pets/{petId}": {
-			MethodGet:    op(MethodGet, "/pets/{petId}"),
-			MethodDelete: op(MethodDelete, "/pets/{petId}"),
-		},
-	}
-
-	if !HasFullCRUD("/pets", MethodPost, pathOps) {
-		t.Error("expected POST /pets to be part of a full CRUD group")
-	}
-	if !HasFullCRUD("/pets/{petId}", MethodGet, pathOps) {
-		t.Error("expected GET /pets/{petId} to be part of a full CRUD group")
-	}
-	if HasFullCRUD("/pets", MethodGet, pathOps) {
-		t.Error("collection GET is a list, not part of the managed-resource CRUD group")
-	}
-}
-
-// TestHasFullCRUD_IncompleteGroup verifies a group missing Delete is not
-// reported as full CRUD.
-func TestHasFullCRUD_IncompleteGroup(t *testing.T) {
-	pathOps := map[string]map[HTTPMethod]Operation{
-		"/pets": {
-			MethodPost: op(MethodPost, "/pets"),
-		},
-		"/pets/{petId}": {
-			MethodGet: op(MethodGet, "/pets/{petId}"),
-		},
-	}
-	if HasFullCRUD("/pets", MethodPost, pathOps) {
-		t.Error("expected no full CRUD without a delete operation")
-	}
-}
-
 // TestResourceOverrideMatches verifies ResourceOverrideMatches matches a
 // resource by name or operation identity.
 func TestResourceOverrideMatches(t *testing.T) {

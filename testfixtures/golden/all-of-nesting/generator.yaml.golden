@@ -1,0 +1,17 @@
+provider:
+    name: all-of-nesting-api
+    display_name: terraform-provider-all-of-nesting-api
+    version: 0.1.0
+    description: Spec with deeply nested allOf composition.
+    protocol_version: 6
+servers:
+    - url: https://example.com
+datasource_overrides:
+    - operation: getShipment
+      datasource_name: get_shipment
+      description: Get a shipment
+action_overrides:
+    - operation: createShipment
+      name: create_shipment
+      description: Create a shipment
+generate_terraform_tests: false

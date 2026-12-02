@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -18,9 +17,8 @@ func TestWriteStarterGeneratorConfigBytes_FilePermissions(t *testing.T) {
 	// This test mutates the process-wide umask to make the asserted 0o600 mode
 	// deterministic. Unix has no per-goroutine umask, so this is safe ONLY because
 	// no test in this package calls t.Parallel(); do not add t.Parallel here or
-	// to sibling tests without reworking this (L-20).
-	oldMask := syscall.Umask(0)
-	t.Cleanup(func() { syscall.Umask(oldMask) })
+	// to sibling tests without reworking this.
+	clearUmask(t)
 
 	tmp := t.TempDir()
 	data := []byte("provider:\n  name: generated\n")

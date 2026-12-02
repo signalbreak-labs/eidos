@@ -1,0 +1,42 @@
+package provider
+
+import (
+	"fmt"
+	"testing"
+)
+import (
+	providerserver "github.com/hashicorp/terraform-plugin-framework/providerserver"
+	tfprotov6 "github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	resource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+func testAccGadgetResourceConfig(serverURL string, name string) string {
+	return fmt.Sprintf("provider \"inventory-api\" {\n  endpoint = \"%s\"\n}\nresource \"inventory-api_gadget\" \"example\" {\n  label = \"%s\"\n}\n", serverURL, name)
+}
+
+// newGadgetResourceMockServer starts an API with the operations of GadgetResource.
+func newGadgetResourceMockServer() *mockServer {
+	server := newMockServer()
+	server.create = mockOperation{method: "POST", path: "/gadgets", status: 201}
+	server.read = mockOperation{method: "GET", path: "/gadgets/{id}", status: 200}
+	server.update = mockOperation{method: "PATCH", path: "/gadgets/{id}", status: 200, ifMatch: true}
+	server.remove = mockOperation{method: "DELETE", path: "/gadgets/{id}", status: 204, ifMatch: true}
+	server.identifier = []string{"id"}
+	server.newIdentifier = "example-id"
+	server.properties = map[string][]string{"id": []string{"id"}}
+	server.etags = true
+	return server
+}
+
+// testAccGadgetResourceCase creates, updates, imports and destroys the resource.
+func testAccGadgetResourceCase(server *mockServer) resource.TestCase {
+	return resource.TestCase{ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"inventory-api": providerserver.NewProtocol6WithError(New("test")())}, CheckDestroy: server.checkDestroy, Steps: []resource.TestStep{resource.TestStep{Config: testAccGadgetResourceConfig(server.URL, "example"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("inventory-api_gadget.example", "id"), resource.TestCheckResourceAttr("inventory-api_gadget.example", "label", "example"))}, resource.TestStep{Config: testAccGadgetResourceConfig(server.URL, "updated"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("inventory-api_gadget.example", "id"), resource.TestCheckResourceAttr("inventory-api_gadget.example", "label", "updated"))}, resource.TestStep{ResourceName: "inventory-api_gadget.example", ImportState: true, ImportStateIdFunc: importID("inventory-api_gadget.example", "", "id"), ImportStateVerify: true}}}
+}
+
+// TestAccGadgetResourceLifecycle verifies create, update, delete, and import flows against a mock API.
+// It runs Terraform, so it is skipped unless TF_ACC is set (see make testacc).
+func TestAccGadgetResourceLifecycle(t *testing.T) {
+	server := newGadgetResourceMockServer()
+	defer server.Close()
+	resource.Test(t, testAccGadgetResourceCase(server))
+}

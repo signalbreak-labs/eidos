@@ -12,6 +12,7 @@ import (
 
 	"github.com/signalbreak-labs/eidos/pkg/api"
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
+	"github.com/signalbreak-labs/eidos/pkg/pipeline"
 	"github.com/signalbreak-labs/eidos/pkg/transformer"
 )
 
@@ -175,7 +176,7 @@ func TestHandleSuggestResources_OverrideRoundTripsConsumes(t *testing.T) {
 	}
 }
 
-// TestHandleSuggestResources_ConfigFileReferenceResolved covers N-60: a
+// TestHandleSuggestResources_ConfigFileReferenceResolved checks that a
 // generator.yaml passed by file path (not inline content) must be resolved by
 // normalizeConfig and honored, suppressing a suggestion whose override is
 // declared in it — the same result as passing the content inline.
@@ -302,7 +303,7 @@ func TestRecoverHandler_SuggestPanicPath(t *testing.T) {
 		out SuggestResourcesResult
 	)
 	func() {
-		defer recoverHandler("eidos/suggest-resources", suggestResourcesErrorResult, &res, &out)
+		defer recoverHandler("eidos_suggest_resources", suggestResourcesErrorResult, &res, &out)
 		panic("kaboom")
 	}()
 	if res == nil {
@@ -313,7 +314,7 @@ func TestRecoverHandler_SuggestPanicPath(t *testing.T) {
 	}
 	body := toolBody(t, res)
 	assertOutputValidates(t, SuggestResourcesTool(), body)
-	if !strings.Contains(string(body), "panic in eidos/suggest-resources handler") {
+	if !strings.Contains(string(body), "panic in eidos_suggest_resources handler") {
 		t.Errorf("expected panic summary in body, got %s", body)
 	}
 }
@@ -357,7 +358,7 @@ func TestIsDeleteVerb(t *testing.T) {
 	}
 }
 
-// driftSpecs are the reference specs the N-69 cross-check runs over. They mirror
+// driftSpecs are the reference specs the cross-check runs over. They mirror
 // pkg/generator's goldenCases so the two inference layers are compared across
 // the same corpus the generation snapshots pin.
 var driftSpecs = []struct {
@@ -382,8 +383,8 @@ var driftSpecs = []struct {
 	{"put-as-create-composite", "../../test/specs/put-as-create-composite.yaml"},
 }
 
-// TestSuggestLiveGenerationDriftAcrossReferenceSpecs is the N-69 cross-check
-// that pins the agreement between the two inference layers eidos/suggest-resources
+// TestSuggestLiveGenerationDriftAcrossReferenceSpecs is the cross-check
+// that pins the agreement between the two inference layers eidos_suggest_resources
 // and live generation rely on:
 //
 //   - suggest groups operations through transformer.InferResourceCRUD (suggest.go);
@@ -435,7 +436,7 @@ func TestSuggestLiveGenerationDriftAcrossReferenceSpecs(t *testing.T) {
 				nonResource[opKey(e.OpenMapping.Method, e.OpenMapping.PathTemplate)] = true
 			}
 
-			spec, _, err := api.ParseSpec(data, "spec")
+			spec, _, err := pipeline.Source{Data: data}.Parse()
 			if err != nil {
 				t.Fatalf("parse spec: %v", err)
 			}
@@ -457,7 +458,7 @@ func TestSuggestLiveGenerationDriftAcrossReferenceSpecs(t *testing.T) {
 					continue
 				}
 				t.Errorf(
-					"complete CRUD group %q (create %s) is neither inferred as a resource nor reclassified to an action/ephemeral by the live layer (N-69 drift)",
+					"complete CRUD group %q (create %s) is neither inferred as a resource nor reclassified to an action/ephemeral by the live layer (drift)",
 					g.Name, key)
 			}
 
@@ -475,7 +476,7 @@ func TestSuggestLiveGenerationDriftAcrossReferenceSpecs(t *testing.T) {
 					continue
 				}
 				t.Errorf(
-					"live layer inferred resource %q with create %s that no transformer CRUD group names (N-69 reverse drift)",
+					"live layer inferred resource %q with create %s that no transformer CRUD group names (reverse drift)",
 					r.Name, key)
 			}
 		})

@@ -3,14 +3,19 @@ package ir
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
 
-func intPtr(v int) *int           { return &v }
-func int64Ptr(v int64) *int64     { return &v }
-func floatPtr(v float64) *float64 { return &v }
-func anyPtr(v any) *any           { return &v }
+func intPtr(v int) *int       { return &v }
+func int64Ptr(v int64) *int64 { return &v }
+func floatPtr(v float64) *json.Number {
+	n := json.Number(strconv.FormatFloat(v, 'f', -1, 64))
+	return &n
+}
+
+func anyPtr(v any) *any { return &v }
 
 func assertJSONRoundTrip[V any](t *testing.T, value V) {
 	t.Helper()
@@ -120,7 +125,7 @@ func TestSchemaIRRoundTrip(t *testing.T) {
 
 	// A collection schema carries its element type on Collection.ElementType,
 	// not on the outer schema's Type; setting both is a state Validate() rejects,
-	// so the outer Type is omitted here (L-65).
+	// so the outer Type is omitted here.
 	assertJSONRoundTrip(t, SchemaIR{
 		Name: "tags",
 		Collection: &CollectionType{

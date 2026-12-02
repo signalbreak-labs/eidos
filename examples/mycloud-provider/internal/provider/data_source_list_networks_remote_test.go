@@ -4,12 +4,15 @@ import (
 	"context"
 	"testing"
 )
-import "github.com/hashicorp/terraform-plugin-framework/datasource"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
 
 // TestListNetworksDataSource_Read_Happy exercises ListNetworksDataSource.readListRemote against an httptest mock: happy path returns the success status with a JSON array body and no errors.
 func TestListNetworksDataSource_Read_Happy(t *testing.T) {
-	r := &ListNetworksDataSource{client: newMockClientStatus(t, 200, "[]")}
-	m := ListNetworksDataSourceModel{}
+	r := &ListNetworksDataSource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/workspaces/example-id/networks"}, 200, "[]"))}
+	m := ListNetworksDataSourceModel{Workspace: types.StringValue("example-id")}
 	resp := &datasource.ReadResponse{}
 	r.readListRemote(context.Background(), &m, resp)
 	requireNoErrors(t, resp.Diagnostics)
@@ -52,7 +55,7 @@ func TestListNetworksDataSource_Read_SendError(t *testing.T) {
 	hasErrorContaining(t, resp.Diagnostics, "Could not read list response")
 }
 
-// TestListNetworksDataSource_Read_InvalidJSON exercises ListNetworksDataSource.readListRemote against an httptest mock: success status with a non-array body surfaces Could not decode list page.
+// TestListNetworksDataSource_Read_InvalidJSON exercises ListNetworksDataSource.readListRemote against an httptest mock: success status with a malformed body surfaces Could not decode list page.
 func TestListNetworksDataSource_Read_InvalidJSON(t *testing.T) {
 	r := &ListNetworksDataSource{client: newMockClientStatus(t, 200, "{{")}
 	m := ListNetworksDataSourceModel{}

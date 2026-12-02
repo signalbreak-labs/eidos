@@ -1,0 +1,4 @@
+resource "upsert-api_alarm" "example" {
+  id   = "example"
+  name = "example"
+}

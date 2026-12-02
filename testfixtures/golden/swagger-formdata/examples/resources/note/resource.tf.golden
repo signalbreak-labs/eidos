@@ -1,0 +1,6 @@
+resource "form-data-api_note" "example" {
+  body   = "example"
+  pages  = 0
+  pinned = true
+  title  = "example"
+}

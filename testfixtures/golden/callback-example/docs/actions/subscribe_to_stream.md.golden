@@ -1,0 +1,31 @@
+---
+page_title: "callback-example-api_subscribe_to_stream Action - callback-example-api"
+subcategory: ""
+description: |-
+  Subscribe to a callback stream
+---
+
+# callback-example-api_subscribe_to_stream Action
+
+Subscribe to a callback stream
+
+-> **Note:** This action requires Terraform 1.14 or later. Standalone actions are invoked with `terraform apply -invoke=action.<type>.<name>` (or attached to a resource lifecycle `action_trigger`); a plain `terraform apply` does not invoke a standalone action block.
+
+## Example Usage
+
+```terraform
+action "callback-example-api_subscribe_to_stream" "example" {
+  config {
+    callback_url = "example"
+  }
+}
+```
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `callback_url` (String, optional)
+
+

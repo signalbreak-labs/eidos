@@ -37,7 +37,7 @@ The following arguments are supported:
 * `html_url` (String, optional)
 * `id` (Number, optional)
 * `name` (String, optional)
-* `organization` (String, optional)
+* `organization` (String, required)
 * `private` (Boolean, optional)
 * `project` (String, optional)
 

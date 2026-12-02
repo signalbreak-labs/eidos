@@ -3,163 +3,182 @@
     {
       "path": ".github/workflows/release.yml",
       "reason": "GitHub Actions release workflow",
-      "body_hash": "76be3c47abcf1170"
+      "sha256": "014d8ba1a2c95459e7382f5dcad13f128847fe2a767f8d85130c236432af8a5a",
+      "same_as": "mycloud"
     },
     {
       "path": ".goreleaser.yml",
       "reason": "GoReleaser release configuration",
-      "body_hash": "a09dc3d5d1482de7"
+      "sha256": "30aa33adf31680f657a14556a866f734715c73b5415145b0cbfb89d366cd75a2",
+      "same_as": "mycloud"
     },
     {
       "path": "GNUmakefile",
       "reason": "build and test automation",
-      "body_hash": "771e0e9e2aefba94"
+      "sha256": "8ff8104d8cb16d7fd5f80861ce1f11f55241c54eb8361fb59f2f04912f7d2e88",
+      "same_as": "mycloud"
     },
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "5b521e646eda77bf"
+      "sha256": "31a061de48e34ab033500c2d73ea8951a893f3917a976c699df8c9a932207fed"
     },
     {
       "path": "docs/actions/create_protected.md",
       "reason": "documentation for action create_protected",
-      "body_hash": "df692865a184b6be"
+      "sha256": "96c306e38d218b36dec3bde1a7c34a79a153500d8208f2bab00fc880eaa4d2ae"
     },
     {
       "path": "docs/data-sources/get_protected.md",
       "reason": "documentation for data source get_protected",
-      "body_hash": "0ae6d19e911e5798"
+      "sha256": "2e50256972a376d9024fc4ac6288105a2d67b99abe7010060ef1caf564d0fec9"
     },
     {
       "path": "docs/index.md",
       "reason": "provider overview and authentication guide",
-      "body_hash": "0cfdf8fa115f7e9d"
+      "sha256": "3139dca7d2e85a77df89a61e1f35f85ad992ec9f3fd03801fc37c11896ece746"
     },
     {
       "path": "examples/actions/create_protected/action.tf",
       "reason": "example for action create_protected",
-      "body_hash": "45fae5bd998eca71"
+      "sha256": "342ed9e44b888ac9f2c556434ba9f512e72e3993abc6cfca1de58113e9899971"
     },
     {
       "path": "examples/data-sources/get_protected/data-source.tf",
       "reason": "example for data source get_protected",
-      "body_hash": "dc66a879733867e3"
+      "sha256": "b9eea44b6bb634c18a713148fe4600881931d503dffef6725b2c68ca7b9afbf2"
     },
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "3431336b705a32aa"
+      "sha256": "9586a2c3ac8b43fac6d7e71159a5abb38c8d0efaa3e6c3cf1fc4a898f8ec0857"
     },
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "242ffdb41f655cda"
+      "sha256": "47dbd8ce9f6a5c4543c500542302158dc9e4c88f7cca3d0e0ac1660574a69c42",
+      "same_as": "mycloud-data"
     },
     {
       "path": "internal/client/auth.go",
       "reason": "authentication middleware",
-      "body_hash": "0beee19e2c55a414"
+      "sha256": "c27a33f2760cce0d27ac0233e97bb0e21c6ddd139662d722a7e33e3d170a2fcc",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/auth_test.go",
       "reason": "authentication middleware unit tests",
-      "body_hash": "e7953227ea13b9b9"
+      "sha256": "6def06b8aad8709f52f71de62628dad7c8a5dbaade97a8127bf9718399f514b4",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/client.go",
       "reason": "generated HTTP client",
-      "body_hash": "5e77864b2f753e4f"
+      "sha256": "b3fda660cec134452375c9c7ff772169155eedd33b064f9a30f9c3198962622f"
     },
     {
       "path": "internal/client/client_test.go",
       "reason": "generated HTTP client unit tests",
-      "body_hash": "59f359fa8462be1b"
+      "sha256": "9c683723685552eba4bef1c8b6dcd95b11810dcf4c38a7fffef8e17d75a2a8ae",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/errors.go",
       "reason": "typed API error helpers",
-      "body_hash": "7b69b0dda148a6d5"
+      "sha256": "0150e7fcdcb9e12c7e4106bf1a6ff6f33c20ea4f091d8038b1d63fc6777c2182",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging.go",
       "reason": "request/response trace logging",
-      "body_hash": "9defaf534cc08195"
+      "sha256": "b30898112ee5f5bad6513b73f2f13552b4036363b26b378b7e400922fa1605e1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging_test.go",
       "reason": "trace logging unit tests",
-      "body_hash": "3d1b897c8a09d762"
-    },
-    {
-      "path": "internal/client/models.go",
-      "reason": "request/response model structs",
-      "body_hash": "1efd23827e83c14f"
+      "sha256": "8551156e0f55dd5a9de7a2847cac35d26845989c2afbca4c5ab022a405554af2",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/pagination.go",
       "reason": "pagination helpers",
-      "body_hash": "6c9d24e71e7e339c"
+      "sha256": "efc5d309b5451f0d50fb6a8193ba51e9bf706033543dd64cc9a31beb73a9a1ae",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/retry.go",
       "reason": "retry logic with exponential backoff",
-      "body_hash": "bf53c919903fb008"
+      "sha256": "f5a0f1f5fd588e018cd4d2059e962a0a2bea581fb5f4e70849feedb088336252",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/action_create_protected.go",
-      "reason": "action o-auth2-security-api_create_protected",
-      "body_hash": "68341087215deabd"
+      "reason": "action oauth2-security-api_create_protected",
+      "sha256": "bc6829c6de1de57130130b765fd71610e269867c644f644db0aff222db561eda"
     },
     {
       "path": "internal/provider/action_create_protected_remote_test.go",
       "reason": "coverage tests for action create_protected remote helper",
-      "body_hash": "7cb42d59aa64957c"
+      "sha256": "5003167ba19534f1dd744cdf87177f05bf7ea1532e60c65c9d0b12a66b6850a2"
     },
     {
       "path": "internal/provider/data_source_get_protected.go",
-      "reason": "data source o-auth2-security-api_get_protected",
-      "body_hash": "780545d1836bcb94"
+      "reason": "data source oauth2-security-api_get_protected",
+      "sha256": "26e15abc83603f82f18b5e7b8c5a2c44a991e99a05491f60cd224b1c439546c3"
     },
     {
       "path": "internal/provider/data_source_get_protected_test.go",
       "reason": "unit tests for data source get_protected",
-      "body_hash": "448744a7c821c2e7"
+      "sha256": "997b49d175d19e1cd2e4035cb0220342ba54a89f7d0e398e2181032ea95fe379"
     },
     {
       "path": "internal/provider/provider.go",
       "reason": "provider schema and registration",
-      "body_hash": "413c6bcf4da8d7ef"
+      "sha256": "22d227d83426189ff60b6cd7c142183d8bfb4c7dc891bcd16071f0ebb30ce866"
     },
     {
       "path": "internal/provider/provider_test.go",
       "reason": "provider-level unit tests",
-      "body_hash": "5d43cb1b8f2675b5"
+      "sha256": "da81551a3c852f2147e8cbe47afda06728ee45bbf653e9d25b68be15f1a8f6b8",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/request_check_test.go",
+      "reason": "checks of the requests in coverage tests",
+      "sha256": "58965a9e721b98f830ef83c37afeaf18da405a25bc90579e9900e49675f1fe25",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/testing_helpers_test.go",
       "reason": "shared httptest helpers for coverage tests",
-      "body_hash": "d040d6b326fe32a6"
+      "sha256": "ac36ebf168fc39eb4790926db310b370016bc03b1d04f285e787d98adc25e57d",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/validators.go",
       "reason": "custom schema validators",
-      "body_hash": "94a192299dab9088"
+      "sha256": "783c0b154279a6e9ef28c94686e5fdc3bea0b7ab4f64646a40ebbb3c20146f16",
+      "same_as": "mycloud"
     },
     {
       "path": "main.go",
       "reason": "provider server entrypoint",
-      "body_hash": "56f7f517e386a98c"
+      "sha256": "dcdbd714c751add2bc5ecca13fb7247f47c6fa7ba7b6c543dfd35bafffdeae40",
+      "same_as": "mycloud"
     },
     {
       "path": "terraform-registry-manifest.json",
       "reason": "Terraform Registry manifest",
-      "body_hash": "76ac85aa7f3a523b"
+      "sha256": "f809ab383cca0a5f83072981c64208cbd7fa67e986a86ee02dd2c82333221e32",
+      "same_as": "mycloud"
     }
   ],
   "warnings": [
     "Security scheme config attribute dropped",
     "Security scheme config attribute dropped",
     "Security scheme config attribute dropped",
-    "Security scheme config attribute dropped"
+    "Security scheme config attribute dropped",
+    "Data source \"oauth2-security-api_get_protected\" is not wired to a remote API endpoint"
   ]
 }

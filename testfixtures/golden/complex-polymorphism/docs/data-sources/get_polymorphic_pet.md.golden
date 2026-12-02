@@ -1,0 +1,47 @@
+---
+page_title: "complex-polymorphism-api_get_polymorphic_pet Data Source - complex-polymorphism-api"
+subcategory: ""
+description: |-
+  Get a polymorphic pet
+---
+
+# complex-polymorphism-api_get_polymorphic_pet Data Source
+
+Get a polymorphic pet
+
+## Example Usage
+
+```terraform
+data "complex-polymorphism-api_get_polymorphic_pet" "example" {
+  id = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `id` (String, required)
+
+### Attributes
+
+In addition to all arguments above, the following attributes are exported:
+
+* `pet` (Attributes, computed) (see [below for nested schema](#nestedatt--pet))
+
+<a id="nestedatt--pet"></a>
+### Nested Schema for `pet`
+
+Read-Only:
+
+* `pet_type` (String)
+* `id` (String)
+* `lives_remaining` (Number)
+* `name` (String)
+* `nickname` (String)
+* `secret` (String, sensitive)
+* `breed` (String)
+* `friendly` (Boolean)
+

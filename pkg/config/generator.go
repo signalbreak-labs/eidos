@@ -28,7 +28,7 @@ func WriteStarterGeneratorConfigBytes(outputPath string, data []byte, force bool
 	// Atomic write via a sibling temp file + rename so a failed Write or Close
 	// never leaves a truncated output file on disk. The temp file is created
 	// with O_EXCL and a random name (os.CreateTemp) so that a pre-existing .tmp
-	// is not silently clobbered and a pre-placed symlink is not followed (L-19).
+	// is not silently clobbered and a pre-placed symlink is not followed.
 	tmp, err := os.CreateTemp(filepath.Dir(outputPath), ".eidos-generator-*.tmp")
 	if err != nil {
 		return fmt.Errorf("failed to write generator config: %w", err)

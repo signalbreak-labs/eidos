@@ -47,8 +47,8 @@ func TestPlanResourceWiring_ETag(t *testing.T) {
 	if plan.delete.ifMatch || plan.delete.ifMatchParam {
 		t.Errorf("optional delete If-Match must not be sent by default")
 	}
-	if got := u.errorMappings[412]; !strings.HasPrefix(got, etagUpdateConflictDetail) || !strings.Contains(got, "(API: Edited by someone else (50%% chance))") {
-		t.Errorf("update 412 mapping = %q; want the provider explanation plus the escaped spec description", got)
+	if got := u.errorMappings[412]; !strings.HasPrefix(got, etagUpdateConflictDetail) || !strings.Contains(got, "(API: Edited by someone else (50% chance))") {
+		t.Errorf("update 412 mapping = %q; want the provider explanation plus the spec description", got)
 	}
 	if u.errorMappings[428] != etagRequiredDetail {
 		t.Errorf("update 428 mapping = %q", u.errorMappings[428])
@@ -122,14 +122,15 @@ func TestPlanResourceWiring_ETagVariants(t *testing.T) {
 func TestResourceFile_ETagRender(t *testing.T) {
 	got := renderResource(t, etagResourceIR())
 	for _, want := range []string{
-		`etag := r.createRemote(ctx, &plan, resp)`,
-		`func (r *PetResource) createRemote(ctx context.Context, plan *PetResourceModel, resp *resource.CreateResponse) (etag string) {`,
+		`created, etag := r.createRemote(ctx, &plan, resp)`,
+		`func (r *PetResource) createRemote(ctx context.Context, plan *PetResourceModel, resp *resource.CreateResponse) (created bool, etag string) {`,
+		`(50%% chance)`,
 		`httpReq.Header.Set("If-None-Match", "*")`,
 		`removed, etag := r.readRemote(ctx, &state, resp)`,
 		`(removed bool, etag string)`,
 		`ifMatch, etagDiags := privateETag(ctx, req.Private)`,
-		`etag := r.updateRemote(ctx, &plan, ifMatch, resp)`,
-		`ifMatch string, resp *resource.UpdateResponse) (etag string) {`,
+		`updated, etag := r.updateRemote(ctx, &plan, &state, ifMatch, resp)`,
+		`ifMatch string, resp *resource.UpdateResponse) (updated bool, etag string) {`,
 		"if ifMatch != \"\" {\n\t\thttpReq.Header.Set(\"If-Match\", ifMatch)\n\t} else {\n\t\thttpReq.Header.Set(\"If-Match\", \"*\")\n\t}",
 		`etag = responseETag(httpResp)`,
 		`resp.Diagnostics.Append(setPrivateETag(ctx, resp.Private, etag)...)`,
@@ -173,7 +174,7 @@ func TestResourceFile_NoETagUnchanged(t *testing.T) {
 			t.Errorf("plain resource rendered %q", banned)
 		}
 	}
-	if !strings.Contains(got, `if r.readRemote(ctx, &state, resp) {`) {
+	if !strings.Contains(got, `removed := r.readRemote(ctx, &state, resp)`) {
 		t.Errorf("plain resource read call shape changed")
 	}
 }

@@ -2,13 +2,12 @@ package generator
 
 import (
 	"bytes"
-	"go/ast"
-	"go/token"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -354,10 +353,7 @@ func resourceModuleFiles(t *testing.T, p ir.ProviderIR, cfg BuildConfig) []File 
 	files := append(BuildFiles(cfg), pf)
 	files = append(files, ResourceFiles(p.Resources, clientImport)...)
 	files = append(files, ClientFiles(p)...)
-	if AnyResourceWired(p.Resources) {
-		files = append(files, JSONConvertFile(&p))
-	}
-	return files
+	return append(files, conversionFiles(&p)...)
 }
 
 // generateResourceModule writes the generated go.mod, provider.go, and
@@ -400,7 +396,7 @@ import (
 )
 
 func TestResourceSchemaValidation(t *testing.T) {
-	p := New()
+	p := New("test")()
 	resources := p.Resources(context.Background())
 	for _, rf := range resources {
 		r := rf()
@@ -471,7 +467,7 @@ func TestSnakeCase(t *testing.T) {
 
 // TestResourceStructName verifies generated resource struct naming. The empty
 // name is hostile IR: GoTypeName sanitizes it to "X" so the emitted identifier
-// stays a valid Go identifier rather than the bare "Resource" suffix (M-10).
+// stays a valid Go identifier rather than the bare "Resource" suffix.
 func TestResourceStructName(t *testing.T) {
 	cases := []struct {
 		name string
@@ -493,8 +489,7 @@ func TestResourceStructName(t *testing.T) {
 
 // TestResourceModelName verifies generated resource model naming. The empty
 // name is hostile IR: GoTypeName sanitizes it to "X" so the emitted identifier
-// stays a valid Go identifier rather than the bare "ResourceModel" suffix
-// (M-10).
+// stays a valid Go identifier rather than the bare "ResourceModel" suffix.
 func TestResourceModelName(t *testing.T) {
 	cases := []struct {
 		name string
@@ -697,7 +692,7 @@ func TestResourceFile_Deprecated(t *testing.T) {
 	}
 }
 
-// TestResourceFile_ResourceLevelDeprecation verifies M-10: a resource whose
+// TestResourceFile_ResourceLevelDeprecation checks that a resource whose
 // source operation is deprecated carries a DeprecationMessage on the resource
 // schema itself, so practitioners see it in plan output.
 func TestResourceFile_ResourceLevelDeprecation(t *testing.T) {
@@ -768,7 +763,7 @@ func TestResourceFile_UnionPrimitiveTypeWins(t *testing.T) {
 	}
 }
 
-// TestResourceFile_ValidatorImportGating is a regression test for H-9: the
+// TestResourceFile_ValidatorImportGating covers this case: the
 // schema/validator import must be registered exactly when a validator.<Kind>
 // slice is emitted. A pure union attribute renders as DynamicAttribute with no
 // Validators, so it must NOT trigger the import; an Int attribute with an
@@ -791,13 +786,13 @@ func TestResourceFile_ValidatorImportGating(t *testing.T) {
 	}
 	got := renderResourceString(t, unionOnly)
 	if strings.Contains(got, `terraform-plugin-framework/schema/validator"`) {
-		t.Errorf("pure-union resource should not import schema/validator (H-9):\n%s", got)
+		t.Errorf("pure-union resource should not import schema/validator:\n%s", got)
 	}
 
 	// Case 2: a resource with an Int exclusive-minimum and a Map-of-string with
-	// patternProperties, plus a pure union. The validator import is required by
+	// propertyNames, plus a pure union. The validator import is required by
 	// the Int and Map attributes and must compile.
-	exclMin := float64(1)
+	exclMin := json.Number("1")
 	withValidators := sampleResourceIR()
 	withValidators.Name = "with_validators"
 	withValidators.TypeName = "mycloud_with_validators"
@@ -823,9 +818,7 @@ func TestResourceFile_ValidatorImportGating(t *testing.T) {
 					Kind:        ir.Map,
 					ElementType: ir.SchemaIR{Type: ir.TypeString},
 				},
-				PatternProperties: map[string]*ir.SchemaIR{
-					"^[a-z]+$": {Type: ir.TypeString},
-				},
+				PropertyNames: &ir.SchemaIR{Pattern: "^[a-z]+$"},
 			},
 		},
 	}
@@ -836,9 +829,7 @@ func TestResourceFile_ValidatorImportGating(t *testing.T) {
 		Resources: []ir.ResourceIR{withValidators},
 	}
 
-	// Build a provider module that includes the custom validators file, which
-	// defines Int64ExclusiveMinimumValidator and PatternPropertiesValidator
-	// referenced by the generated resource.
+	// Build a provider module that includes the validators file.
 	tmp := generateResourceModule(t, p)
 	vh := Harness{OutputDir: tmp}
 	if err := vh.Generate([]File{ValidatorsFile(p)}); err != nil {
@@ -856,12 +847,12 @@ func TestResourceFile_ValidatorImportGating(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build failed for resource with validator gating (H-9 regression): %v\n%s", err, out)
+		t.Fatalf("go build failed for resource with validator gating (regression): %v\n%s", err, out)
 	}
 }
 
 // TestResourceFile_NestedDynamicElementDoesNotImportValidators is a regression
-// test for M-9: a collection whose element contains a nested dynamic renders as
+// test: a collection whose element contains a nested dynamic renders as
 // a DynamicAttribute with no Validators field, so the schema/validator import
 // must NOT be registered even when the element also declares a constrained
 // attribute. The pre-fix import gate recursed into collection elements without
@@ -873,7 +864,7 @@ func TestResourceFile_NestedDynamicElementDoesNotImportValidators(t *testing.T) 
 	}
 	skipIfNetworkRestricted(t)
 
-	exclMin := float64(1)
+	exclMin := json.Number("1")
 	r := sampleResourceIR()
 	r.Name = "nested_dynamic"
 	r.TypeName = "mycloud_nested_dynamic"
@@ -914,7 +905,7 @@ func TestResourceFile_NestedDynamicElementDoesNotImportValidators(t *testing.T) 
 		t.Fatalf("collection with nested dynamic element should render as DynamicAttribute:\n%s", got)
 	}
 	if strings.Contains(got, `terraform-plugin-framework/schema/validator"`) {
-		t.Errorf("collection with nested dynamic element must not import schema/validator (M-9):\n%s", got)
+		t.Errorf("collection with nested dynamic element must not import schema/validator:\n%s", got)
 	}
 
 	// The generated module must build cleanly: no unused schema/validator import.
@@ -935,7 +926,7 @@ func TestResourceFile_NestedDynamicElementDoesNotImportValidators(t *testing.T) 
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build failed for nested-dynamic collection resource (M-9 regression): %v\n%s", err, out)
+		t.Fatalf("go build failed for nested-dynamic collection resource (regression): %v\n%s", err, out)
 	}
 }
 
@@ -1031,7 +1022,7 @@ func TestResourceFile_UnsupportedAttributeErrors(t *testing.T) {
 	}
 
 	// An unrepresentable top-level attribute now renders as a DynamicAttribute
-	// instead of failing generation (G2).
+	// instead of failing generation.
 	file := ResourceFile(r, testClientImport)
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
@@ -1053,99 +1044,12 @@ func renderResourceString(t *testing.T, r ir.ResourceIR) string {
 	return buf.String()
 }
 
-// TestCreateIDPlaceholder_Coverage verifies that createIDPlaceholder returns
-// the expected HCL literal for every primitive type it recognizes.
-func TestCreateIDPlaceholder_Coverage(t *testing.T) {
-	cases := []struct {
-		typ  ir.PrimitiveType
-		want string
-	}{
-		{ir.TypeString, `"generated"`},
-		{ir.TypeInt, "1"},
-		{ir.TypeFloat, "1.0"},
-		{ir.TypeBool, "true"},
-		{ir.TypeDynamic, "null"},
-		{"unknown", `"generated"`},
-	}
-	for _, tc := range cases {
-		t.Run(string(tc.typ), func(t *testing.T) {
-			if got := createIDPlaceholder(tc.typ); got != tc.want {
-				t.Errorf("createIDPlaceholder(%q) = %q, want %q", tc.typ, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestCreateIDValue_MatchesCreateIDPlaceholder verifies that createIDValue
-// emits a Go expression whose literal argument matches createIDPlaceholder.
-// This keeps the generated provider's stub Create and the generated terraform
-// test assertions in sync.
-func TestCreateIDValue_MatchesCreateIDPlaceholder(t *testing.T) {
-	cases := []struct {
-		typ ir.PrimitiveType
-	}{
-		{ir.TypeString},
-		{ir.TypeInt},
-		{ir.TypeFloat},
-		{ir.TypeBool},
-	}
-	for _, tc := range cases {
-		t.Run(string(tc.typ), func(t *testing.T) {
-			stmt := createIDValue(tc.typ)
-			if stmt == nil {
-				t.Fatalf("createIDValue(%q) returned nil", tc.typ)
-			}
-			want := strings.Trim(createIDPlaceholder(tc.typ), `"`)
-			got := extractLiteral(t, stmt)
-			if got != want {
-				t.Errorf("createIDValue(%q) literal = %q, want %q", tc.typ, got, want)
-			}
-		})
-	}
-
-	// Unrecognized primitive types should return nil so the caller can skip id
-	// assignment.
-	if createIDValue(ir.TypeDynamic) != nil {
-		t.Errorf("createIDValue(TypeDynamic) should return nil")
-	}
-}
-
-// extractLiteral returns the single literal argument passed to the placeholder
-// constructor produced by createIDValue. It is only suitable for the simple
-// constructor calls produced by that helper.
-func extractLiteral(t *testing.T, expr ast.Expr) string {
-	t.Helper()
-	call, ok := expr.(*ast.CallExpr)
-	if !ok {
-		t.Fatalf("createIDValue expression is not a call: %#v", expr)
-	}
-	if len(call.Args) != 1 {
-		t.Fatalf("createIDValue call has %d args, want 1", len(call.Args))
-	}
-	switch arg := call.Args[0].(type) {
-	case *ast.BasicLit:
-		if arg.Kind == token.STRING {
-			s, err := strconv.Unquote(arg.Value)
-			if err != nil {
-				t.Fatalf("unquote string literal %q: %v", arg.Value, err)
-			}
-			return s
-		}
-		return arg.Value
-	case *ast.Ident:
-		return arg.Name
-	default:
-		t.Fatalf("createIDValue argument is not a literal or identifier: %#v", call.Args[0])
-	}
-	return ""
-}
-
 // compile-time interface checks.
 var _ = ir.ResourceIR{}
 var _ = time.Second
 
-// TestResourceModel_WireNameJSONTag verifies G18: a model field whose attribute
-// carries a WireName (the API's original property name) emits a json tag so the
+// TestResourceModel_WireNameJSONTag checks that a model field whose attribute
+// carries a WireName (the API's original property name) has a jsonname tag so the
 // JSON converter uses the wire format instead of the snake_case Terraform name.
 func TestResourceModel_WireNameJSONTag(t *testing.T) {
 	r := sampleResourceIR()
@@ -1161,12 +1065,12 @@ func TestResourceModel_WireNameJSONTag(t *testing.T) {
 		t.Fatalf("Render() error = %v", err)
 	}
 	got := buf.String()
-	if !strings.Contains(got, `tfsdk:"can_admin" json:"canAdmin"`) {
-		t.Errorf("model field must carry the wire-name json tag (tfsdk:\"can_admin\" json:\"canAdmin\")\n--- body ---\n%s", got)
+	if !strings.Contains(got, `tfsdk:"can_admin" jsonname:"canAdmin"`) {
+		t.Errorf("model field must carry the wire-name tag (tfsdk:\"can_admin\" jsonname:\"canAdmin\")\n--- body ---\n%s", got)
 	}
 }
 
-// TestNormalizeAttributeFlags_RequiredComputed locks in the N-25 emit-time guard:
+// TestNormalizeAttributeFlags_RequiredComputed locks in the emit-time guard:
 // an attribute marked both Required and Computed is normalized the way the
 // ephemeral merge resolves the conflict (Computed wins, Required clears to
 // Optional) so the rendered schema stays framework-valid. The transformer
@@ -1189,7 +1093,7 @@ func TestNormalizeAttributeFlags_RequiredComputed(t *testing.T) {
 // TestAttributeValues_RequiredComputedEmitsOptional verifies that the resource
 // and datasource attribute-value emitters render a Required+Computed attribute
 // as Optional+Computed (never Required), so a hostile IR flag combination
-// cannot produce a schema the plugin-framework rejects at startup (N-25).
+// cannot produce a schema the plugin-framework rejects at startup.
 func TestAttributeValues_RequiredComputedEmitsOptional(t *testing.T) {
 	attr := ir.AttributeIR{Name: "conflict", Required: true, Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}}
 
@@ -1253,32 +1157,44 @@ func TestResourceFile_WiredUpdateEmitsNoPlanModifiers(t *testing.T) {
 	}
 }
 
-// TestResourceWithStableIDUseStateForUnknown pins the automatic id modifier:
-// a Computed-only identifier gets UseStateForUnknown, a practitioner-set one
-// does not, and the shared IR is not mutated.
-func TestResourceWithStableIDUseStateForUnknown(t *testing.T) {
-	r := ir.ResourceIR{IDAttribute: "name", Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
-		{Name: "name", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
-		{Name: "version", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
-	}}}
-	got := resourceWithStableIDUseStateForUnknown(r)
-	if len(got.Schema.Attributes[0].PlanModifiers) != 1 || got.Schema.Attributes[0].PlanModifiers[0].Type != ir.PlanModifierTypeUseStateForUnknown {
-		t.Errorf("computed id modifiers = %+v, want UseStateForUnknown", got.Schema.Attributes[0].PlanModifiers)
+// TestResourceWithReplacement pins the modifiers of a resource that can be
+// updated: what identifies the object is stable, and forces replacement when
+// the practitioner sets it. Other attributes have none, and the shared IR is
+// not changed.
+func TestResourceWithReplacement(t *testing.T) {
+	const keep, replace = ir.PlanModifierTypeUseStateForUnknown, ir.PlanModifierTypeRequiresReplace
+	path := "/zones/{zone}/hosts/{name}"
+	str := ir.SchemaIR{Type: ir.TypeString}
+	r := ir.ResourceIR{
+		IDAttribute: "id",
+		Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+			{Name: "id", Computed: true, Schema: str},
+			{Name: "zone", Required: true, Schema: str},
+			{Name: "name", Optional: true, Computed: true, Schema: str},
+			{Name: "version", Computed: true, Schema: str},
+			{Name: "region", Optional: true, Computed: true, ForceNew: true, Schema: str},
+		}},
+		CRUDMapping: ir.CRUDMappingIR{
+			Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/zones/{zone}/hosts"},
+			Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: path},
+			Update: &ir.OperationMappingIR{Method: "PUT", PathTemplate: path},
+			Delete: ir.OperationMappingIR{Method: "DELETE", PathTemplate: path},
+		},
 	}
-	if len(got.Schema.Attributes[1].PlanModifiers) != 0 {
-		t.Errorf("non-id computed attribute must not get UseStateForUnknown automatically")
-	}
-	if len(r.Schema.Attributes[0].PlanModifiers) != 0 {
-		t.Errorf("input IR was mutated")
-	}
-	again := resourceWithStableIDUseStateForUnknown(got)
-	if len(again.Schema.Attributes[0].PlanModifiers) != 1 {
-		t.Errorf("modifier must not be added twice")
-	}
-
-	r.Schema.Attributes[0].Computed, r.Schema.Attributes[0].Required = false, true
-	if got := resourceWithStableIDUseStateForUnknown(r); len(got.Schema.Attributes[0].PlanModifiers) != 0 {
-		t.Errorf("practitioner-set id must not get UseStateForUnknown")
+	want := map[string][]string{"id": {keep}, "zone": {replace}, "name": {replace, keep}, "version": nil, "region": {keep}}
+	got := resourceWithReplacement(r, planResourceWiring(r))
+	got = resourceWithReplacement(got, planResourceWiring(got)) // adds nothing
+	for i, attr := range got.Schema.Attributes {
+		var types []string
+		for _, pm := range attr.PlanModifiers {
+			types = append(types, pm.Type)
+		}
+		if !slices.Equal(types, want[attr.Name]) {
+			t.Errorf("%s: modifiers = %v, want %v", attr.Name, types, want[attr.Name])
+		}
+		if len(r.Schema.Attributes[i].PlanModifiers) != 0 {
+			t.Errorf("%s: the input IR was changed", attr.Name)
+		}
 	}
 }
 
@@ -1317,9 +1233,9 @@ func TestResourceFile_UnwiredUpdateRequiresReplace(t *testing.T) {
 	if n := strings.Count(got, "stringplanmodifier.RequiresReplace()"); n != 3 {
 		t.Errorf("string RequiresReplace count = %d, want 3 (name, tag, owner.email)\ncontent:\n%s", n, got)
 	}
-	// The Update method keeps its honest scaffold body.
-	if !strings.Contains(got, "is not wired to a remote API endpoint") {
-		t.Errorf("unwired Update body should keep the scaffold diagnostic\ncontent:\n%s", got)
+	// The Update method says so when anything but the timeouts changed.
+	if !strings.Contains(got, "if !sameModel(&plan, &state) {\n\t\tresp.Diagnostics.AddError(\"Error updating mycloud_pet\", \"Update is not wired to a remote API endpoint.") {
+		t.Errorf("unwired Update body should report that it cannot update the object\ncontent:\n%s", got)
 	}
 }
 

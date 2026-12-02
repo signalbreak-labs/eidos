@@ -1,0 +1,45 @@
+package provider
+
+import "context"
+import (
+	datasource "github.com/hashicorp/terraform-plugin-framework/datasource"
+	schema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+)
+
+// Compile-time interface assertion.
+var _ datasource.DataSource = (*GetProtectedDataSource)(nil)
+
+// GetProtectedDataSource is the generated Terraform data source implementation.
+type GetProtectedDataSource struct {
+}
+
+// GetProtectedDataSourceModel describes the data source state shape.
+type GetProtectedDataSourceModel struct {
+}
+
+// NewGetProtectedDataSource returns a new instance of the generated data source.
+func NewGetProtectedDataSource() datasource.DataSource {
+	return &GetProtectedDataSource{}
+}
+
+// Metadata returns the data source type name.
+func (d *GetProtectedDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = "oauth2-security-api_get_protected"
+}
+
+// Schema returns the data source schema.
+func (d *GetProtectedDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{MarkdownDescription: "Access a protected resource"}
+}
+
+// Read fetches remote state into the data source model.
+func (d *GetProtectedDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config GetProtectedDataSourceModel
+	diags := req.Config.Get(ctx, &config)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.AddError("Generated provider scaffold", "Read is not wired to a remote API endpoint.")
+	resp.State.Set(ctx, &config)
+}

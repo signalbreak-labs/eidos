@@ -21,116 +21,7 @@ type ActionIR struct {
 	InvokeMapping    Operation         `json:"invoke_mapping"`
 	ModifyPlan       bool              `json:"modify_plan,omitempty"`
 	ProgressMessages bool              `json:"progress_messages,omitempty"`
-	Tags             []string          `json:"tags,omitempty"`
 	SourceOperation  string            `json:"source_operation,omitempty"`
-}
-
-// InferActions identifies OpenAPI operations that should be exposed as Terraform
-// invoke actions. A POST operation becomes an action unless it is the Create
-// operation of a managed resource, which is detected by the presence of an
-// instance subpath (e.g., POST /pets is not an action because /pets/{petId}
-// exists). The returned actions are sorted deterministically by name.
-//
-// Deprecated: unreachable from production. The live pipeline classifies
-// operations in pkg/api (classifyOperation) and builds action IR via
-// ObjectSchemaFromOperation / schemaIRFromSpec; this function and its
-// inference helpers are retained only for their test coverage and must not be
-// extended (M-7). See AUDIT.md.
-func InferActions(pathOps map[string]map[HTTPMethod]Operation) []ActionIR {
-	allPaths := make(map[string]struct{}, len(pathOps))
-	for path := range pathOps {
-		allPaths[path] = struct{}{}
-	}
-
-	var actions []ActionIR
-	for _, path := range sortedKeys(pathOps) {
-		ops := pathOps[path]
-		for _, op := range ops {
-			if op.Method != MethodPost {
-				continue
-			}
-			if isCRUDCreate(path, allPaths) {
-				continue
-			}
-			actions = append(actions, inferAction(op))
-		}
-	}
-
-	sort.SliceStable(actions, func(i, j int) bool {
-		return actions[i].Name < actions[j].Name
-	})
-	actions = dedupByName(actions, func(a ActionIR) string { return a.Name }, nil)
-	return actions
-}
-
-// IsCRUDCreatePath reports whether a POST on path is a managed-resource Create
-// operation: another path in pathOps extends it with a templated (instance)
-// segment, e.g., /pets/{petId} for /pets. It exposes isCRUDCreate so the API
-// preview classification (pkg/api) classifies POST operations consistently
-// with InferActions instead of running a parallel heuristic.
-func IsCRUDCreatePath(path string, pathOps map[string]map[HTTPMethod]Operation) bool {
-	allPaths := make(map[string]struct{}, len(pathOps))
-	for p := range pathOps {
-		allPaths[p] = struct{}{}
-	}
-	return isCRUDCreate(path, allPaths)
-}
-
-// isCRUDCreate reports whether a POST on path is a managed-resource Create
-// operation. A path is considered a collection create if there is another path
-// that extends it with a templated (instance) segment, e.g., /pets/{petId} for
-// /pets.
-func isCRUDCreate(path string, allPaths map[string]struct{}) bool {
-	pSegs := parsePath(path)
-	for q := range allPaths {
-		if q == path {
-			continue
-		}
-		qSegs := parsePath(q)
-		if len(qSegs) <= len(pSegs) {
-			continue
-		}
-		prefixMatch := true
-		for i, s := range pSegs {
-			if qSegs[i] != s {
-				prefixMatch = false
-				break
-			}
-		}
-		if !prefixMatch {
-			continue
-		}
-		if qSegs[len(pSegs)].IsParam {
-			return true
-		}
-	}
-	return false
-}
-
-func inferAction(op Operation) ActionIR {
-	name := actionName(op)
-	return ActionIR{
-		Name:            name,
-		FullName:        toHumanName(name),
-		TypeName:        name,
-		Description:     op.OperationID,
-		ConfigSchema:    ObjectSchemaFromOperation(op),
-		InvokeMapping:   op,
-		SourceOperation: op.OperationID,
-	}
-}
-
-func actionName(op Operation) string {
-	if op.OperationID != "" {
-		return ToSnakeCase(op.OperationID)
-	}
-	segs := parsePath(op.Path)
-	for i := len(segs) - 1; i >= 0; i-- {
-		if !segs[i].IsParam {
-			return segs[i].Value
-		}
-	}
-	return "action"
 }
 
 func toHumanName(s string) string {
@@ -144,18 +35,6 @@ func toHumanName(s string) string {
 		parts[i] = string(runes)
 	}
 	return strings.Join(parts, " ")
-}
-
-// ObjectSchemaFromOperation builds the input (config) schema for an action or
-// ephemeral resource from an operation's parameters and request-body schema:
-// each parameter becomes a Required (path or required param) or Optional
-// attribute, and request-body properties become Optional write inputs.
-// Duplicate normalized names (e.g. "fooBar" and "foo_bar") are deduplicated
-// first-wins, parameters taking precedence. Diagnostics are discarded; callers
-// that need fail-loud collision warnings (the generate pipeline) use
-// ObjectSchemaFromOperationWithDiagnostics instead.
-func ObjectSchemaFromOperation(op Operation) ir.ObjectSchemaIR {
-	return ObjectSchemaFromOperationWithDiagnostics(op, nil)
 }
 
 // ObjectSchemaFromOperationWithDiagnostics is ObjectSchemaFromOperation that
@@ -183,7 +62,7 @@ func ObjectSchemaFromOperation(op Operation) ir.ObjectSchemaIR {
 //
 // Parameters are mapped through paramSchemaIR (the same mapper the resource
 // path uses) so an array query parameter becomes a List of its element type
-// instead of being silently stringified (N-14): the generated provider then
+// instead of being silently stringified: the generated provider then
 // serializes one repeated query value per element, matching how data sources
 // model the same parameter.
 func ObjectSchemaFromOperationWithDiagnostics(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSchemaIR {
@@ -194,14 +73,13 @@ func ObjectSchemaFromOperationWithDiagnostics(op Operation, diags *diagnostics.D
 	// Deduplicate by normalized attribute name so parameters and request-body
 	// properties whose names collide after ToSnakeCase (e.g. "fooBar" and
 	// "foo_bar") do not produce duplicate attributes. Parameters are appended
-	// first and win on collision; the surviving set is then sorted by name
-	// (L-100).
+	// first and win on collision; the surviving set is then sorted by name.
 	var attrs []ir.AttributeIR
 	seen := make(map[string]struct{})
 	pathNames := make(map[string]struct{})
 	// add appends a and reports whether it was added. A duplicate name is
 	// dropped (params are appended first and win); the caller decides whether
-	// the drop is benign or must be surfaced fail-loud (N-15).
+	// the drop is benign or must be surfaced fail-loud.
 	add := func(a ir.AttributeIR) bool {
 		if _, dup := seen[a.Name]; dup {
 			return false
@@ -210,21 +88,25 @@ func ObjectSchemaFromOperationWithDiagnostics(op Operation, diags *diagnostics.D
 		attrs = append(attrs, a)
 		return true
 	}
+	names := newParameterNames(op.Parameters, nil)
+	warnRenames(diags, "parameters of an action", names.names)
 	for _, p := range op.Parameters {
-		name := SanitizeAttributeName(p.Name)
+		name := names.names[p.Name]
 		pathNames[name] = struct{}{}
 		// paramSchemaIR models an array query parameter as a List of the element
 		// type (with fail-loud warnings for non-scalar items and non-form styles)
-		// instead of silently stringifying it via mapParamType's array default
-		// (N-14), keeping actions consistent with data sources.
-		schema := paramSchemaIR(p.In, p.Type, p.ItemsType, p.Style, diags, p.Name)
-		add(ir.AttributeIR{
+		// instead of silently stringifying it via mapParamType's array default,
+		// keeping actions consistent with data sources.
+		if !add(ir.AttributeIR{
 			Name:        name,
-			Schema:      schema,
+			Parameter:   p.Name,
+			Schema:      parameterSchema(p, diags),
 			Description: p.Description,
 			Required:    p.Required,
 			Optional:    !p.Required,
-		})
+		}) {
+			warnSameParameter(diags, op, p, name)
+		}
 	}
 
 	if op.RequestSchema != nil {
@@ -236,7 +118,7 @@ func ObjectSchemaFromOperationWithDiagnostics(op Operation, diags *diagnostics.D
 				// query/header/cookie param) or by another body property (e.g.
 				// "fooBar" and "foo_bar"). The property is dropped from the
 				// config surface; surface the loss fail-loud instead of silently
-				// leaving it unconfigurable (N-15).
+				// leaving it unconfigurable.
 				if diags != nil {
 					*diags = append(*diags, diagnostics.Diagnostic{
 						Severity: diagnostics.Warning,
@@ -264,7 +146,7 @@ func ObjectSchemaFromOperationWithDiagnostics(op Operation, diags *diagnostics.D
 // fail-loud Warning so the disambiguation is never silent; a non-colliding body
 // attribute is returned unchanged. This is a separate helper so
 // ObjectSchemaFromOperationWithDiagnostics stays under the cognitive-complexity
-// budget (N-15).
+// budget.
 func disambiguateBodyCollision(a ir.AttributeIR, op Operation, pathNames, seen map[string]struct{}, diags *diagnostics.Diagnostics) ir.AttributeIR {
 	if _, isPath := pathNames[a.Name]; !isPath {
 		return a
@@ -296,7 +178,7 @@ func disambiguateBodyCollision(a ir.AttributeIR, op Operation, pathNames, seen m
 // attributes. An object body maps each declared property to an attribute
 // (carrying WireName for the request-body key). Two degenerate shapes degrade
 // to a single Dynamic `body` attribute instead of producing zero attributes,
-// each with a fail-loud Warning (N-15):
+// each with a fail-loud Warning:
 //
 //   - A union body (oneOf/anyOf): the flat attribute model cannot switch on
 //     variants, so the body is exposed as raw JSON the practitioner sets as-is.
@@ -306,7 +188,7 @@ func disambiguateBodyCollision(a ir.AttributeIR, op Operation, pathNames, seen m
 //
 // A non-object body (string, array, ...) also maps to the single `body`
 // attribute, marked Required (a declared request body is expected to be sent)
-// so the generated schema is not rejected at runtime (M-37).
+// so the generated schema is not rejected at runtime.
 func requestBodyAttributes(spec SchemaSpec, diags *diagnostics.Diagnostics) []ir.AttributeIR {
 	spec.Type = strings.ToLower(strings.TrimSpace(spec.Type))
 	switch spec.Type {
@@ -327,6 +209,7 @@ func requestBodyAttributes(spec SchemaSpec, diags *diagnostics.Diagnostics) []ir
 				Description: spec.Description,
 				Required:    true,
 				Optional:    false,
+				WholeBody:   true,
 			}}
 		}
 		if len(spec.Properties) == 0 {
@@ -344,6 +227,7 @@ func requestBodyAttributes(spec SchemaSpec, diags *diagnostics.Diagnostics) []ir
 				Description: spec.Description,
 				Required:    true,
 				Optional:    false,
+				WholeBody:   true,
 			}}
 		}
 		required := make(map[string]bool, len(spec.Required))
@@ -351,25 +235,24 @@ func requestBodyAttributes(spec SchemaSpec, diags *diagnostics.Diagnostics) []ir
 			required[name] = true
 		}
 		attrs := make([]ir.AttributeIR, 0, len(spec.Properties))
-		for name, prop := range spec.Properties {
+		names := modelAttributeNames(spec.Properties)
+		warnRenames(diags, "properties of a request body", names)
+		for _, name := range sortedKeys(spec.Properties) {
+			prop := spec.Properties[name]
 			// WireName carries the original OpenAPI property name (commonly
 			// camelCase, e.g. "waypointSymbol") so the generated model field
-			// gets a `json:"waypointSymbol"` tag and modelToJSONMap emits the
+			// gets a `jsonname:"waypointSymbol"` tag and modelToJSONMap emits the
 			// API's wire name as the request-body key. Without it the body key
 			// falls back to the snake_case Terraform attribute name and
 			// multi-word fields are reported "undefined"/Required by the API
 			// (422). Single-word names where snake_case == wire name are
 			// unaffected, which is why symbol/units/produce happened to work.
-			attrs = append(attrs, ir.AttributeIR{
-				Name:        SanitizeAttributeName(name),
-				WireName:    name,
-				Schema:      schemaIRFromSpec(prop),
-				Description: prop.Description,
-				Required:    required[name],
-				Optional:    !required[name],
-			})
+			attr := propertyAttribute(names[name], name, prop, schemaIRFromSpec(prop))
+			attr.Required = required[name]
+			attr.Optional = !required[name]
+			attrs = append(attrs, attr)
 		}
-		sort.Slice(attrs, func(i, j int) bool {
+		sort.SliceStable(attrs, func(i, j int) bool {
 			return attrs[i].Name < attrs[j].Name
 		})
 		return attrs
@@ -377,13 +260,14 @@ func requestBodyAttributes(spec SchemaSpec, diags *diagnostics.Diagnostics) []ir
 		// A non-object request body is represented as a single `body` attribute.
 		// The framework requires at least one mode flag per attribute, so mark it
 		// Required (a declared request body is expected to be sent) — otherwise the
-		// generated schema is rejected at runtime (M-37).
+		// generated schema is rejected at runtime.
 		return []ir.AttributeIR{{
 			Name:        "body",
 			Schema:      schemaIRFromSpec(spec),
 			Description: spec.Description,
 			Required:    true,
 			Optional:    false,
+			WholeBody:   true,
 		}}
 	}
 }
@@ -448,30 +332,21 @@ func schemaIRFromSpec(spec SchemaSpec) ir.SchemaIR {
 // requestNestedAttributesFromSpec builds nested attributes for an object-typed
 // request-body property, marking each Required/Optional per the nested schema's
 // required list (mirroring requestBodyAttributes' top-level mapping). WireName
-// carries the original property name so the generated model field gets a
-// `json:"<wireName>"` tag and modelToJSONMap emits the API's wire name as the
-// nested request-body key (G18).
+// carries the original property name so the generated wireNames map has it and
+// modelToJSONMap emits the API's wire name as the nested request-body key.
 func requestNestedAttributesFromSpec(spec SchemaSpec) []ir.AttributeIR {
 	required := make(map[string]bool, len(spec.Required))
 	for _, name := range spec.Required {
 		required[name] = true
 	}
-	names := make([]string, 0, len(spec.Properties))
-	for name := range spec.Properties {
-		names = append(names, name)
+	attrs := make([]ir.AttributeIR, 0, len(spec.Properties))
+	names := attributeNames(spec.Properties)
+	for _, name := range sortedKeys(spec.Properties) {
+		attr := propertyAttribute(names[name], name, spec.Properties[name], schemaIRFromSpec(spec.Properties[name]))
+		attr.Required = required[name]
+		attr.Optional = !required[name]
+		attrs = append(attrs, attr)
 	}
-	sort.Strings(names)
-	attrs := make([]ir.AttributeIR, 0, len(names))
-	for _, name := range names {
-		prop := spec.Properties[name]
-		attrs = append(attrs, ir.AttributeIR{
-			Name:        SanitizeAttributeName(name),
-			WireName:    name,
-			Schema:      schemaIRFromSpec(prop),
-			Description: prop.Description,
-			Required:    required[name],
-			Optional:    !required[name],
-		})
-	}
+	applyDependentRequired(attrs, spec.DependentRequired)
 	return attrs
 }

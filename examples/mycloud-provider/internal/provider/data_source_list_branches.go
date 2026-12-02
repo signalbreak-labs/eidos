@@ -73,24 +73,10 @@ func (d *ListBranchesDataSource) readListRemote(ctx context.Context, config *Lis
 	reqPath = strings.ReplaceAll(reqPath, "{organization}", url.PathEscape(config.Organization.ValueString()))
 	reqPath = strings.ReplaceAll(reqPath, "{project}", url.PathEscape(config.Project.ValueString()))
 	params := url.Values{}
-	var nextURL string
-	fetch := func(ctx context.Context, p url.Values) (*http.Response, error) {
-		httpReq, err := d.client.NewRequest(ctx, http.MethodGet, reqPath, nil)
-		if err != nil {
-			return nil, err
-		}
-		if nextURL != "" {
-			parsed, perr := url.Parse(nextURL)
-			if perr != nil {
-				return nil, perr
-			}
-			httpReq.URL = parsed
-		} else {
-			httpReq.URL.RawQuery = p.Encode()
-		}
-		return d.client.Do(httpReq)
+	newRequest := func(ctx context.Context) (*http.Request, error) {
+		return d.client.NewRequest(ctx, http.MethodGet, reqPath, nil)
 	}
-	pages, err := client.ListAllPages(ctx, params, fetch, nil)
+	pages, err := d.client.ListAllPages(ctx, params, newRequest, client.Pagination{Style: client.PaginationStyleNone})
 	if err != nil {
 		resp.Diagnostics.AddError("Error reading mycloud_list_branches", fmt.Sprintf("Could not read list response: %s", err))
 		return

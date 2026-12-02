@@ -6,8 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestAPIKeyAuth(t *testing.T) {
@@ -171,25 +174,33 @@ func TestOAuth2Password(t *testing.T) {
 }
 
 func TestOAuth2AuthorizationCodeRefresh_RotatesToken(t *testing.T) {
-	var rec tokenRecorder
+	var sent []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		_ = r.Body.Close()
-		rec.form, _ = url.ParseQuery(string(b))
+		if got := r.PostFormValue("grant_type"); got != "refresh_token" {
+			t.Errorf("grant_type = %q", got)
+		}
+		sent = append(sent, r.PostFormValue("refresh_token"))
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		// Rotate the refresh token in the response.
-		_, _ = w.Write([]byte("{\"access_token\":\"tok\",\"expires_in\":3600,\"refresh_token\":\"rotated\"}"))
+		// The access token expires at once, so the next request needs a new one.
+		// The last response keeps the refresh token.
+		response := "{\"access_token\":\"tok" + strconv.Itoa(len(sent)) + "\",\"expires_in\":0.001"
+		if len(sent) < 3 {
+			response += ",\"refresh_token\":\"rotated" + strconv.Itoa(len(sent)) + "\""
+		}
+		_, _ = w.Write([]byte(response + "}"))
 	}))
 	t.Cleanup(srv.Close)
 
 	ic := OAuth2AuthorizationCodeRefreshWithHTTPClient(srv.URL, "initial-rt", "cid", "sec", nil, srv.Client())
-	_ = applyInterceptor(t, ic)
-	if got := rec.form.Get("grant_type"); got != "refresh_token" {
-		t.Fatalf("grant_type = %q", got)
+	for i := 1; i <= 4; i++ {
+		req := applyInterceptor(t, ic)
+		if got, want := req.Header.Get("Authorization"), "Bearer tok"+strconv.Itoa(i); got != want {
+			t.Errorf("request %d: Authorization = %q, want %q", i, got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if got := rec.form.Get("refresh_token"); got != "initial-rt" {
-		t.Fatalf("refresh_token = %q, want initial-rt", got)
+	if got := strings.Join(sent, " "); got != "initial-rt rotated1 rotated2 rotated2" {
+		t.Errorf("sent the refresh tokens %s", got)
 	}
 }
 

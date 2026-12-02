@@ -1,0 +1,5 @@
+action "callback-example-api_subscribe_to_stream" "example" {
+  config {
+    callback_url = "example"
+  }
+}

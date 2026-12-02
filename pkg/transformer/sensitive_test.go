@@ -126,7 +126,7 @@ func TestInferSensitiveAttributes_MarksAndPreserves(t *testing.T) {
 			t.Errorf("attr %q Sensitive = %v, want %v", a.Name, a.Sensitive, got)
 		}
 	}
-	// N-49: the AttributeIR is the single source of truth for Sensitive; the
+	// The AttributeIR is the single source of truth for Sensitive; the
 	// embedded SchemaIR no longer mirrors it.
 	pw := obj.Attributes[0]
 	if !pw.Sensitive {
@@ -251,7 +251,7 @@ func TestInferSensitiveRecursive_Branches(t *testing.T) {
 }
 
 // TestWarnUnmarkableSensitiveCollectsNames verifies the returned wire-name
-// list — the generator renders a doc-page admonition from it (§3.6) — while
+// list — the generator renders a doc-page admonition from it — while
 // the warnings still fire.
 func TestWarnUnmarkableSensitiveCollectsNames(t *testing.T) {
 	obj := &ir.ObjectSchemaIR{
@@ -273,5 +273,33 @@ func TestWarnUnmarkableSensitiveCollectsNames(t *testing.T) {
 	// name — the docs note names what the practitioner sees in the schema.
 	if found[0] != "httpPassword" || found[1] != "token" {
 		t.Errorf("collected names = %v, want [httpPassword token]", found)
+	}
+}
+
+func TestLooksSensitive_NameStyles(t *testing.T) {
+	for name, want := range map[string]bool{
+		"accessToken": true, "refreshToken": true, "idToken": true, "APIToken": true, "authTokens": true, "X-Auth-Token": true,
+		"api-key": true, "private-key": true, "access key": true, "api_key": true, "PrivateKey": true,
+		"tokenType": false, "token-id": false, "broken": false, "keyName": false, "apiVersion": false,
+	} {
+		if got := looksSensitive(name, ir.SchemaIR{Type: ir.TypeString}); got != want {
+			t.Errorf("looksSensitive(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestLooksSensitive_CollectionsOfStrings(t *testing.T) {
+	for _, kind := range []ir.CollectionKind{ir.List, ir.Set, ir.Map} {
+		of := func(element ir.SchemaIR) ir.SchemaIR {
+			return ir.SchemaIR{Collection: &ir.CollectionType{Kind: kind, ElementType: element}}
+		}
+		text := ir.SchemaIR{Type: ir.TypeString}
+		if !looksSensitive("apiKeys", of(text)) || !looksSensitive("secrets", of(of(text))) {
+			t.Errorf("a %s of secret strings is not sensitive", kind)
+		}
+		if looksSensitive("names", of(text)) || looksSensitive("secrets", of(ir.SchemaIR{Type: ir.TypeInt})) ||
+			looksSensitive("secrets", of(ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "a"}}})) {
+			t.Errorf("a %s of something else is sensitive", kind)
+		}
 	}
 }

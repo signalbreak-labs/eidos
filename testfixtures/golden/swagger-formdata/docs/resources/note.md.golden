@@ -1,0 +1,47 @@
+---
+page_title: "form-data-api_note Resource - form-data-api"
+subcategory: ""
+description: |-
+  Manages the note resource.
+---
+
+# form-data-api_note Resource
+
+Manages the note resource.
+
+## Example Usage
+
+```terraform
+resource "form-data-api_note" "example" {
+  body   = "example"
+  pages  = 0
+  pinned = true
+  title  = "example"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `body` (String, optional)
+* `pages` (Number, optional)
+* `pinned` (Boolean, optional)
+* `title` (String, required)
+
+### Attributes
+
+In addition to all arguments above, the following computed attributes are exported:
+
+* `note_id` (String, computed)
+
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import form-data-api_note.example {note_id}
+```

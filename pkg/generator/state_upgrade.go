@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -18,73 +20,18 @@ func hasStateUpgrades(r ir.ResourceIR) bool {
 	return len(r.StateUpgrades) > 0
 }
 
-// stateUpgradeNeedsAttr reports whether the generated state-upgrade code for the
-// resource references the github.com/hashicorp/terraform-plugin-framework/attr
-// package (for attr.Type in object attribute type maps).
-//
-// attr.Type is only emitted through the defensive null-initialization branches in
-// stateUpgraderFunc, which fire when a current attribute or block is absent from
-// the prior schema produced by priorSchemaForUpgrade. Because priorSchemaForUpgrade
-// currently copies every current attribute (renamed) and block into the prior
-// schema, this returns false for every production resource and the attr import is
-// not registered — fixing the "imported and not used" compile failure that arose
-// for resources with state upgrades plus an object-like attribute. The gate
-// evaluates the actual prior schema for each upgrade so that a future enhancement
-// to priorSchemaForUpgrade that models attribute additions (omitting newer
-// attributes from the prior schema) will correctly re-enable the attr import
-// instead of producing "imported and not used".
-func stateUpgradeNeedsAttr(r ir.ResourceIR) bool {
-	for _, upgrade := range r.StateUpgrades {
-		priorSchema := priorSchemaForUpgrade(r, upgrade)
-
-		priorNames := make(map[string]struct{}, len(priorSchema.Attributes))
-		for _, attr := range priorSchema.Attributes {
-			priorNames[attr.Name] = struct{}{}
-		}
-		priorBlockNames := make(map[string]struct{}, len(priorSchema.Blocks))
-		for _, block := range priorSchema.Blocks {
-			priorBlockNames[block.Name] = struct{}{}
-		}
-
-		// The attribute else-branch emits nullValueForType, which references
-		// attr.Type only when the attribute's schema is object-like or contains an
-		// object-like collection element.
-		for _, attr := range r.Schema.Attributes {
-			if schema.SkipAttrForModel(attr) {
-				continue
-			}
-			sourceName := attr.Name
-			if oldName, ok := reverseRename(upgrade.Renames, attr.Name); ok {
-				sourceName = oldName
-			}
-			if _, ok := priorNames[sourceName]; ok {
-				continue
-			}
-			if schemaReferencesAttr(attr.Schema) {
-				return true
+// usesPackage reports whether node refers to the package with the given name.
+func usesPackage(node ast.Node, name string) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if ident, ok := sel.X.(*ast.Ident); ok && ident.Name == name {
+				found = true
 			}
 		}
-
-		// The block else-branch emits nullValueForBlock, which always builds an
-		// ObjectType with a map[string]attr.Type, so any missing block references attr.
-		for _, block := range r.Schema.Blocks {
-			if _, ok := priorBlockNames[block.Name]; !ok {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// schemaReferencesAttr reports whether nullValueForType for the given schema
-// would emit an attr.Type reference (directly or transitively). nullValueForType
-// references attr.Type for object-like schemas and for collections whose element
-// type transitively references attr; primitive and dynamic schemas do not.
-func schemaReferencesAttr(s ir.SchemaIR) bool {
-	if s.Collection != nil {
-		return schemaReferencesAttr(s.Collection.ElementType)
-	}
-	return schema.IsObjectLike(s)
+		return !found
+	})
+	return found
 }
 
 // resourceSchemaVersion returns the schema version to emit for the resource.
@@ -117,65 +64,26 @@ func resourceSchemaVersion(r ir.ResourceIR) int64 {
 //   - from versions are non-negative, unique, and form a contiguous prefix
 //     starting at 0
 //   - when SchemaVersion is explicit, it equals len(state_upgrades)
-//   - every rename value refers to an attribute in the current schema
-//   - reverse renames do not produce duplicate prior attribute names
-//   - the same attribute is not renamed in two different upgrade steps unless
-//     it forms part of a valid chain (keys and values are each unique across
-//     all upgrades)
+//   - each step fits the schema of the version it leads to (priorVersions)
 func validateStateUpgrades(r ir.ResourceIR) error {
 	if len(r.StateUpgrades) == 0 {
 		return nil
 	}
-
-	currentNames := currentAttributeNames(r)
-	currentBlockNames := currentBlockNames(r)
 	seenFrom := make(map[int]struct{}, len(r.StateUpgrades))
 	fromVersions := make([]int, 0, len(r.StateUpgrades))
 	var maxFrom int64
-
-	allKeys := make(map[string]int)
-	allValues := make(map[string]int)
-	allBlockKeys := make(map[string]int)
-	allBlockValues := make(map[string]int)
-
 	for i, upgrade := range r.StateUpgrades {
 		if err := validateStateUpgradeMeta(i, upgrade, seenFrom, &maxFrom); err != nil {
 			return err
 		}
 		seenFrom[upgrade.FromVersion] = struct{}{}
 		fromVersions = append(fromVersions, upgrade.FromVersion)
-
-		if err := validateStateUpgradeRenames(i, upgrade, currentNames, allKeys, allValues); err != nil {
-			return err
-		}
-		if err := validateStateUpgradeBlockChanges(i, upgrade, currentNames, currentBlockNames, allBlockKeys, allBlockValues); err != nil {
-			return err
-		}
-		if err := validateStateUpgradeReverseNames(i, upgrade, currentNames); err != nil {
-			return err
-		}
-		if err := validateStateUpgradePriorNames(i, upgrade, currentNames, currentBlockNames); err != nil {
-			return err
-		}
 	}
-
-	return validateStateUpgradeVersionChain(r, fromVersions, maxFrom)
-}
-
-func currentAttributeNames(r ir.ResourceIR) map[string]struct{} {
-	currentNames := make(map[string]struct{}, len(r.Schema.Attributes))
-	for _, attr := range r.Schema.Attributes {
-		currentNames[attr.Name] = struct{}{}
+	if err := validateStateUpgradeVersionChain(r, fromVersions, maxFrom); err != nil {
+		return err
 	}
-	return currentNames
-}
-
-func currentBlockNames(r ir.ResourceIR) map[string]struct{} {
-	names := make(map[string]struct{}, len(r.Schema.Blocks))
-	for _, block := range r.Schema.Blocks {
-		names[block.Name] = struct{}{}
-	}
-	return names
+	_, err := priorVersions(r)
+	return err
 }
 
 func validateStateUpgradeMeta(i int, upgrade ir.StateUpgradeIR, seenFrom map[int]struct{}, maxFrom *int64) error {
@@ -191,224 +99,143 @@ func validateStateUpgradeMeta(i int, upgrade ir.StateUpgradeIR, seenFrom map[int
 	return nil
 }
 
-func validateStateUpgradeRenames(i int, upgrade ir.StateUpgradeIR, currentNames map[string]struct{}, allKeys, allValues map[string]int) error {
-	valuesSeen := make(map[string]struct{})
-	for oldName, newName := range upgrade.Renames {
-		if strings.TrimSpace(oldName) == "" {
-			return fmt.Errorf("state upgrade %d: rename old name must not be empty", i)
-		}
-		if strings.TrimSpace(newName) == "" {
-			return fmt.Errorf("state upgrade %d: rename value for %q must not be empty", i, oldName)
-		}
-		if _, ok := currentNames[newName]; !ok {
-			return fmt.Errorf("state upgrade %d: rename value %q is not a current schema attribute", i, newName)
-		}
-		if _, dup := valuesSeen[newName]; dup {
-			return fmt.Errorf("state upgrade %d: multiple renames target current attribute %q", i, newName)
-		}
-		valuesSeen[newName] = struct{}{}
+// versionFields maps the names that attributes or blocks have in one schema
+// version to their current names. Those that were removed since then have
+// none: "".
+type versionFields map[string]string
 
-		if prev, ok := allKeys[oldName]; ok {
-			return fmt.Errorf("state upgrade %d: rename key %q already used in state upgrade %d", i, oldName, prev)
-		}
-		allKeys[oldName] = i
-		if prev, ok := allValues[newName]; ok {
-			return fmt.Errorf("state upgrade %d: rename value %q already targeted in state upgrade %d", i, newName, prev)
-		}
-		allValues[newName] = i
-	}
-	return nil
+// priorVersion is the schema of a version that states can have.
+type priorVersion struct {
+	version int
+	schema  ir.ObjectSchemaIR
+	// attrs and blocks map current names to the ones in schema.
+	attrs, blocks map[string]string
 }
 
-func validateStateUpgradeReverseNames(i int, upgrade ir.StateUpgradeIR, currentNames map[string]struct{}) error {
-	reverse := make(map[string]string, len(upgrade.Renames))
-	for oldName, newName := range upgrade.Renames {
-		reverse[newName] = oldName
-	}
-
-	priorNames := make(map[string]struct{}, len(currentNames))
-	for name := range currentNames {
-		priorName := name
-		if oldName, ok := reverse[name]; ok {
-			priorName = oldName
-		}
-		if _, dup := priorNames[priorName]; dup {
-			return fmt.Errorf("state upgrade %d: reverse rename produces duplicate prior attribute name %q", i, priorName)
-		}
-		priorNames[priorName] = struct{}{}
-	}
-	return nil
-}
-
-// validateStateUpgradeBlockChanges validates block renames, added
-// attributes/blocks, and removed attributes/blocks for a single upgrade step.
+// priorVersions returns the prior versions of r's schema in ascending order.
 //
-// Renames and block renames are mutually exclusive with additions: a field that
-// was renamed is not "added", and a field that was removed is not a rename
-// source. Removed names must not refer to current schema members (they are
-// gone). Added names must refer to current schema members (they are new here).
-// Prior-name uniqueness across attributes and blocks (renames + removals) is
-// enforced separately by validateStateUpgradePriorNames.
-func validateStateUpgradeBlockChanges(
-	i int, upgrade ir.StateUpgradeIR,
-	currentAttrs, currentBlocks map[string]struct{},
-	allBlockKeys, allBlockValues map[string]int,
-) error {
-	// Block renames: values must be current blocks; keys/values unique within and
-	// across steps.
-	valuesSeen := make(map[string]struct{})
-	for oldName, newName := range upgrade.BlockRenames {
-		if strings.TrimSpace(oldName) == "" {
-			return fmt.Errorf("state upgrade %d: block rename old name must not be empty", i)
+// The framework runs a single upgrader, which turns a state of its version
+// into a current one, so each prior schema has to undo all the steps since
+// then and not only its own. A field that was removed since then is left out:
+// the framework skips what a stored state has and the schema does not, and
+// nothing is known about its type.
+func priorVersions(r ir.ResourceIR) ([]priorVersion, error) {
+	attrs, blocks := versionFields{}, versionFields{}
+	for _, attr := range r.Schema.Attributes {
+		// Write-only values are never in a state.
+		if !attr.WriteOnly {
+			attrs[attr.Name] = attr.Name
 		}
-		if strings.TrimSpace(newName) == "" {
-			return fmt.Errorf("state upgrade %d: block rename value for %q must not be empty", i, oldName)
-		}
-		if _, ok := currentBlocks[newName]; !ok {
-			return fmt.Errorf("state upgrade %d: block rename value %q is not a current schema block", i, newName)
-		}
-		if _, dup := valuesSeen[newName]; dup {
-			return fmt.Errorf("state upgrade %d: multiple block renames target current block %q", i, newName)
-		}
-		valuesSeen[newName] = struct{}{}
-		if prev, ok := allBlockKeys[oldName]; ok {
-			return fmt.Errorf("state upgrade %d: block rename key %q already used in state upgrade %d", i, oldName, prev)
-		}
-		allBlockKeys[oldName] = i
-		if prev, ok := allBlockValues[newName]; ok {
-			return fmt.Errorf("state upgrade %d: block rename value %q already targeted in state upgrade %d", i, newName, prev)
-		}
-		allBlockValues[newName] = i
 	}
-
-	// Added attributes: must be current attributes; must not also be an attribute
-	// rename target (a renamed field is not "added"); no duplicates.
-	if err := validateAddedRemovedNames(i, upgrade.AddedAttributes, currentAttrs, true, valuesAsSet(upgrade.Renames), "added_attributes", "attribute"); err != nil {
-		return err
+	for _, block := range r.Schema.Blocks {
+		blocks[block.Name] = block.Name
 	}
-	// Removed attributes: must NOT be current attributes (they are gone); must not
-	// also be an attribute rename source; no duplicates.
-	if err := validateAddedRemovedNames(i, upgrade.RemovedAttributes, currentAttrs, false, keysAsSet(upgrade.Renames), "removed_attributes", "attribute"); err != nil {
-		return err
+	upgrades := sortedUniqueUpgrades(r.StateUpgrades)
+	versions := make([]priorVersion, len(upgrades))
+	for i := len(upgrades) - 1; i >= 0; i-- {
+		u := upgrades[i]
+		in := "the current schema"
+		if i < len(upgrades)-1 {
+			in = fmt.Sprintf("schema version %d", u.FromVersion+1)
+		}
+		var err error
+		if attrs, err = attrs.before(u.Renames, u.AddedAttributes, u.RemovedAttributes, "attribute", "attributes", in); err == nil {
+			blocks, err = blocks.before(u.BlockRenames, u.AddedBlocks, u.RemovedBlocks, "block", "blocks", in)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("state upgrade from version %d: %w", u.FromVersion, err)
+		}
+		for _, name := range slices.Sorted(maps.Keys(blocks)) {
+			if _, ok := attrs[name]; ok {
+				return nil, fmt.Errorf("state upgrade from version %d: %q would be both an attribute and a block", u.FromVersion, name)
+			}
+		}
+		versions[i] = newPriorVersion(r, u.FromVersion, attrs, blocks)
 	}
-	// Added blocks: must be current blocks; must not also be a block rename target.
-	if err := validateAddedRemovedNames(i, upgrade.AddedBlocks, currentBlocks, true, valuesAsSet(upgrade.BlockRenames), "added_blocks", "block"); err != nil {
-		return err
-	}
-	// Removed blocks: must NOT be current blocks; must not also be a block rename source.
-	return validateAddedRemovedNames(i, upgrade.RemovedBlocks, currentBlocks, false, keysAsSet(upgrade.BlockRenames), "removed_blocks", "block")
+	return versions, nil
 }
 
-// validateAddedRemovedNames checks the entries of an added- or removed-names
-// list. When mustExist is true, each name must be present in current (added
-// fields must be current members); when false, each name must NOT be present in
-// current (removed fields are gone). Each name must not also appear in exclude
-// (the rename counterpart) and must not be duplicated within the list.
-func validateAddedRemovedNames(i int, names []string, current map[string]struct{}, mustExist bool, exclude map[string]struct{}, field, kind string) error {
-	seen := make(map[string]struct{}, len(names))
-	for _, name := range names {
+// before returns the fields of the version before this one by undoing a step.
+// The names in the step are the ones that the fields have on its two sides. in
+// is where the step leads to.
+func (f versionFields) before(renames map[string]string, added, removed []string, kind, kinds, in string) (versionFields, error) {
+	out := maps.Clone(f)
+	oldNames := make(map[string]string, len(renames))
+	for _, oldName := range slices.Sorted(maps.Keys(renames)) {
+		newName := renames[oldName]
+		if strings.TrimSpace(oldName) == "" || strings.TrimSpace(newName) == "" {
+			return nil, fmt.Errorf("the %s rename %q to %q has an empty name", kind, oldName, newName)
+		}
+		if _, ok := f[newName]; !ok {
+			return nil, fmt.Errorf("%s rename target %q is not in %s", kind, newName, in)
+		}
+		if other, dup := oldNames[newName]; dup {
+			return nil, fmt.Errorf("the %s renames of %q and %q have the same target %q", kind, other, oldName, newName)
+		}
+		oldNames[newName] = oldName
+		delete(out, newName)
+	}
+	for _, name := range added {
+		if _, ok := f[name]; !ok {
+			return nil, fmt.Errorf("added_%s %q is not in %s", kinds, name, in)
+		}
+		if _, ok := oldNames[name]; ok {
+			return nil, fmt.Errorf("added_%s %q is also a rename target", kinds, name)
+		}
+		if _, ok := out[name]; !ok {
+			return nil, fmt.Errorf("added_%s contains %q twice", kinds, name)
+		}
+		delete(out, name)
+	}
+	for _, newName := range slices.Sorted(maps.Keys(oldNames)) {
+		oldName := oldNames[newName]
+		if _, dup := out[oldName]; dup {
+			return nil, fmt.Errorf("the %s rename of %q to %q needs a name that another %s already has before the step", kind, oldName, newName, kind)
+		}
+		out[oldName] = f[newName]
+	}
+	for _, name := range removed {
 		if strings.TrimSpace(name) == "" {
-			return fmt.Errorf("state upgrade %d: %s contains empty name", i, field)
+			return nil, fmt.Errorf("removed_%s contains an empty name", kinds)
 		}
-		if _, dup := seen[name]; dup {
-			return fmt.Errorf("state upgrade %d: %s contains duplicate %q", i, field, name)
+		if _, ok := renames[name]; ok {
+			return nil, fmt.Errorf("removed_%s %q is also renamed", kinds, name)
 		}
-		seen[name] = struct{}{}
-		if mustExist {
-			if _, ok := current[name]; !ok {
-				return fmt.Errorf("state upgrade %d: %s %q is not a current schema %s", i, field, name, kind)
-			}
-		} else {
-			if _, ok := current[name]; ok {
-				return fmt.Errorf("state upgrade %d: %s %q is still a current schema %s; a removed field must not be present in the current schema", i, field, name, kind)
-			}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("removed_%s %q is still in %s, or listed twice", kinds, name, in)
 		}
-		if exclude != nil {
-			if _, ok := exclude[name]; ok {
-				return fmt.Errorf("state upgrade %d: %s %q is also a rename %s; a field is either renamed or added/removed, not both", i, field, name, kind)
-			}
-		}
+		out[name] = ""
 	}
-	return nil
+	return out, nil
 }
 
-func valuesAsSet(m map[string]string) map[string]struct{} {
-	out := make(map[string]struct{}, len(m))
-	for _, v := range m {
-		out[v] = struct{}{}
+// newPriorVersion returns the prior version with the given fields. A field has
+// its current schema: only names are known to change.
+func newPriorVersion(r ir.ResourceIR, version int, attrs, blocks versionFields) priorVersion {
+	p := priorVersion{version: version, attrs: attrs.byCurrentName(), blocks: blocks.byCurrentName()}
+	for _, attr := range r.Schema.Attributes {
+		if name, ok := p.attrs[attr.Name]; ok {
+			attr.Name = name
+			p.schema.Attributes = append(p.schema.Attributes, attr)
+		}
+	}
+	for _, block := range r.Schema.Blocks {
+		if name, ok := p.blocks[block.Name]; ok {
+			block.Name = name
+			p.schema.Blocks = append(p.schema.Blocks, block)
+		}
+	}
+	return p
+}
+
+func (f versionFields) byCurrentName() map[string]string {
+	out := make(map[string]string, len(f))
+	for name, current := range f {
+		if current != "" {
+			out[current] = name
+		}
 	}
 	return out
-}
-
-func keysAsSet(m map[string]string) map[string]struct{} {
-	out := make(map[string]struct{}, len(m))
-	for k := range m {
-		out[k] = struct{}{}
-	}
-	return out
-}
-
-// validateStateUpgradePriorNames enforces that the prior attribute names and
-// prior block names produced by priorSchemaForUpgrade are unique. Prior
-// attribute names are derived from current attributes (renamed or unchanged)
-// plus removed attributes plus removed blocks (removed blocks are synthesized
-// as Dynamic prior attributes). Prior block names are derived from current
-// blocks (block-renamed or unchanged). Duplicate prior names would produce an
-// ambiguous prior schema and model struct.
-func validateStateUpgradePriorNames(i int, upgrade ir.StateUpgradeIR, currentAttrs, currentBlocks map[string]struct{}) error {
-	priorAttrs := make(map[string]struct{})
-	for attrName := range currentAttrs {
-		priorName := attrName
-		if oldName, ok := reverseRename(upgrade.Renames, attrName); ok {
-			priorName = oldName
-		}
-		// Added attributes are omitted from the prior schema.
-		if containsString(upgrade.AddedAttributes, attrName) {
-			continue
-		}
-		if _, dup := priorAttrs[priorName]; dup {
-			return fmt.Errorf("state upgrade %d: prior attribute name %q is duplicated", i, priorName)
-		}
-		priorAttrs[priorName] = struct{}{}
-	}
-	// Removed attributes and removed blocks both become Dynamic prior attributes.
-	for _, name := range upgrade.RemovedAttributes {
-		if _, dup := priorAttrs[name]; dup {
-			return fmt.Errorf("state upgrade %d: removed attribute %q collides with another prior attribute name", i, name)
-		}
-		priorAttrs[name] = struct{}{}
-	}
-	for _, name := range upgrade.RemovedBlocks {
-		if _, dup := priorAttrs[name]; dup {
-			return fmt.Errorf("state upgrade %d: removed block %q collides with another prior attribute name (removed blocks become prior attributes)", i, name)
-		}
-		priorAttrs[name] = struct{}{}
-	}
-
-	priorBlocks := make(map[string]struct{})
-	for blockName := range currentBlocks {
-		priorName := blockName
-		if oldName, ok := reverseRename(upgrade.BlockRenames, blockName); ok {
-			priorName = oldName
-		}
-		if containsString(upgrade.AddedBlocks, blockName) {
-			continue
-		}
-		if _, dup := priorBlocks[priorName]; dup {
-			return fmt.Errorf("state upgrade %d: prior block name %q is duplicated", i, priorName)
-		}
-		priorBlocks[priorName] = struct{}{}
-	}
-	return nil
-}
-
-func containsString(haystack []string, needle string) bool {
-	for _, s := range haystack {
-		if s == needle {
-			return true
-		}
-	}
-	return false
 }
 
 func validateStateUpgradeVersionChain(r ir.ResourceIR, fromVersions []int, maxFrom int64) error {
@@ -444,22 +271,30 @@ func upgradeStateMethod(r ir.ResourceIR) ast.Decl {
 	)
 }
 
-// stateUpgraderMap builds map[int64]resource.StateUpgrader{...} for the
-// configured upgrades. Upgrades are sorted and deduplicated by FromVersion so
-// the generated map literal has deterministic, unique keys.
+// stateUpgraderMap builds map[int64]resource.StateUpgrader{...}, with the prior
+// versions in ascending order. validateStateUpgrades has accepted the steps, so
+// an error here is a bug, which rendering reports.
 func stateUpgraderMap(r ir.ResourceIR) ast.Expr {
-	upgrades := sortedUniqueUpgrades(r.StateUpgrades)
-	elems := make([]ast.Expr, 0, len(upgrades))
-	for _, upgrade := range upgrades {
+	versions := mustPriorVersions(r)
+	elems := make([]ast.Expr, 0, len(versions))
+	for _, prior := range versions {
 		elems = append(elems, astgen.KeyValueExpr(
-			astgen.Call(astgen.Ident("int64"), astgen.IntLit(upgrade.FromVersion)),
-			stateUpgraderEntry(r, upgrade),
+			astgen.Call(astgen.Ident("int64"), astgen.IntLit(prior.version)),
+			stateUpgraderEntry(r, prior),
 		))
 	}
 	return astgen.CompositeLit(
 		astgen.MapType(astgen.Ident("int64"), astgen.QualExpr("resource", "StateUpgrader")),
 		elems...,
 	)
+}
+
+func mustPriorVersions(r ir.ResourceIR) []priorVersion {
+	versions, err := priorVersions(r)
+	if err != nil {
+		panic(fmt.Errorf("resource %q: %w", r.Name, err))
+	}
+	return versions
 }
 
 // sortedUniqueUpgrades returns the state upgrades sorted by FromVersion with
@@ -483,8 +318,12 @@ func sortedUniqueUpgrades(upgrades []ir.StateUpgradeIR) []ir.StateUpgradeIR {
 }
 
 // stateUpgraderEntry builds a single resource.StateUpgrader value.
-func stateUpgraderEntry(r ir.ResourceIR, upgrade ir.StateUpgradeIR) ast.Expr {
-	priorSchema := priorSchemaForUpgrade(r, upgrade)
+func stateUpgraderEntry(r ir.ResourceIR, prior priorVersion) ast.Expr {
+	priorSchema := prior.schema
+	if r.HasTimeoutsBlock() {
+		// The practitioner's timeouts are part of the state.
+		priorSchema.Blocks = append(slices.Clip(priorSchema.Blocks), resourceTimeoutsBlock(r))
+	}
 	attrElems := make([]ast.Expr, 0, len(priorSchema.Attributes))
 	for _, attr := range priorSchema.Attributes {
 		attrElems = append(attrElems, astgen.KeyValueExpr(
@@ -517,109 +356,16 @@ func stateUpgraderEntry(r ir.ResourceIR, upgrade ir.StateUpgradeIR) ast.Expr {
 			astgen.QualExpr("schema", "Schema"),
 			priorSchemaElems...,
 		))),
-		astgen.KeyValue("StateUpgrader", stateUpgraderFunc(r, upgrade, priorSchema)),
+		astgen.KeyValue("StateUpgrader", stateUpgraderFunc(r, prior)),
 	)
 }
 
-// priorSchemaForUpgrade computes the prior object schema for a single upgrade
-// step by applying the reverse of the configured renames to the current
-// resource schema, and modeling block-level changes:
-//
-//   - Attribute renames and block renames are reversed so the prior schema
-//     carries the old names.
-//   - AddedAttributes/AddedBlocks are omitted from the prior schema (they did
-//     not exist in prior state); the upgrader null-initializes them.
-//   - RemovedAttributes/RemovedBlocks are synthesized into the prior schema as
-//     Dynamic-typed attributes carrying the old name. Dynamic accepts any
-//     prior value, so historical state decodes regardless of the dropped
-//     field's original shape, and the upgrader simply does not copy them into
-//     the upgraded model (which has no such field).
-//
-// Removed blocks are represented as Dynamic prior attributes (not blocks)
-// because the generator does not know the removed block's prior object shape;
-// Dynamic is the only type that safely decodes an arbitrary prior value. The
-// prior-name uniqueness that makes this well-formed is enforced by
-// validateStateUpgradePriorNames.
-func priorSchemaForUpgrade(r ir.ResourceIR, upgrade ir.StateUpgradeIR) ir.ObjectSchemaIR {
-	addedAttrs := stringSet(upgrade.AddedAttributes)
-	addedBlocks := stringSet(upgrade.AddedBlocks)
-
-	attrs := make([]ir.AttributeIR, 0, len(r.Schema.Attributes)+len(upgrade.RemovedAttributes)+len(upgrade.RemovedBlocks))
-	for _, attr := range r.Schema.Attributes {
-		if _, added := addedAttrs[attr.Name]; added {
-			continue // added in this version; absent from prior state
-		}
-		attrCopy := attr
-		if oldName, ok := reverseRename(upgrade.Renames, attr.Name); ok {
-			attrCopy.Name = oldName
-		}
-		attrs = append(attrs, attrCopy)
-	}
-	// Removed attributes and removed blocks both become Dynamic prior attributes
-	// so historical state decodes; the upgrader drops them (no current field).
-	for _, name := range upgrade.RemovedAttributes {
-		attrs = append(attrs, removedFieldAttribute(name))
-	}
-	for _, name := range upgrade.RemovedBlocks {
-		attrs = append(attrs, removedFieldAttribute(name))
-	}
-
-	blocks := make([]ir.BlockIR, 0, len(r.Schema.Blocks))
-	for _, block := range r.Schema.Blocks {
-		if _, added := addedBlocks[block.Name]; added {
-			continue // added in this version; absent from prior state
-		}
-		blockCopy := block
-		if oldName, ok := reverseRename(upgrade.BlockRenames, block.Name); ok {
-			blockCopy.Name = oldName
-		}
-		blocks = append(blocks, blockCopy)
-	}
-
-	return ir.ObjectSchemaIR{
-		Attributes: attrs,
-		Blocks:     blocks,
-	}
-}
-
-// removedFieldAttribute returns a Dynamic-typed attribute used to represent a
-// removed attribute or block in the prior schema. Dynamic accepts any prior
-// value, so historical state decodes regardless of the dropped field's
-// original shape; the upgrader simply does not copy it into the upgraded model.
-func removedFieldAttribute(name string) ir.AttributeIR {
-	return ir.AttributeIR{
-		Name:     name,
-		Optional: true,
-		Computed: true,
-		Schema:   ir.SchemaIR{Type: ir.TypeDynamic},
-	}
-}
-
-func stringSet(items []string) map[string]struct{} {
-	out := make(map[string]struct{}, len(items))
-	for _, s := range items {
-		out[s] = struct{}{}
-	}
-	return out
-}
-
-// stateUpgraderFunc builds the StateUpgrader closure that decodes the prior
-// state into a versioned model, applies renames, and writes the upgraded model
-// back to the response state. The priorSchema argument is the schema against
-// which the prior state is decoded; callers normally compute it with
-// priorSchemaForUpgrade.
-func stateUpgraderFunc(r ir.ResourceIR, upgrade ir.StateUpgradeIR, priorSchema ir.ObjectSchemaIR) ast.Expr {
-	priorModel := priorModelName(r, upgrade)
+// stateUpgraderFunc builds the StateUpgrader closure that decodes a state of
+// the prior version and copies its values to their current names. What the
+// prior version does not have becomes null.
+func stateUpgraderFunc(r ir.ResourceIR, prior priorVersion) ast.Expr {
+	priorModel := priorModelName(r, prior.version)
 	model := resourceModelName(r)
-
-	priorNames := make(map[string]struct{}, len(priorSchema.Attributes))
-	for _, attr := range priorSchema.Attributes {
-		priorNames[attr.Name] = struct{}{}
-	}
-	priorBlockNames := make(map[string]struct{}, len(priorSchema.Blocks))
-	for _, block := range priorSchema.Blocks {
-		priorBlockNames[block.Name] = struct{}{}
-	}
 
 	stmts := []ast.Stmt{
 		astgen.VarDecl("prior", priorModel, nil),
@@ -638,13 +384,10 @@ func stateUpgraderFunc(r ir.ResourceIR, upgrade ir.StateUpgradeIR, priorSchema i
 		astgen.VarDecl("upgraded", model, nil),
 	}
 
-	// Top-level block renames, additions, and removals are modeled by
-	// priorSchemaForUpgrade. A renamed block is decoded into the prior model
-	// under its old name using the current block's schema, which assumes the
-	// block's internal schema did not change across the rename. Surface that
-	// assumption as a runtime warning so practitioners know intra-block schema
-	// changes (added/removed/renamed attributes within a block) are not modeled.
-	if len(upgrade.BlockRenames) > 0 {
+	// A renamed block is decoded with its current schema, which is only right
+	// if nothing inside it changed. Tell the practitioner about that.
+	renamed := func(b ir.BlockIR) bool { return prior.blocks[b.Name] != "" && prior.blocks[b.Name] != b.Name }
+	if slices.ContainsFunc(r.Schema.Blocks, renamed) {
 		stmts = append(stmts, astgen.ExprStmt(astgen.Call(
 			astgen.Selector(astgen.Selector(astgen.Ident("resp"), "Diagnostics"), "AddWarning"),
 			astgen.Lit("Block rename assumes shape invariance"),
@@ -652,68 +395,28 @@ func stateUpgraderFunc(r ir.ResourceIR, upgrade ir.StateUpgradeIR, priorSchema i
 		)))
 	}
 
-	// Defensive null-initialization: if a current attribute is absent from the
-	// prior schema, initialize it to its null value so the upgraded state remains
-	// valid. In production, priorSchemaForUpgrade copies every current attribute
-	// (renamed) into the prior schema, so this branch does not fire and attribute
-	// additions are NOT modeled — decoding old state that genuinely lacks a newer
-	// attribute surfaces as framework diagnostics at upgrade time. The branch is
-	// retained so custom upgraders that construct a prior schema omitting newer
-	// attributes (or a future priorSchemaForUpgrade that models additions)
-	// null-initialize correctly. Required new fields must be populated by a
-	// subsequent apply.
+	assign := func(field string, value ast.Expr) {
+		stmts = append(stmts, astgen.AssignStmt([]ast.Expr{astgen.Selector(astgen.Ident("upgraded"), field)}, []ast.Expr{value}, token.ASSIGN))
+	}
 	for _, attr := range r.Schema.Attributes {
 		if schema.SkipAttrForModel(attr) {
 			continue
 		}
-		currentName := attr.Name
-		sourceName := currentName
-		if oldName, ok := reverseRename(upgrade.Renames, currentName); ok {
-			sourceName = oldName
-		}
-
-		currentField := naming.GoFieldName(currentName)
-		if _, ok := priorNames[sourceName]; ok {
-			stmts = append(stmts, astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("upgraded"), currentField)},
-				[]ast.Expr{astgen.Selector(astgen.Ident("prior"), naming.GoFieldName(sourceName))},
-				token.ASSIGN,
-			))
+		if name, ok := prior.attrs[attr.Name]; ok {
+			assign(naming.GoFieldName(attr.Name), astgen.Selector(astgen.Ident("prior"), naming.GoFieldName(name)))
 		} else {
-			stmts = append(stmts, astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("upgraded"), currentField)},
-				[]ast.Expr{nullValueForType(attr.Schema)},
-				token.ASSIGN,
-			))
+			assign(naming.GoFieldName(attr.Name), nullValueForType(attr.Schema))
 		}
 	}
-
-	// Copy each current block value from the prior model. A block whose current
-	// name maps from a prior (old) name via BlockRenames is copied from the old
-	// field; a block present in the prior schema under its current name is copied
-	// directly; a block absent from the prior schema (added in this version) is
-	// null-initialized. Removed blocks are not iterated here (they are not in the
-	// current schema) and are dropped, having been decoded into a Dynamic prior
-	// field by priorSchemaForUpgrade.
 	for _, block := range r.Schema.Blocks {
-		currentField := naming.GoFieldName(block.Name)
-		sourceName := block.Name
-		if oldName, ok := reverseRename(upgrade.BlockRenames, block.Name); ok {
-			sourceName = oldName
-		}
-		if _, ok := priorBlockNames[sourceName]; ok {
-			stmts = append(stmts, astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("upgraded"), currentField)},
-				[]ast.Expr{astgen.Selector(astgen.Ident("prior"), naming.GoFieldName(sourceName))},
-				token.ASSIGN,
-			))
+		if name, ok := prior.blocks[block.Name]; ok {
+			assign(naming.GoFieldName(block.Name), astgen.Selector(astgen.Ident("prior"), naming.GoFieldName(name)))
 		} else {
-			stmts = append(stmts, astgen.AssignStmt(
-				[]ast.Expr{astgen.Selector(astgen.Ident("upgraded"), currentField)},
-				[]ast.Expr{nullValueForBlock(block)},
-				token.ASSIGN,
-			))
+			assign(naming.GoFieldName(block.Name), nullValueForBlock(block))
 		}
+	}
+	if r.HasTimeoutsBlock() {
+		assign("Timeouts", astgen.Selector(astgen.Ident("prior"), "Timeouts"))
 	}
 
 	stmts = append(stmts, astgen.ExprStmt(astgen.Call(
@@ -738,38 +441,18 @@ func stateUpgraderFunc(r ir.ResourceIR, upgrade ir.StateUpgradeIR, priorSchema i
 	)
 }
 
-// reverseRename returns the old name that maps to the given current name.
-func reverseRename(renames map[string]string, currentName string) (string, bool) {
-	for oldName, newName := range renames {
-		if newName == currentName {
-			return oldName, true
-		}
-	}
-	return "", false
+// priorModelName returns the generated prior model struct name for a version.
+func priorModelName(r ir.ResourceIR, version int) string {
+	return fmt.Sprintf("%sV%d", resourceModelName(r), version)
 }
 
-// priorModelName returns the generated prior model struct name for an upgrade.
-func priorModelName(r ir.ResourceIR, upgrade ir.StateUpgradeIR) string {
-	return fmt.Sprintf("%sV%d", resourceModelName(r), upgrade.FromVersion)
-}
-
-// generatePriorModelStructs emits any versioned model structs needed by the
-// configured state upgrades. The emitted prior model includes both attribute
-// and nested block fields so that block state can be decoded and transferred
-// during the upgrade closure.
+// generatePriorModelStructs emits the model struct of each prior version.
 func generatePriorModelStructs(f *astgen.File, r ir.ResourceIR) {
-	seen := make(map[string]struct{})
-	for _, upgrade := range r.StateUpgrades {
-		name := priorModelName(r, upgrade)
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-
-		priorSchema := priorSchemaForUpgrade(r, upgrade)
-		f.AddCommentf("%s describes the prior Terraform state shape for %s schema version %d.", name, resourceStructName(r), upgrade.FromVersion)
-		fields := make([]*ast.Field, 0, len(priorSchema.Attributes)+len(priorSchema.Blocks))
-		for _, attr := range priorSchema.Attributes {
+	for _, prior := range mustPriorVersions(r) {
+		name := priorModelName(r, prior.version)
+		f.AddCommentf("%s describes the prior Terraform state shape for %s schema version %d.", name, resourceStructName(r), prior.version)
+		fields := make([]*ast.Field, 0, len(prior.schema.Attributes)+len(prior.schema.Blocks)+1)
+		for _, attr := range prior.schema.Attributes {
 			if schema.SkipAttrForModel(attr) {
 				continue
 			}
@@ -779,12 +462,15 @@ func generatePriorModelStructs(f *astgen.File, r ir.ResourceIR) {
 				modelFieldTags(attr),
 			))
 		}
-		for _, block := range priorSchema.Blocks {
+		for _, block := range prior.schema.Blocks {
 			fields = append(fields, astgen.Field(
 				naming.GoFieldName(block.Name),
 				blockModelFieldType(block),
 				fmt.Sprintf("tfsdk:%q", block.Name),
 			))
+		}
+		if r.HasTimeoutsBlock() {
+			fields = append(fields, astgen.Field("Timeouts", astgen.StarExpr(astgen.Ident(resourceTimeoutsModelName(r))), `tfsdk:"timeouts"`))
 		}
 		f.AddDecl(astgen.TypeDecl(name, astgen.StructType(fields...)))
 	}
@@ -795,6 +481,8 @@ func generatePriorModelStructs(f *astgen.File, r ir.ResourceIR) {
 // prior schema.
 func nullValueForType(s ir.SchemaIR) ast.Expr {
 	switch {
+	case schema.IsDynamicAttribute(s):
+		return astgen.Call(astgen.QualExpr("types", "DynamicNull"))
 	case s.Collection != nil:
 		elemType := schemaTypeExpr(s.Collection.ElementType)
 		switch s.Collection.Kind {
@@ -815,8 +503,6 @@ func nullValueForType(s ir.SchemaIR) ast.Expr {
 		return astgen.Call(astgen.QualExpr("types", "Float64Null"))
 	case s.Type == ir.TypeBool:
 		return astgen.Call(astgen.QualExpr("types", "BoolNull"))
-	case s.Type == ir.TypeDynamic:
-		return astgen.Call(astgen.QualExpr("types", "DynamicNull"))
 	}
 	// Fallback for unrecognized schemas. This default preserves backwards
 	// compatibility but may produce a type mismatch if a new IR schema variant is
@@ -836,13 +522,17 @@ func nullValueForBlock(block ir.BlockIR) ast.Expr {
 	case ir.NestingSet:
 		return astgen.Call(astgen.QualExpr("types", "SetNull"), elemType)
 	default:
-		return astgen.Call(astgen.QualExpr("types", "ObjectNull"), elemType)
+		return astgen.Call(astgen.QualExpr("types", "ObjectNull"), objectAttrTypesMap(block.Schema))
 	}
 }
 
 // schemaTypeExpr returns the Terraform Plugin Framework attr.Type expression for
-// an IR schema. It is used when constructing collection/object null values.
+// an IR schema. It is used when constructing collection/object null values and
+// for the element types of collections.
 func schemaTypeExpr(s ir.SchemaIR) ast.Expr {
+	if merged := schema.MergedDiscriminatedUnion(s); merged != nil {
+		s = *merged
+	}
 	if s.Collection != nil {
 		elem := schemaTypeExpr(s.Collection.ElementType)
 		switch s.Collection.Kind {

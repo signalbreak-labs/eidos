@@ -1,0 +1,75 @@
+package provider
+
+import (
+	"context"
+	"testing"
+)
+import (
+	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// TestCreateTokenEphemeralResource_Open_Happy exercises CreateTokenEphemeralResource.openRemote against an httptest mock: happy path returns the success status and decodes the response body with no errors.
+func TestCreateTokenEphemeralResource_Open_Happy(t *testing.T) {
+	r := &CreateTokenEphemeralResource{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/tokens/create", body: "{\"name\":\"value of name\",\"ttl_seconds\":1}"}, 200, "{\"expires_in\":1,\"token\":\"value of token\"}"))}
+	m := CreateTokenEphemeralResourceModel{Name: types.StringValue("value of name"), TtlSeconds: types.Int64Value(1)}
+	resp := &ephemeral.OpenResponse{}
+	r.openRemote(context.Background(), &m, resp)
+	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "expires_in", m.ExpiresIn, types.Int64Value(1))
+	requireValue(t, "token", m.Token, types.StringValue("value of token"))
+}
+
+// TestCreateTokenEphemeralResource_Open_NilClient exercises CreateTokenEphemeralResource.openRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.
+func TestCreateTokenEphemeralResource_Open_NilClient(t *testing.T) {
+	r := &CreateTokenEphemeralResource{}
+	m := CreateTokenEphemeralResourceModel{}
+	resp := &ephemeral.OpenResponse{}
+	r.openRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Client Not Configured")
+}
+
+// TestCreateTokenEphemeralResource_Open_BuildError exercises CreateTokenEphemeralResource.openRemote against an httptest mock: malformed base URL surfaces Could not build request.
+func TestCreateTokenEphemeralResource_Open_BuildError(t *testing.T) {
+	r := &CreateTokenEphemeralResource{client: newMalformedBaseURLClient(t)}
+	m := CreateTokenEphemeralResourceModel{}
+	resp := &ephemeral.OpenResponse{}
+	r.openRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not build request")
+}
+
+// TestCreateTokenEphemeralResource_Open_SendError exercises CreateTokenEphemeralResource.openRemote against an httptest mock: transport error surfaces Could not send request.
+func TestCreateTokenEphemeralResource_Open_SendError(t *testing.T) {
+	r := &CreateTokenEphemeralResource{client: newTransportErrorClient(t)}
+	m := CreateTokenEphemeralResourceModel{}
+	resp := &ephemeral.OpenResponse{}
+	r.openRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not send request")
+}
+
+// TestCreateTokenEphemeralResource_Open_APIError exercises CreateTokenEphemeralResource.openRemote against an httptest mock: non-success status surfaces the API error summary.
+func TestCreateTokenEphemeralResource_Open_APIError(t *testing.T) {
+	r := &CreateTokenEphemeralResource{client: newMockClientStatus(t, 500, "{\"message\":\"boom\"}")}
+	m := CreateTokenEphemeralResourceModel{}
+	resp := &ephemeral.OpenResponse{}
+	r.openRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Error opening ephemeral resource token-api_create_token")
+}
+
+// TestCreateTokenEphemeralResource_Open_APIErrorReadBody exercises CreateTokenEphemeralResource.openRemote against an httptest mock: non-success status whose error body cannot be read surfaces Could not read error response.
+func TestCreateTokenEphemeralResource_Open_APIErrorReadBody(t *testing.T) {
+	r := &CreateTokenEphemeralResource{client: newMockClientReadErrorBody(t, 500)}
+	m := CreateTokenEphemeralResourceModel{}
+	resp := &ephemeral.OpenResponse{}
+	r.openRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not read error response")
+}
+
+// TestCreateTokenEphemeralResource_Open_InvalidJSON exercises CreateTokenEphemeralResource.openRemote against an httptest mock: success status with a malformed body surfaces Could not decode response body.
+func TestCreateTokenEphemeralResource_Open_InvalidJSON(t *testing.T) {
+	r := &CreateTokenEphemeralResource{client: newMockClientStatus(t, 200, "{{")}
+	m := CreateTokenEphemeralResourceModel{}
+	resp := &ephemeral.OpenResponse{}
+	r.openRemote(context.Background(), &m, resp)
+	hasErrorContaining(t, resp.Diagnostics, "Could not decode response body")
+}

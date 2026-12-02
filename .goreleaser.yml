@@ -49,6 +49,11 @@ checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
   algorithm: sha256
 
+# One SBOM per archive. Requires syft on PATH (the release workflow installs
+# it; `make release-snapshot` skips this step).
+sboms:
+  - artifacts: archive
+
 # Source archive so users can build from the released tag without a clone.
 source:
   enabled: true

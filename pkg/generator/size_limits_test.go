@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,7 @@ func sizeTestProvider() *ir.ProviderIR {
 						}},
 					},
 					Blocks: []ir.BlockIR{
-						{Name: "opts", Description: long, Schema: ir.ObjectSchemaIR{
+						{Name: "opts", Description: long, NestingMode: ir.NestingSingle, Schema: ir.ObjectSchemaIR{
 							Attributes: []ir.AttributeIR{{Name: "flag", Schema: ir.SchemaIR{Type: ir.TypeBool}}},
 						}},
 					},
@@ -218,16 +219,26 @@ func TestHarnessGenerate_DocsFileOverLimit(t *testing.T) {
 		t.Errorf("error %q must name the file and the Registry truncation", err)
 	}
 
+	// All files over the cap are named, not only the first one.
+	err = big.Generate([]File{
+		Template("docs/resources/huge.md", strings.Repeat("x", 200), nil),
+		Template("docs/resources/small.md", "x", nil),
+		Template("docs/data-sources/larger.md", strings.Repeat("x", 300), nil),
+	})
+	if err == nil || !strings.Contains(err.Error(), `2 docs files are over the 100 B cap: "docs/data-sources/larger.md" (300 B), "docs/resources/huge.md" (200 B)`) {
+		t.Errorf("error = %v", err)
+	}
+
 	// A non-docs file of the same size is not subject to the docs cap.
 	ok := &Harness{
 		OutputDir:        filepath.Join(tmp, "ok"),
 		MaxDocsFileBytes: 100,
 	}
-	if err := ok.Generate([]File{Template("internal/provider/big.go", strings.Repeat("x", 200), nil)}); err != nil {
+	if err := ok.Generate([]File{Template("internal/provider/big.txt", strings.Repeat("x", 200), nil)}); err != nil {
 		t.Fatalf("non-docs files must not be subject to the docs cap: %v", err)
 	}
 	// Sanity: the file was actually written.
-	if _, statErr := os.Stat(filepath.Join(tmp, "ok", "internal", "provider", "big.go")); statErr != nil {
+	if _, statErr := os.Stat(filepath.Join(tmp, "ok", "internal", "provider", "big.txt")); statErr != nil {
 		t.Fatalf("expected the non-docs file to be written: %v", statErr)
 	}
 
@@ -253,5 +264,94 @@ func TestEffectiveDocsFileLimit(t *testing.T) {
 	}
 	if got := EffectiveDocsFileLimit(&config.LimitsConfig{MaxDocsFileBytes: -1}); got != 0 {
 		t.Errorf("negative limit = %d, want 0 (disabled)", got)
+	}
+}
+
+// The error is the one place where the user needs to know what to cut.
+func TestCheckProviderSchemaSize_ErrorSaysWhatToCut(t *testing.T) {
+	provider := func(description string) *ir.ProviderIR {
+		attributes := func(n int) ir.ObjectSchemaIR {
+			var schema ir.ObjectSchemaIR
+			for range n {
+				schema.Attributes = append(schema.Attributes, ir.AttributeIR{Name: "a", Description: description, Schema: ir.SchemaIR{Type: ir.TypeString}})
+			}
+			return schema
+		}
+		return &ir.ProviderIR{
+			Resources:   []ir.ResourceIR{{TypeName: "x_small", Schema: attributes(1)}, {TypeName: "x_large", Schema: attributes(50)}},
+			Actions:     []ir.ActionIR{{TypeName: "x_run", ConfigSchema: attributes(20)}},
+			DataSources: []ir.DataSourceIR{{TypeName: "x_data", Schema: attributes(10)}},
+		}
+	}
+	limits := &config.LimitsConfig{MaxSchemaBytes: 2000}
+
+	diags := CheckProviderSchemaSize(provider(""), limits)
+	if len(diags) != 1 || !diags.HasErrors() {
+		t.Fatalf("diagnostics = %v, want one error", diags)
+	}
+	detail, last := diags[0].Detail, -1
+	for _, name := range []string{"resource x_large", "action x_run", "data source x_data", "resource x_small"} {
+		at := strings.Index(detail, name)
+		if at <= last {
+			t.Errorf("%q is missing or out of order in: %s", name, detail)
+		}
+		last = at
+	}
+	if !strings.Contains(detail, "not enough on its own") {
+		t.Errorf("the error recommends trimming descriptions although there are none: %s", detail)
+	}
+
+	limits.MaxSchemaBytes = 20000
+	diags = CheckProviderSchemaSize(provider(strings.Repeat("d", 1000)), limits)
+	if len(diags) != 1 || !strings.Contains(diags[0].Detail, "can help") {
+		t.Errorf("diagnostics = %v, want one that says trimming descriptions can help", diags)
+	}
+}
+
+func TestEffectiveSchemaLimits_NegativeWarningIsOff(t *testing.T) {
+	warn, fail := EffectiveSchemaLimits(&config.LimitsConfig{WarnSchemaBytes: -1})
+	if warn != 0 || fail != SchemaSizeFailDefault {
+		t.Errorf("limits = %d, %d, want no warning and the default cap", warn, fail)
+	}
+}
+
+// TestApplyDescriptionLimit_AllTexts checks that every text the generated schema
+// can contain is truncated, not only attribute descriptions.
+func TestApplyDescriptionLimit_AllTexts(t *testing.T) {
+	long := strings.Repeat("x", 200)
+	schema := ir.ObjectSchemaIR{
+		Attributes: []ir.AttributeIR{{Name: "a", Description: long, MarkdownDescription: long, DeprecationMessage: long}},
+		Blocks:     []ir.BlockIR{{Name: "b", Description: long, DeprecationMessage: long}},
+	}
+	p := &ir.ProviderIR{
+		Description:        long,
+		ConfigSchema:       schema,
+		Resources:          []ir.ResourceIR{{Description: long, DeprecationMessage: long}},
+		DataSources:        []ir.DataSourceIR{{Description: long, DeprecationMessage: long}},
+		Actions:            []ir.ActionIR{{Description: long}},
+		EphemeralResources: []ir.EphemeralResourceIR{{Description: long}},
+		ListResources:      []ir.ListResourceIR{{Description: long}},
+		Functions:          []ir.FunctionIR{{Description: long}},
+	}
+	ApplyDescriptionLimit(p, 64)
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), long) {
+		t.Errorf("a text was not truncated: %s", data)
+	}
+}
+
+func TestIsDocsMarkdownPath(t *testing.T) {
+	for path, want := range map[string]bool{
+		filepath.Join("docs", "index.md"):            true,
+		filepath.Join("docs", "resources", "pet.md"): true,
+		filepath.Join("docs", "resources", "pet"):    false,
+		"README.md": false,
+	} {
+		if got := isDocsMarkdownPath(path); got != want {
+			t.Errorf("isDocsMarkdownPath(%q) = %v, want %v", path, got, want)
+		}
 	}
 }

@@ -1,0 +1,48 @@
+package provider
+
+import "context"
+import (
+	datasource "github.com/hashicorp/terraform-plugin-framework/datasource"
+	schema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	types "github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// Compile-time interface assertion.
+var _ datasource.DataSource = (*ListItemsDataSource)(nil)
+
+// ListItemsDataSource is the generated Terraform data source implementation.
+type ListItemsDataSource struct {
+}
+
+// ListItemsDataSourceModel describes the data source state shape.
+type ListItemsDataSourceModel struct {
+	Page    types.Int64 `tfsdk:"page"`
+	PerPage types.Int64 `tfsdk:"per_page" jsonname:"perPage"`
+}
+
+// NewListItemsDataSource returns a new instance of the generated data source.
+func NewListItemsDataSource() datasource.DataSource {
+	return &ListItemsDataSource{}
+}
+
+// Metadata returns the data source type name.
+func (d *ListItemsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = "parameter-types-api_list_items"
+}
+
+// Schema returns the data source schema.
+func (d *ListItemsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{MarkdownDescription: "List items", Attributes: map[string]schema.Attribute{"page": schema.Int64Attribute{Optional: true}, "per_page": schema.Int64Attribute{Optional: true}}}
+}
+
+// Read fetches remote state into the data source model.
+func (d *ListItemsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config ListItemsDataSourceModel
+	diags := req.Config.Get(ctx, &config)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.AddError("Generated provider scaffold", "Read is not wired to a remote API endpoint.")
+	resp.State.Set(ctx, &config)
+}

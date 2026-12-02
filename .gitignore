@@ -47,3 +47,7 @@ go.work.sum
 # tracked: without it there is no nested module boundary and the parent module
 # walks examples/mycloud-provider/**.go, breaking go mod tidy / lint / vuln CI.
 examples/mycloud-provider/go.sum
+
+# Default outputs of `make generate` and `make gen-config`
+/generated/
+/mycloud-generator.yaml

@@ -5,16 +5,15 @@ package generator
 import (
 	"fmt"
 	"io"
-	"log"
-	"regexp"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/signalbreak-labs/eidos/pkg/config"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
+	"github.com/signalbreak-labs/eidos/pkg/transformer"
 )
 
 // GenerateConfig converts a ProviderIR into a generator.yaml Config.
@@ -33,7 +32,7 @@ func GenerateConfig(providerIR ir.ProviderIR) (*config.Config, error) {
 // author/license/repository/contact_email metadata, client/naming/security/
 // limits settings, operation filters, and the *bool feature toggles. Without
 // the overlay, the emitted config was a lossy round-trip: re-generating from
-// the output directory silently dropped those settings (§3.5). base may be nil
+// the output directory silently dropped those settings. base may be nil
 // (starter configs from a bare spec).
 func GenerateConfigWithBase(providerIR ir.ProviderIR, base *config.Config) (*config.Config, error) {
 	cfg := &config.Config{
@@ -51,26 +50,26 @@ func GenerateConfigWithBase(providerIR ir.ProviderIR, base *config.Config) (*con
 		EphemeralOverrides:     convertEphemeralResources(providerIR.EphemeralResources),
 		ListResourceOverrides:  convertListResources(providerIR.ListResources),
 		FunctionOverrides:      convertFunctions(providerIR.Functions),
-		Auth:                   convertAuth(providerIR.Name, providerIR.SecurityIR),
+		Auth:                   convertAuth(providerIR.SecurityIR),
 		Pagination:             convertPagination(providerIR.ClientIR.Pagination),
-		GlobalTimeouts:         defaultGlobalTimeouts(),
 		Logging:                convertLogging(providerIR.ClientIR.Logging),
 		GenerateTerraformTests: boolPtr(providerIR.GenerateTerraformTests),
 	}
 
 	// Derive any polymorphism configuration from union schemas discovered in the IR.
 	cfg.Polymorphism = convertPolymorphism(detectUnions(providerIR))
+	if cfg.Polymorphism != nil && slices.ContainsFunc(providerIR.Resources, func(r ir.ResourceIR) bool { return r.VariantOf != "" }) {
+		// A global strategy would undo the split of the other schemas.
+		for i := range cfg.Polymorphism.OneOf {
+			cfg.Polymorphism.OneOf[i].Strategy = cfg.Polymorphism.Strategy
+		}
+		cfg.Polymorphism.Strategy = ""
+	}
 
 	// Preserve the input config's sections the IR does not carry before
 	// defaults and validation run, so the emitted generator.yaml round-trips
-	// losslessly (§3.5).
+	// losslessly.
 	overlayBaseConfig(cfg, base)
-
-	// Detect auth schemes that sanitize to the same env-var suffix (e.g.
-	// "api-key" and "api_key" both collapse to API_KEY). The collision is
-	// otherwise silent — sanitizeEnvSuffix only log.Printfs — so surface it as
-	// a config warning naming the schemes involved (L-31).
-	cfg.Warnings = append(cfg.Warnings, warnEnvVarCollisions(providerIR.SecurityIR)...)
 
 	config.ApplyDefaults(cfg)
 	if err := config.Validate(cfg); err != nil {
@@ -84,15 +83,19 @@ func GenerateConfigWithBase(providerIR ir.ProviderIR, base *config.Config) (*con
 // These sections have no IR representation, so reconstructing them from the
 // provider IR is impossible; copying them is what makes the emitted
 // generator.yaml a faithful round-trip of the one the run consumed. Fields the
-// IR does model (provider name/description, servers, auth, resource overrides,
-// timeouts, pagination, logging, tests) are deliberately left as the IR-derived
+// IR does model (provider name/description, servers, auth, resource overrides
+// and their timeouts, pagination, logging, tests) are deliberately left as the IR-derived
 // values: the IR already reflects whatever the base config contributed to them.
 func overlayBaseConfig(cfg, base *config.Config) {
 	if base == nil {
 		return
 	}
 	cfg.Spec = base.Spec
+	cfg.GlobalTimeouts = base.GlobalTimeouts
 	cfg.Generation = base.Generation
+	if strings.TrimSpace(base.Provider.DisplayName) != "" {
+		cfg.Provider.DisplayName = base.Provider.DisplayName
+	}
 	cfg.Provider.Author = base.Provider.Author
 	cfg.Provider.ContactEmail = base.Provider.ContactEmail
 	cfg.Provider.License = base.Provider.License
@@ -125,28 +128,23 @@ func MarshalConfigWithBase(providerIR ir.ProviderIR, base *config.Config) ([]byt
 	return yaml.Marshal(cfg)
 }
 
-// ConfigFile returns the generated generator.yaml file for a provider.
-// If config generation fails, the returned File renders the error so that write
-// mode surfaces it instead of silently omitting the file.
-func ConfigFile(providerIR ir.ProviderIR) File {
-	return ConfigFileWithBase(providerIR, nil)
-}
-
 // ConfigFileWithBase is ConfigFile with an input generator.yaml (base) whose
 // input-only sections are preserved in the emitted file (see
 // GenerateConfigWithBase). base may be nil.
 func ConfigFileWithBase(providerIR ir.ProviderIR, base *config.Config) File {
-	data, err := MarshalConfigWithBase(providerIR, base)
-	if err != nil {
-		return ErrorFile("generator.yaml", fmt.Errorf("failed to marshal generator.yaml: %w", err))
-	}
-	return File{
-		Path: "generator.yaml",
-		Render: func(w io.Writer) error {
-			_, err := w.Write(data)
-			return err
-		},
-	}
+	return safeFile("generator.yaml", func() File {
+		data, err := MarshalConfigWithBase(providerIR, base)
+		if err != nil {
+			return ErrorFile("generator.yaml", fmt.Errorf("failed to marshal generator.yaml: %w", err))
+		}
+		return File{
+			Path: "generator.yaml",
+			Render: func(w io.Writer) error {
+				_, err := w.Write(data)
+				return err
+			},
+		}
+	})
 }
 
 func defaultVersion(v string) string {
@@ -156,21 +154,12 @@ func defaultVersion(v string) string {
 	return v
 }
 
-func defaultGlobalTimeouts() *config.TimeoutConfig {
-	return &config.TimeoutConfig{
-		Create: durationPtr(config.Duration(20 * time.Minute)),
-		Read:   durationPtr(config.Duration(10 * time.Minute)),
-		Update: durationPtr(config.Duration(20 * time.Minute)),
-		Delete: durationPtr(config.Duration(10 * time.Minute)),
-	}
-}
-
 // convertLogging maps a LoggingIR back to the generator.yaml logging section.
 // It is the exact inverse of the transformer's forward mapping (handler.go's
 // buildLoggingIR: Enabled -> LogFile=FilePath, capture flags/max/redact copied):
 // FilePath gets FilePath and Enabled is derived from a non-empty LogFile, so
 // feeding the emitted `logging:` section back into a run reproduces the same
-// ClientIR.Logging and the same generated LoggingConfig (N-68). When the IR has
+// ClientIR.Logging and the same generated LoggingConfig. When the IR has
 // no logging configured (a run without a logging section), nil is returned so
 // the canonical generator.yaml stays honest instead of declaring logging
 // defaults the generated code never applied.
@@ -228,7 +217,7 @@ func convertResources(provider ir.ProviderIR) []config.ResourceOverride {
 		computed := extractComputedAttributes(r.Schema)
 		forceNew := extractForceNewAttributes(r.Schema)
 		useStateForUnknown := extractUseStateForUnknownAttributes(r.Schema)
-		sensitive := mergeSensitiveAttrs(r.SensitiveAttrs, extractSensitiveAttributes(r.Schema))
+		sensitive := extractSensitiveAttributes(r.Schema)
 
 		ro := config.ResourceOverride{
 			Operation:           r.SourceOperation,
@@ -262,24 +251,29 @@ func convertResources(provider ir.ProviderIR) []config.ResourceOverride {
 		// produced a "both are set" warning on every reload of the emitted
 		// config — 87 warnings on gigavuecore — while the Schema key was
 		// ignored anyway. Schema is emitted only when there is no source
-		// operation to key on (§3.5).
+		// operation to key on.
 		if r.SourceOperation == "" {
 			ro.Schema = schemaName
+		}
+		// The variants of a split schema share their operations, so only their
+		// names tell them apart.
+		if r.VariantOf != "" {
+			ro.Operation, ro.Schema = "", schemaName
 		}
 		// Override-created resources (promoted from a resource_override with
 		// generate_resource/create_operation/...) are not reproducible from CRUD
 		// inference alone. Re-emit generate_resource plus the CRUD operation ids
 		// so a normalized generator.yaml round-trips instead of silently dropping
-		// the resource on regeneration (G8). Inferred resources stay bare; the
+		// the resource on regeneration. Inferred resources stay bare; the
 		// grouping pass reproduces them without these fields.
 		if r.OverrideCreated {
 			ro.GenerateResource = boolPtr(true)
-			ro.CreateOperation = r.CRUDMapping.Create.OperationID
-			ro.ReadOperation = r.CRUDMapping.Read.OperationID
+			ro.CreateOperation = operationRef(r.CRUDMapping.Create)
+			ro.ReadOperation = operationRef(r.CRUDMapping.Read)
 			if r.CRUDMapping.Update != nil {
-				ro.UpdateOperation = r.CRUDMapping.Update.OperationID
+				ro.UpdateOperation = operationRef(*r.CRUDMapping.Update)
 			}
-			ro.DeleteOperation = r.CRUDMapping.Delete.OperationID
+			ro.DeleteOperation = operationRef(r.CRUDMapping.Delete)
 			// The create-response-only attributes, path-param mapping, and nested
 			// collection read path are not reproducible from inference, so re-emit
 			// them for round-trip too.
@@ -291,7 +285,7 @@ func convertResources(provider ir.ProviderIR) []config.ResourceOverride {
 		// opt-in carries the resource's SourceOperation (not the read operation's)
 		// as its marker. Re-emit generate_datasource + datasource_name so a
 		// normalized generator.yaml round-trips instead of silently dropping the
-		// data source on regeneration (M-17/G8).
+		// data source on regeneration.
 		for _, ds := range provider.DataSources {
 			if ds.SourceOperation != "" && ds.SourceOperation == r.SourceOperation {
 				ro.GenerateDatasource = boolPtr(true)
@@ -305,12 +299,20 @@ func convertResources(provider ir.ProviderIR) []config.ResourceOverride {
 	return out
 }
 
+// operationRef returns the reference to an operation for generator.yaml.
+func operationRef(m ir.OperationMappingIR) string {
+	if m.OperationID != "" {
+		return m.OperationID
+	}
+	return mappingString(m)
+}
+
 func convertDatasources(provider ir.ProviderIR) []config.DatasourceOverride {
 	// Skip data sources emitted by the generate_datasource opt-in: they carry the
 	// resource's SourceOperation as their marker, and convertResources re-emits
 	// generate_datasource for them. Emitting a DatasourceOverride here too would
 	// key it on the resource's create operation — semantically wrong for a data
-	// source override — and duplicate the data source on regeneration (M-17/G8).
+	// source override — and duplicate the data source on regeneration.
 	resourceDerived := make(map[string]bool)
 	for _, r := range provider.Resources {
 		if r.SourceOperation != "" {
@@ -327,7 +329,7 @@ func convertDatasources(provider ir.ProviderIR) []config.DatasourceOverride {
 		// overrides against SourceOperation (transformer/override.go). Every
 		// sibling converter uses SourceOperation with a Name fallback; using
 		// Name directly here produced generator.yaml files that failed to
-		// match overrides whenever Name != SourceOperation (M-12).
+		// match overrides whenever Name != SourceOperation.
 		op := d.SourceOperation
 		if op == "" {
 			op = d.Name
@@ -387,21 +389,16 @@ func convertListResources(lists []ir.ListResourceIR) []config.ListResourceOverri
 			resourceName = l.TypeName
 		}
 
-		var pagination *config.PaginationConfig
-		if l.PaginationStyle != "" {
-			pagination = &config.PaginationConfig{Style: l.PaginationStyle}
-		}
-
 		lo := config.ListResourceOverride{
 			ConfigSchema: convertListConfigSchema(l.ConfigSchema),
-			Pagination:   pagination,
+			Pagination:   convertPagination(l.PaginationOverride),
 		}
 		// Emit exactly one match key, mirroring convertResources: Operation is
 		// authoritative when set, and emitting Resource alongside it produced a
 		// "both are set" warning on every reload (119 on gigavuecore). When
 		// there is no source operation, Resource (the paired managed resource
 		// name) is the only key that can match, so the previous name fallback
-		// into Operation is dropped too (§3.5).
+		// into Operation is dropped too.
 		if l.SourceOperation != "" {
 			lo.Operation = l.SourceOperation
 		} else {
@@ -430,144 +427,57 @@ func convertFunctions(functions []ir.FunctionIR) []config.FunctionOverride {
 	return out
 }
 
-func convertAuth(providerName string, sec ir.SecurityIR) []config.AuthConfig {
+// convertAuth returns an auth entry for each security scheme that can have one.
+// Its name says which scheme it is for, so several schemes of a type are not
+// mixed up. It repeats the settings of the scheme that the entry can change, and
+// only has environment variables that were configured.
+func convertAuth(sec ir.SecurityIR) []config.AuthConfig {
 	out := make([]config.AuthConfig, 0, len(sec.Schemes))
 	for _, scheme := range sec.Schemes {
-		out = append(out, convertSecurityScheme(providerName, scheme))
+		if ac := convertSecurityScheme(scheme); ac.Scheme != "" {
+			ac.Name = scheme.Name
+			out = append(out, ac)
+		}
 	}
 	return out
 }
 
-// warnEnvVarCollisions returns warning strings for auth scheme names that
-// sanitize to the same env-var suffix. sanitizeEnvSuffix collapses runs of
-// non-[A-Za-z0-9_] characters into a single underscore, so distinct scheme
-// names such as "api-key" and "api_key" both produce the suffix "API_KEY" and
-// therefore the same env var. The collision is silent in sanitizeEnvSuffix
-// (only a log.Printf), so it is surfaced here as a config warning naming the
-// colliding scheme names (L-31).
-func warnEnvVarCollisions(sec ir.SecurityIR) []string {
-	suffixToSchemes := make(map[string][]string)
-	for _, scheme := range sec.Schemes {
-		suffix := envSuffix(scheme.Name)
-		if suffix == "" || suffix == "UNKNOWN" {
-			continue
-		}
-		suffixToSchemes[suffix] = append(suffixToSchemes[suffix], scheme.Name)
-	}
-	var warnings []string
-	for suffix, names := range suffixToSchemes {
-		if len(names) < 2 {
-			continue
-		}
-		// Sort for deterministic warning output.
-		sort.Strings(names)
-		warnings = append(warnings, fmt.Sprintf(
-			"auth schemes %s all sanitize to the same env-var suffix %q; rename the schemes or set explicit env vars to avoid one overwriting another",
-			strings.Join(quoteEach(names), ", "), suffix,
-		))
-	}
-	sort.Strings(warnings)
-	return warnings
-}
-
-// quoteEach returns a copy of ss with each element double-quoted.
-func quoteEach(ss []string) []string {
-	out := make([]string, len(ss))
-	for i, s := range ss {
-		out[i] = fmt.Sprintf("%q", s)
-	}
-	return out
-}
-
-func convertSecurityScheme(providerName string, scheme ir.SecuritySchemeIR) config.AuthConfig {
-	suffix := envSuffix(scheme.Name)
+// convertSecurityScheme returns the auth entry for a scheme without its name, or
+// an empty one if auth entries cannot be for such schemes.
+func convertSecurityScheme(scheme ir.SecuritySchemeIR) config.AuthConfig {
+	ac := config.AuthConfig{EnvVar: scheme.EnvVar}
 	switch scheme.Type {
 	case ir.SecuritySchemeAPIKey:
-		ac := config.AuthConfig{
-			Scheme: "apiKey",
-			// The apiKey value is always sourced from an env var regardless of
-			// placement; the generated provider's APIKeyAuth interceptor injects
-			// it as a header, query, or cookie per the spec's `in` (see
-			// pkg/generator/provider_auth.go). HeaderName is set only for header
-			// placement — query/cookie apiKeys carry no header, and EnvVar alone
-			// satisfies ValidateAuth ("apiKey requires header_name or env_var").
-			EnvVar: scheme.EnvVar,
-		}
-		// A user-customized env var from generator.yaml `auth:` is preserved
-		// through the round-trip; otherwise recompute from the provider prefix
-		// (M-5).
-		if ac.EnvVar == "" {
-			ac.EnvVar = fmt.Sprintf("%s_%s", envPrefix(providerName), suffix)
-		}
+		ac.Scheme = "apiKey"
+		// Keys in the query or in a cookie have no header.
 		if scheme.In == "header" || scheme.In == "" {
 			ac.HeaderName = scheme.NameField
 		}
-		return ac
 	case ir.SecuritySchemeHTTP:
-		switch strings.ToLower(scheme.Scheme) {
-		case "basic":
-			return config.AuthConfig{Scheme: "basic"}
-		case "bearer":
-			ac := config.AuthConfig{Scheme: "bearer", EnvVar: scheme.EnvVar}
-			if ac.EnvVar == "" {
-				ac.EnvVar = fmt.Sprintf("%s_%s", envPrefix(providerName), suffix)
-			}
-			return ac
-		default:
-			// Treat unknown HTTP schemes as bearer with an env hint.
-			ac := config.AuthConfig{Scheme: "bearer", EnvVar: scheme.EnvVar}
-			if ac.EnvVar == "" {
-				ac.EnvVar = fmt.Sprintf("%s_%s", envPrefix(providerName), suffix)
-			}
-			return ac
+		if kind := strings.ToLower(scheme.Scheme); kind == "basic" || kind == "bearer" {
+			ac.Scheme = kind
 		}
 	case ir.SecuritySchemeOAuth2:
-		ac := config.AuthConfig{Scheme: "oauth2"}
-		ac.Flow = oauth2Flow(scheme.Flows)
-		// A generator.yaml `auth:` flow selection overrides the derived flow so
-		// the round-trip preserves the user's choice (M-5).
-		if scheme.SelectedFlow != "" {
-			ac.Flow = scheme.SelectedFlow
-		}
+		ac.Scheme = "oauth2"
+		ac.Flow = scheme.SelectedFlow
 		ac.TokenURL = oauth2TokenURL(scheme)
 		ac.ClientIDEnv = scheme.ClientIDEnv
-		if ac.ClientIDEnv == "" {
-			ac.ClientIDEnv = fmt.Sprintf("%s_CLIENT_ID", envPrefix(providerName))
-		}
 		ac.ClientSecretEnv = scheme.ClientSecretEnv
-		if ac.ClientSecretEnv == "" {
-			ac.ClientSecretEnv = fmt.Sprintf("%s_CLIENT_SECRET", envPrefix(providerName))
-		}
-		return ac
 	case ir.SecuritySchemeOpenIDConnect:
-		// OpenID Connect discovery URLs are not token endpoints; route them to
-		// DiscoveryURL so downstream generators do not conflate the two.
-		ac := config.AuthConfig{
-			Scheme:       "oauth2",
-			Flow:         "openIdConnect",
-			DiscoveryURL: scheme.OpenIDConnectURL,
-			ClientIDEnv:  scheme.ClientIDEnv,
-		}
-		if ac.ClientIDEnv == "" {
-			ac.ClientIDEnv = fmt.Sprintf("%s_CLIENT_ID", envPrefix(providerName))
-		}
-		// A user-configured client_secret_env is preserved through the
-		// round-trip (it feeds the generated Configure env fallback).
+		ac.Scheme = "oauth2"
+		ac.Flow = config.OpenIDConnectFlow
+		ac.DiscoveryURL = scheme.OpenIDConnectURL
+		ac.ClientIDEnv = scheme.ClientIDEnv
 		ac.ClientSecretEnv = scheme.ClientSecretEnv
-		return ac
-	default:
-		return config.AuthConfig{
-			Scheme: "apiKey",
-			EnvVar: fmt.Sprintf("%s_%s", envPrefix(providerName), suffix),
-		}
 	}
+	return ac
 }
 
 // oauth2TokenURL returns the token URL of the OAuth2 flow the generated provider
 // will use: the flow named by the scheme's SelectedFlow override when set,
 // otherwise the priority-order first declared flow. A generator.yaml `auth:`
 // token_url override is applied to that flow by ApplyAuthOverrides, so reading
-// the active flow here preserves the override through the round-trip (M-5).
+// the active flow here preserves the override through the round-trip.
 func oauth2TokenURL(scheme ir.SecuritySchemeIR) string {
 	if scheme.Flows == nil {
 		return ""
@@ -601,35 +511,21 @@ func oauth2TokenURL(scheme ir.SecuritySchemeIR) string {
 	return ""
 }
 
-func oauth2Flow(flows *ir.OAuthFlowsIR) string {
-	if flows == nil {
-		return "client_credentials"
-	}
-	switch {
-	case flows.ClientCredentials != nil:
-		return "client_credentials"
-	case flows.AuthorizationCode != nil:
-		return "authorization_code"
-	case flows.Password != nil:
-		return "password"
-	case flows.Implicit != nil:
-		return "implicit"
-	default:
-		return "client_credentials"
-	}
-}
-
 func convertPagination(pag *ir.PaginationIR) *config.PaginationConfig {
-	if pag == nil || pag.Style == "" {
+	if pag == nil {
 		return nil
 	}
 	return &config.PaginationConfig{
 		Style:            pag.Style,
 		PageParam:        pag.PageParam,
+		PageStart:        pag.PageStart,
+		PageUnit:         pag.PageUnit,
 		PerPageParam:     pag.PerPageParam,
+		PageSize:         pag.PageSize,
 		TotalCountHeader: pag.TotalCountHeader,
 		NextLinkHeader:   pag.NextLinkHeader,
 		CursorField:      pag.CursorField,
+		CursorParam:      pag.CursorParam,
 	}
 }
 
@@ -736,16 +632,23 @@ func extractWriteOnlyAttributes(schema ir.ObjectSchemaIR) []config.WriteOnlyAttr
 	var attrs []config.WriteOnlyAttribute
 	// Dedupe by the full dotted path, not the bare leaf name: two attributes
 	// named "name" at different nesting levels are distinct write-only arguments
-	// and must not collapse into a single config entry (L-30).
+	// and must not collapse into a single config entry.
 	seen := make(map[string]struct{})
 	walkObjectSchemaWithPath(schema, func(attr ir.AttributeIR, path string) {
 		// AttributeIR is the single source of truth for attribute flags; the
-		// embedded SchemaIR no longer duplicates them (N-49).
-		if attr.WriteOnly {
+		// embedded SchemaIR no longer duplicates them.
+		// Nested write-only attributes come from the spec, so they need no
+		// override. The generated name ends in _wo; an override has the name
+		// that the attribute gets it from.
+		if attr.WriteOnly && !strings.Contains(path, ".") {
 			if _, ok := seen[path]; !ok {
+				name := attr.Name
+				if attr.WireName != "" && transformer.SanitizeAttributeName(attr.WireName)+"_wo" == name {
+					name = strings.TrimSuffix(name, "_wo")
+				}
 				attrs = append(attrs, config.WriteOnlyAttribute{
-					Name:        attr.Name,
-					Path:        path,
+					Name:        name,
+					Path:        name,
 					Description: attr.Description,
 					Sensitive:   attr.Sensitive,
 				})
@@ -756,75 +659,36 @@ func extractWriteOnlyAttributes(schema ir.ObjectSchemaIR) []config.WriteOnlyAttr
 	return attrs
 }
 
-// extractComputedAttributes returns the leaf names of computed attributes.
-// Dedup is intentionally by bare leaf name rather than dotted path: the consumer
-// (transformer.setAttributeFlag) walks the whole schema tree and applies the
-// flag to every attribute whose name matches, so a single "name" entry
-// correctly covers every same-named computed attribute regardless of nesting
-// level. Path qualification here would break that global-match semantics.
-//
-// A leaf name that is Required anywhere is excluded: setAttributeFlag clears
-// Required when it applies "computed", so emitting such a name would downgrade
-// a required create-body field to read-only and make the resource uncreatable.
-// This happens when a nested computed attribute shares a leaf name with a
-// top-level create-body field (e.g. SpaceTraders ships: the create body sends
-// waypointSymbol, the read response carries nav.waypointSymbol; both normalize
-// to "waypoint_symbol"). The schema inference already marks the nested
-// attribute Computed, so omitting it from the override changes nothing for the
-// nested attribute while preserving the writable top-level field.
-//
-// A leaf name whose value the CRUD body sends to the API (RequestInput) is
-// likewise excluded, even when Optional: emitting it would (on regeneration)
-// mark a spec-settable request field read-only, leaving the request sending a
-// value the practitioner can never supply — the self-inflicted shape of the
-// GigaVUE-FM clusterId query-parameter demotion (G39).
+// extractComputedAttributes returns the names of computed attributes for
+// computed_attributes. It leaves out those whose value a request sends: marking
+// them as computed would keep practitioners from setting it.
 func extractComputedAttributes(schema ir.ObjectSchemaIR) []string {
-	required := make(map[string]struct{})
-	requestInput := make(map[string]struct{})
-	walkObjectSchema(schema, func(attr ir.AttributeIR) {
-		if attr.Required {
-			required[attr.Name] = struct{}{}
-		}
-		if attr.RequestInput {
-			requestInput[attr.Name] = struct{}{}
-		}
+	return extractFlag(schema, func(attr ir.AttributeIR) bool {
+		return attr.Computed && !attr.Required && !attr.RequestInput
 	})
-	var attrs []string
+}
+
+// extractSensitiveAttributes returns the names of sensitive attributes for
+// sensitive_attributes. Write-only attributes get their names after overrides
+// are applied, and write_only_attributes says whether they are sensitive.
+func extractSensitiveAttributes(schema ir.ObjectSchemaIR) []string {
+	return extractFlag(schema, func(attr ir.AttributeIR) bool { return attr.Sensitive && !attr.WriteOnly })
+}
+
+// extractFlag returns the names of the attributes that has accepts. Entries of
+// these overrides are for all attributes of a name, so a name that is also the
+// one of an attribute that has does not accept is left out: the entry would
+// change that attribute. Inference flags the others without it.
+func extractFlag(schema ir.ObjectSchemaIR, has func(ir.AttributeIR) bool) []string {
+	var names []string
 	seen := make(map[string]struct{})
 	walkObjectSchema(schema, func(attr ir.AttributeIR) {
-		// AttributeIR is the single source of truth for attribute flags (N-49).
-		if !attr.Computed {
-			return
-		}
-		if _, isRequired := required[attr.Name]; isRequired {
-			return
-		}
-		if _, isInput := requestInput[attr.Name]; isInput {
-			return
-		}
-		if _, ok := seen[attr.Name]; !ok {
-			attrs = append(attrs, attr.Name)
+		if _, ok := seen[attr.Name]; !ok && has(attr) {
+			names = append(names, attr.Name)
 			seen[attr.Name] = struct{}{}
 		}
 	})
-	return attrs
-}
-
-// extractSensitiveAttributes returns the leaf names of sensitive attributes.
-// See extractComputedAttributes for why dedup is by bare leaf name.
-func extractSensitiveAttributes(schema ir.ObjectSchemaIR) []string {
-	var attrs []string
-	seen := make(map[string]struct{})
-	walkObjectSchema(schema, func(attr ir.AttributeIR) {
-		// AttributeIR is the single source of truth for attribute flags (N-49).
-		if attr.Sensitive {
-			if _, ok := seen[attr.Name]; !ok {
-				attrs = append(attrs, attr.Name)
-				seen[attr.Name] = struct{}{}
-			}
-		}
-	})
-	return attrs
+	return transformer.UnchangedByFlag(schema, names, has)
 }
 
 func hasRequiresReplace(pms []ir.PlanModifierIR) bool {
@@ -845,7 +709,7 @@ func extractForceNewAttributes(schema ir.ObjectSchemaIR) []string {
 	var attrs []string
 	seen := make(map[string]struct{})
 	walkObjectSchemaWithPath(schema, func(attr ir.AttributeIR, path string) {
-		// AttributeIR is the single source of truth for attribute flags (N-49).
+		// AttributeIR is the single source of truth for attribute flags.
 		if attr.ForceNew || hasRequiresReplace(attr.PlanModifiers) {
 			if _, ok := seen[path]; !ok {
 				attrs = append(attrs, path)
@@ -878,24 +742,6 @@ func extractUseStateForUnknownAttributes(schema ir.ObjectSchemaIR) []string {
 	return attrs
 }
 
-func mergeSensitiveAttrs(explicit, inferred []string) []string {
-	seen := make(map[string]struct{})
-	out := make([]string, 0, len(explicit)+len(inferred))
-	for _, name := range explicit {
-		if _, ok := seen[name]; !ok {
-			out = append(out, name)
-			seen[name] = struct{}{}
-		}
-	}
-	for _, name := range inferred {
-		if _, ok := seen[name]; !ok {
-			out = append(out, name)
-			seen[name] = struct{}{}
-		}
-	}
-	return out
-}
-
 func walkObjectSchema(schema ir.ObjectSchemaIR, fn func(ir.AttributeIR)) {
 	walkObjectSchemaNode(schema, nil, fn)
 }
@@ -904,7 +750,7 @@ func walkObjectSchema(schema ir.ObjectSchemaIR, fn func(ir.AttributeIR)) {
 // the dotted path of each attribute (e.g. "owner.password"). The root-level
 // attributes have a path equal to their own name. It is the path-aware
 // counterpart to walkObjectSchema for callers that need to distinguish
-// same-named attributes at different nesting levels (L-30).
+// same-named attributes at different nesting levels.
 func walkObjectSchemaWithPath(schema ir.ObjectSchemaIR, fn func(attr ir.AttributeIR, path string)) {
 	walkSchemaNodeWithPath(ir.SchemaIR{Attributes: schema.Attributes, Blocks: schema.Blocks}, "", fn)
 }
@@ -1037,6 +883,18 @@ func detectUnions(providerIR ir.ProviderIR) []unionDetection {
 	return detections
 }
 
+// discriminatorValueFor returns the discriminator value that a mapping has for
+// the variant with this schema name, which may be given as a reference.
+func discriminatorValueFor(mapping map[string]string, variant string) string {
+	for _, value := range slices.Sorted(maps.Keys(mapping)) {
+		ref := mapping[value]
+		if ref[strings.LastIndexByte(ref, '/')+1:] == variant {
+			return value
+		}
+	}
+	return ""
+}
+
 func convertPolymorphism(detections []unionDetection) *config.PolymorphismConfig {
 	if len(detections) == 0 {
 		return nil
@@ -1053,7 +911,7 @@ func convertPolymorphism(detections []unionDetection) *config.PolymorphismConfig
 			}
 			var vdisc *config.DiscriminatorConfig
 			if d.Discriminator != nil {
-				if mapped, ok := d.Discriminator.Mapping[v.Name]; ok {
+				if value := discriminatorValueFor(d.Discriminator.Mapping, v.Name); value != "" {
 					// Each variant carries only its own discriminator mapping entry.
 					// This is intentional: the per-variant mapping is used to identify
 					// the variant, not the whole union mapping. The cost is O(V) map
@@ -1061,7 +919,7 @@ func convertPolymorphism(detections []unionDetection) *config.PolymorphismConfig
 					// the semantics.
 					vdisc = &config.DiscriminatorConfig{
 						PropertyName: d.Discriminator.PropertyName,
-						Mapping:      map[string]string{mapped: v.Name},
+						Mapping:      map[string]string{value: v.Name},
 					}
 				}
 			}
@@ -1093,37 +951,6 @@ func convertPolymorphism(detections []unionDetection) *config.PolymorphismConfig
 		Strategy: "dynamic_union",
 		OneOf:    overrides,
 	}
-}
-
-var envSanitizer = regexp.MustCompile(`[^A-Za-z0-9_]+`)
-
-// maxEnvSuffixLength caps generated env-var suffixes to keep worst-case names
-// within practical shell limits (e.g., ARG_MAX) while remaining readable.
-const maxEnvSuffixLength = 64
-
-func sanitizeEnvSuffix(name string) string {
-	// Replace any run that is not an ASCII letter, digit, or underscore with a
-	// single underscore, then trim leading/trailing underscores so the suffix
-	// remains a valid shell identifier fragment.
-	s := envSanitizer.ReplaceAllString(name, "_")
-	s = strings.Trim(s, "_")
-	if s == "" {
-		log.Printf("sanitizeEnvSuffix: input %q sanitized to empty string, falling back to UNKNOWN", name)
-		return "UNKNOWN"
-	}
-	if len(s) > maxEnvSuffixLength {
-		log.Printf("sanitizeEnvSuffix: input %q produced suffix longer than %d characters; truncating %q...", name, maxEnvSuffixLength, s[:maxEnvSuffixLength])
-		s = s[:maxEnvSuffixLength]
-	}
-	return strings.ToUpper(s)
-}
-
-func envPrefix(providerName string) string {
-	return sanitizeEnvSuffix(providerName)
-}
-
-func envSuffix(name string) string {
-	return sanitizeEnvSuffix(name)
 }
 
 func boolPtr(b bool) *bool {

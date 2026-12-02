@@ -18,7 +18,8 @@ import (
 // captured from the header or the body, and the 412 / 428 diagnostics.
 
 // adaptETagCoverageCases passes an empty ifMatch to helpers that take one and
-// keeps readRemote's removed capture compiling once it also returns the ETag.
+// keeps the capture of a helper's own result compiling once it also returns
+// the ETag.
 func adaptETagCoverageCases(cases []coverageCase, plan resourceWiringPlan) []coverageCase {
 	for i := range cases {
 		c := &cases[i]
@@ -38,8 +39,8 @@ func adaptETagCoverageCases(cases []coverageCase, plan resourceWiringPlan) []cov
 		if op.ifMatchParam && c.args == nil {
 			c.args = []ast.Expr{astgen.Lit("")}
 		}
-		if c.method == "readRemote" && op.captureETag && c.captureReturn && c.lhs == nil {
-			c.lhs = []string{"removed", "_"}
+		if op.captureETag && c.capture != "" && c.lhs == nil {
+			c.lhs = []string{c.capture, "_"}
 		}
 	}
 	return cases
@@ -105,12 +106,9 @@ func etagEqualsStmt(want string) ast.Stmt {
 }
 
 // etagResultLHS returns the assignment targets capturing a helper's etag
-// result (readRemote's removed result is discarded).
-func etagResultLHS(method string) []string {
-	if method == "readRemote" {
-		return []string{"_", etagResultName}
-	}
-	return []string{etagResultName}
+// result. Its own result is discarded.
+func etagResultLHS() []string {
+	return []string{"_", etagResultName}
 }
 
 // etagBodyJSON returns the happy-path identifier body (idBodyJSON) with the
@@ -134,7 +132,7 @@ func etagBodyJSON(wire, etag string, info idFieldInfo) string {
 func etagCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info idFieldInfo) []coverageCase {
 	var cases []coverageCase
 	add := func(c coverageCase) { cases = append(cases, c) }
-	createBody := idBodyJSON(info)
+	createBody := createdBodyJSON(r, plan, info, true)
 	statusClient := func(status int) ast.Expr {
 		return astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(status), astgen.Lit(`{"message":"precondition"}`))
 	}
@@ -157,7 +155,7 @@ func etagCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info idFieldInf
 		add(coverageCase{suffix: "Create_CapturesETag", method: "createRemote", resp: "CreateResponse", needsHTTP: true,
 			intent:  "the ETag response header is returned for private state",
 			client:  etagMockClient(etagMockSpec{respETag: `"c1"`, status: happyStatus(plan.create), body: createBody}),
-			lhs:     etagResultLHS("createRemote"),
+			lhs:     etagResultLHS(),
 			asserts: []ast.Stmt{requireNoErrorsStmt(), etagEqualsStmt(`"c1"`)},
 		})
 	}
@@ -169,13 +167,13 @@ func etagCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info idFieldInf
 			add(coverageCase{suffix: "Read_CapturesETag", method: "readRemote", resp: "ReadResponse", needsHTTP: true,
 				intent:  "the ETag response header is returned for private state",
 				client:  etagMockClient(etagMockSpec{respETag: `W/"r1"`, status: happyStatus(plan.read), body: `{}`}),
-				lhs:     etagResultLHS("readRemote"),
+				lhs:     etagResultLHS(),
 				asserts: []ast.Stmt{requireNoErrorsStmt(), etagEqualsStmt(`W/"r1"`)},
 			})
 			add(coverageCase{suffix: "Read_NoETag", method: "readRemote", resp: "ReadResponse",
 				intent:  "a response without an ETag returns an empty ETag so the stored one is cleared",
 				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(`{}`)),
-				lhs:     etagResultLHS("readRemote"),
+				lhs:     etagResultLHS(),
 				asserts: []ast.Stmt{requireNoErrorsStmt(), etagEqualsStmt("")},
 			})
 		}
@@ -183,7 +181,7 @@ func etagCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info idFieldInf
 			add(coverageCase{suffix: "Read_ETagFromBody", method: "readRemote", resp: "ReadResponse",
 				intent:  "with no ETag header the body's ETag property is used",
 				client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(plan.read)), astgen.Lit(etagBodyJSON(plan.etagBodyWire, `"b1"`, info))),
-				lhs:     etagResultLHS("readRemote"),
+				lhs:     etagResultLHS(),
 				asserts: []ast.Stmt{requireNoErrorsStmt(), etagEqualsStmt(`"b1"`)},
 			})
 		}
@@ -197,7 +195,7 @@ func etagCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info idFieldInf
 				intent:  "the stored ETag is sent as If-Match and the new ETag is returned",
 				client:  etagMockClient(etagMockSpec{checkHeader: transformer.HeaderIfMatch, wantHeader: `"u0"`, respETag: `"u1"`, status: happyStatus(op), body: `{}`}),
 				args:    []ast.Expr{astgen.Lit(`"u0"`)},
-				lhs:     etagResultLHS("updateRemote"),
+				lhs:     etagResultLHS(),
 				asserts: []ast.Stmt{requireNoErrorsStmt(), etagEqualsStmt(`"u1"`)},
 			})
 			if op.ifMatchRequired {
@@ -220,14 +218,14 @@ func etagCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info idFieldInf
 					intent:  "with no ETag header a new body ETag is used",
 					client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(op)), astgen.Lit(etagBodyJSON(plan.etagBodyWire, `"u1"`, info))),
 					args:    []ast.Expr{astgen.Lit(`"u0"`)},
-					lhs:     etagResultLHS("updateRemote"),
+					lhs:     etagResultLHS(),
 					asserts: []ast.Stmt{requireNoErrorsStmt(), etagEqualsStmt(`"u1"`)},
 				})
 				add(coverageCase{suffix: "Update_StaleBodyETagIgnored", method: "updateRemote", resp: "UpdateResponse",
 					intent:  "a body ETag equal to the If-Match just sent is stale and is not stored",
 					client:  astgen.Call(astgen.Ident("newMockClientStatus"), astgen.Ident("t"), astgen.IntLit(happyStatus(op)), astgen.Lit(etagBodyJSON(plan.etagBodyWire, `"u0"`, info))),
 					args:    []ast.Expr{astgen.Lit(`"u0"`)},
-					lhs:     etagResultLHS("updateRemote"),
+					lhs:     etagResultLHS(),
 					asserts: []ast.Stmt{requireNoErrorsStmt(), etagEqualsStmt("")},
 				})
 			}
@@ -242,7 +240,7 @@ func etagCoverageCases(r ir.ResourceIR, plan resourceWiringPlan, info idFieldInf
 			add(coverageCase{suffix: "Update_CapturesETag", method: "updateRemote", resp: "UpdateResponse", needsHTTP: true,
 				intent:  "the ETag response header is returned for private state",
 				client:  etagMockClient(etagMockSpec{respETag: `"u1"`, status: happyStatus(op), body: `{}`}),
-				lhs:     etagResultLHS("updateRemote"),
+				lhs:     etagResultLHS(),
 				asserts: []ast.Stmt{requireNoErrorsStmt(), etagEqualsStmt(`"u1"`)},
 			})
 		}

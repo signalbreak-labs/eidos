@@ -11,7 +11,7 @@ import (
 )
 
 // applySecurityToCRUD returns a sample resource whose Create carries the given
-// per-operation security requirements, exercising the §1 per-operation AND/OR
+// per-operation security requirements, exercising the per-operation AND/OR
 // resolution. Read/Update/Delete declare no security (they inherit the global
 // default). The resource stays fully wired because name resolves the /pets
 // create body and {id} resolves via the id-attribute fallback.
@@ -29,8 +29,7 @@ func applySecurityToCRUD(reqs []map[string][]string) ir.ResourceIR {
 // TestPerOpSecurity_ANDResolvesSchemes asserts that an operation declaring
 // exactly one security requirement (an AND set) emits a baked
 // client.WithSchemes(<sorted names>...) request option on the wired create
-// request, so only that requirement's scheme interceptors apply
-// (REMAINING_GAPS §1).
+// request, so only that requirement's scheme interceptors apply.
 func TestPerOpSecurity_ANDResolvesSchemes(t *testing.T) {
 	r := applySecurityToCRUD([]map[string][]string{{
 		"basic":  nil,

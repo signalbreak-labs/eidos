@@ -1,0 +1,39 @@
+---
+page_title: "token-api_create_token Ephemeral Resource - token-api"
+subcategory: ""
+description: |-
+  Create a temporary API token
+---
+
+# token-api_create_token Ephemeral Resource
+
+Create a temporary API token
+
+~> **Note:** Ephemeral resources are only available within the context of a single Terraform operation and are never persisted to state or plan files.
+
+## Example Usage
+
+```terraform
+ephemeral "token-api_create_token" "example" {
+  name        = "example"
+  ttl_seconds = 0
+}
+```
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `name` (String, required)
+* `ttl_seconds` (Number, optional)
+
+
+### Attributes
+
+In addition to all arguments above, the following computed attributes are exported:
+
+* `expires_in` (Number, computed)
+* `token` (String, computed, sensitive)
+
+

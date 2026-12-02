@@ -16,7 +16,7 @@ info:
 	}
 
 	refLoc := SourceLocation{File: "root.yaml", Line: 1, Column: 1}
-	got, diags := ResolveLocalRef(node, "#", refLoc)
+	got, _, diags := resolveLocalRef(node, "#", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}
@@ -47,7 +47,7 @@ paths:
 	}
 
 	refLoc := SourceLocation{File: "schemas.yaml", Line: 10, Column: 10}
-	got, diags := ResolveLocalRef(node, "#/components/schemas/Pet", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/components/schemas/Pet", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}
@@ -79,7 +79,7 @@ paths:
 	}
 
 	refLoc := SourceLocation{File: "paths.yaml", Line: 5, Column: 5}
-	got, diags := ResolveLocalRef(node, "#/paths/~1pets", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/paths/~1pets", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}
@@ -108,7 +108,7 @@ components:
 	}
 
 	refLoc := SourceLocation{File: "escaped.yaml", Line: 4, Column: 5}
-	got, diags := ResolveLocalRef(node, "#/components/schemas/a~1b~0c", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/components/schemas/a~1b~0c", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}
@@ -139,7 +139,7 @@ servers:
 	}
 
 	refLoc := SourceLocation{File: "array.yaml", Line: 3, Column: 3}
-	got, diags := ResolveLocalRef(node, "#/servers/1", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/servers/1", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}
@@ -165,7 +165,7 @@ func TestResolveLocalRefNonLocal(t *testing.T) {
 	}
 
 	refLoc := SourceLocation{File: "empty.yaml", Line: 2, Column: 5}
-	got, diags := ResolveLocalRef(node, "other.yaml#/components/schemas/Pet", refLoc)
+	got, _, diags := resolveLocalRef(node, "other.yaml#/components/schemas/Pet", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node for non-local ref")
 	}
@@ -187,7 +187,7 @@ func TestResolveLocalRefInvalidPointer(t *testing.T) {
 	}
 
 	refLoc := SourceLocation{File: "empty.yaml", Line: 2, Column: 5}
-	got, diags := ResolveLocalRef(node, "#not-a-pointer", refLoc)
+	got, _, diags := resolveLocalRef(node, "#not-a-pointer", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node for invalid pointer")
 	}
@@ -206,7 +206,7 @@ func TestResolveLocalRefInvalidEscape(t *testing.T) {
 	}
 
 	refLoc := SourceLocation{File: "empty.yaml", Line: 2, Column: 5}
-	got, diags := ResolveLocalRef(node, "#/components/schemas/foo~2", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/components/schemas/foo~2", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node for invalid escape")
 	}
@@ -231,7 +231,7 @@ components:
 	}
 
 	refLoc := SourceLocation{File: "missing.yaml", Line: 5, Column: 5}
-	got, diags := ResolveLocalRef(node, "#/components/schemas/Owner", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/components/schemas/Owner", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node for missing schema")
 	}
@@ -259,7 +259,7 @@ func TestResolveLocalRefDiagnosticLocationsAreCopied(t *testing.T) {
 		"#/components/schemas/Missing",
 	}
 	for _, ref := range cases {
-		_, diags := ResolveLocalRef(node, ref, refLoc)
+		_, _, diags := resolveLocalRef(node, ref, refLoc, lookupMapEntry)
 		if len(diags) != 1 {
 			t.Fatalf("ref %q: expected one diagnostic, got %v", ref, diags)
 		}
@@ -285,7 +285,7 @@ paths:
 	}
 
 	refLoc := SourceLocation{File: "missing.yaml", Line: 5, Column: 5}
-	got, diags := ResolveLocalRef(node, "#/paths/~1owners", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/paths/~1owners", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node for missing path")
 	}
@@ -308,7 +308,7 @@ servers:
 	}
 
 	refLoc := SourceLocation{File: "array.yaml", Line: 3, Column: 3}
-	got, diags := ResolveLocalRef(node, "#/servers/5", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/servers/5", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node for out of bounds index")
 	}
@@ -332,7 +332,7 @@ func TestResolveLocalRefTraverseNullNode(t *testing.T) {
 	}
 
 	refLoc := SourceLocation{File: "nil-node.yaml", Line: 1, Column: 1}
-	got, diags := ResolveLocalRef(root, "#/info/title", refLoc)
+	got, _, diags := resolveLocalRef(root, "#/info/title", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node when traversing into nil node")
 	}
@@ -358,7 +358,7 @@ info:
 	}
 
 	refLoc := SourceLocation{File: "scalar.yaml", Line: 3, Column: 3}
-	got, diags := ResolveLocalRef(node, "#/info/title/extra", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/info/title/extra", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node when traversing into scalar")
 	}
@@ -372,7 +372,7 @@ info:
 
 func TestResolveLocalRefNilRoot(t *testing.T) {
 	refLoc := SourceLocation{File: "nil.yaml", Line: 1, Column: 1}
-	got, diags := ResolveLocalRef(nil, "#/components/schemas/Pet", refLoc)
+	got, _, diags := resolveLocalRef(nil, "#/components/schemas/Pet", refLoc, lookupMapEntry)
 	if got != nil {
 		t.Fatalf("expected nil node for nil root")
 	}
@@ -405,7 +405,7 @@ definitions:
 	}
 
 	refLoc := SourceLocation{File: "swagger.yaml", Line: 10, Column: 5}
-	got, diags := ResolveLocalRef(node, "#/definitions/Pet", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/definitions/Pet", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}
@@ -436,7 +436,7 @@ components:
 	}
 
 	refLoc := SourceLocation{File: "null.yaml", Line: 4, Column: 5}
-	got, diags := ResolveLocalRef(node, "#/components/schemas/Null", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/components/schemas/Null", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}
@@ -468,7 +468,7 @@ components:
 	}
 
 	refLoc := SourceLocation{File: "empty-key.yaml", Line: 4, Column: 5}
-	got, diags := ResolveLocalRef(node, "#/components/schemas/", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/components/schemas/", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}
@@ -503,7 +503,7 @@ paths:
 	}
 
 	refLoc := SourceLocation{File: "deep.yaml", Line: 8, Column: 12}
-	got, diags := ResolveLocalRef(node, "#/paths/~1pets/get/parameters/0", refLoc)
+	got, _, diags := resolveLocalRef(node, "#/paths/~1pets/get/parameters/0", refLoc, lookupMapEntry)
 	if len(diags) != 0 {
 		t.Fatalf("expected no diagnostics, got %v", diags)
 	}

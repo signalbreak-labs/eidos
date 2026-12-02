@@ -1,0 +1,12 @@
+provider:
+    name: upsert-api
+    display_name: terraform-provider-upsert-api
+    version: 0.1.0
+    description: A reference spec exercising PUT-as-create (upsert) inference.
+    protocol_version: 6
+resource_overrides:
+    - operation: upsertAlarm
+      resource_name: alarm
+      import_format: '{id}'
+      description: Manages the alarm resource.
+generate_terraform_tests: false

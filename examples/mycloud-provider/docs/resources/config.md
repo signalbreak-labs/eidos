@@ -35,12 +35,6 @@ The following arguments are supported:
 * `name` (String, required)
 * `workspace` (String, required)
 
-### Attributes
-
-In addition to all arguments above, the following computed attributes are exported:
-
-* `id` (String, computed)
-
 
 ## Import
 

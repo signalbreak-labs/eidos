@@ -2,8 +2,8 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,7 +14,6 @@ import (
 	listschema "github.com/hashicorp/terraform-plugin-framework/list/schema"
 	resource "github.com/hashicorp/terraform-plugin-framework/resource"
 	types "github.com/hashicorp/terraform-plugin-framework/types"
-	tftypes "github.com/hashicorp/terraform-plugin-go/tftypes"
 	client "github.com/mycloud/terraform-provider-mycloud/internal/client"
 )
 
@@ -50,146 +49,31 @@ func (l *InstanceListResource) ListResourceConfigSchema(_ context.Context, _ lis
 // List streams matching resource instances for terraform query.
 func (l *InstanceListResource) List(ctx context.Context, req list.ListRequest, stream *list.ListResultsStream) {
 	stream.Results = func(push func(list.ListResult) bool) {
+		if l.client == nil {
+			push(list.ListResult{Diagnostics: diag.Diagnostics{diag.NewErrorDiagnostic("Client Not Configured", "The API client was not set on the list resource. The provider Configure method must run before list operations; this is a bug in the generated provider.")}})
+			return
+		}
 		var config InstanceListResourceModel
-		diags := req.Config.Get(ctx, &config)
-		if diags.HasError() {
-			result := req.NewListResult(ctx)
-			result.Diagnostics = diags
-			push(result)
+		if diags := req.Config.Get(ctx, &config); diags.HasError() {
+			push(list.ListResult{Diagnostics: diags})
 			return
 		}
-		items, diags := l.listRemote(ctx, &config)
-		if diags.HasError() {
-			result := req.NewListResult(ctx)
-			result.Diagnostics = diags
-			push(result)
-			return
-		}
-		for _, item := range items {
-			result := req.NewListResult(ctx)
-			itemMap := map[string]json.RawMessage{}
-			if err := json.Unmarshal(item, &itemMap); err != nil {
-				result.Diagnostics.AddError("Error listing mycloud_instance", fmt.Sprintf("Could not decode list item: %s", err))
-				if !push(result) {
-					return
-				}
-				continue
-			}
-			identity := map[string]json.RawMessage{}
-			workspaceValue, ok := itemMap["workspace"]
-			if !ok {
-				if itemMap["metadata"] != nil {
-					metaMap := map[string]json.RawMessage{}
-					if json.Unmarshal(itemMap["metadata"], &metaMap) == nil {
-						workspaceValue, ok = metaMap["workspace"]
-					}
-				}
-			}
-			if !ok {
-				workspaceValue, ok = itemMap["id"]
-			}
-			if !ok {
-				result.Diagnostics.AddError("Error listing mycloud_instance", "List item is missing identity attribute \"workspace\".")
-				if !push(result) {
-					return
-				}
-				continue
-			}
-			identity["workspace"] = workspaceValue
-			nameValue, ok := itemMap["name"]
-			if !ok {
-				if itemMap["metadata"] != nil {
-					metaMap := map[string]json.RawMessage{}
-					if json.Unmarshal(itemMap["metadata"], &metaMap) == nil {
-						nameValue, ok = metaMap["name"]
-					}
-				}
-			}
-			if !ok {
-				nameValue, ok = itemMap["id"]
-			}
-			if !ok {
-				result.Diagnostics.AddError("Error listing mycloud_instance", "List item is missing identity attribute \"name\".")
-				if !push(result) {
-					return
-				}
-				continue
-			}
-			identity["name"] = nameValue
-			idJSON, err := json.Marshal(identity)
-			if err != nil {
-				result.Diagnostics.AddError("Error listing mycloud_instance", fmt.Sprintf("Could not encode list item identity: %s", err))
-				if !push(result) {
-					return
-				}
-				continue
-			}
-			idVal, err := tftypes.ValueFromJSON(idJSON, req.ResourceIdentitySchema.Type().TerraformType(ctx))
-			if err != nil {
-				result.Diagnostics.AddError("Error listing mycloud_instance", fmt.Sprintf("Could not decode list item identity: %s", err))
-				if !push(result) {
-					return
-				}
-				continue
-			}
-			result.Identity.Raw = idVal
-			if req.IncludeResource {
-				resVal, err := tftypes.ValueFromJSON(item, req.ResourceSchema.Type().TerraformType(ctx))
-				if err != nil {
-					result.Diagnostics.AddWarning("Error listing mycloud_instance", fmt.Sprintf("Could not decode list item into the resource schema: %s", err))
-				} else {
-					result.Resource.Raw = resVal
-				}
-			}
-			if !push(result) {
-				return
-			}
-		}
+		objects := listedObjects{configured: map[string]string{"workspace": "workspace"}, config: &config, properties: map[string][]string{"name": {"name"}}, resource: func() any {
+			return &InstanceResourceModel{}
+		}, attributes: map[string]string{"workspace": "workspace", "name": "name"}}
+		objects.push(ctx, req, "Error listing mycloud_instance", l.listRemote(ctx, &config), push)
 	}
 }
 
-// listRemote fetches and decodes the collection pages, returning the items and any diagnostics for the List iterator to surface.
-func (l *InstanceListResource) listRemote(ctx context.Context, config *InstanceListResourceModel) ([]json.RawMessage, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	if l.client == nil {
-		diags.AddError("Client Not Configured", "The API client was not set on the list resource. The provider Configure method must run before list operations; this is a bug in the generated provider.")
-		return nil, diags
-	}
+// listRemote returns the items of the list. It requests each page when its first item is needed.
+func (l *InstanceListResource) listRemote(ctx context.Context, config *InstanceListResourceModel) iter.Seq2[any, error] {
 	reqPath := "/workspaces/{workspace}/instances"
 	reqPath = strings.ReplaceAll(reqPath, "{workspace}", url.PathEscape(config.Workspace.ValueString()))
 	params := url.Values{}
-	var nextURL string
-	fetch := func(ctx context.Context, p url.Values) (*http.Response, error) {
-		httpReq, err := l.client.NewRequest(ctx, http.MethodGet, reqPath, nil)
-		if err != nil {
-			return nil, err
-		}
-		if nextURL != "" {
-			parsed, perr := url.Parse(nextURL)
-			if perr != nil {
-				return nil, perr
-			}
-			httpReq.URL = parsed
-		} else {
-			httpReq.URL.RawQuery = p.Encode()
-		}
-		return l.client.Do(httpReq)
+	newRequest := func(ctx context.Context) (*http.Request, error) {
+		return l.client.NewRequest(ctx, http.MethodGet, reqPath, nil)
 	}
-	pages, err := client.ListAllPages(ctx, params, fetch, nil)
-	if err != nil {
-		diags.AddError("Error listing mycloud_instance", fmt.Sprintf("Could not read list response: %s", err))
-		return nil, diags
-	}
-	allItems := []json.RawMessage{}
-	for _, page := range pages {
-		items := []json.RawMessage{}
-		if err := json.Unmarshal(page, &items); err != nil {
-			diags.AddError("Error listing mycloud_instance", fmt.Sprintf("Could not decode list page: %s", err))
-			return nil, diags
-		}
-		allItems = append(allItems, items...)
-	}
-	return allItems, diags
+	return listedItems(l.client.ListPages(ctx, params, newRequest, client.Pagination{Style: client.PaginationStyleNone}), "")
 }
 
 // Configure stores the API client supplied by the provider.

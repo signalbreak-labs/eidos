@@ -1,0 +1,65 @@
+openapi: 3.0.3
+info: {title: Awkward, version: "1"}
+servers: [{url: https://api.example.com}]
+paths:
+  /tests:
+    get: {operationId: listTests, responses: {"200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/T'}}}}}}}
+    post: {operationId: createTest, requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}, responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /tests/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getTest, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    delete: {operationId: deleteTest, responses: {"204": {description: ok}}}
+  /widgets:
+    post: {operationId: createWidget, requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}, responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /widgets/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getWidget, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    delete: {operationId: deleteWidget, responses: {"204": {description: ok}}}
+  /widget_tests:
+    post: {operationId: createWidgetTest, requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}, responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /widget_tests/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getWidgetTest, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    delete: {operationId: deleteWidgetTest, responses: {"204": {description: ok}}}
+  /sites/{site_id}/split:
+    get: {operationId: getSplitTest, parameters: [{name: site_id, in: path, required: true, schema: {type: string}}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    post: {operationId: enableSplitTest, parameters: [{name: site_id, in: path, required: true, schema: {type: string}}], responses: {"204": {description: ok}}}
+  /agents/windows:
+    get: {operationId: getAgentWindows, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /vm_arm64:
+    post: {operationId: createVmArm64, requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}, responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /vm_arm64/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getVmArm64, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    delete: {operationId: deleteVmArm64, responses: {"204": {description: ok}}}
+  /ips:
+    get: {operationId: listIps, responses: {"200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/T'}}}}}}}
+    post: {operationId: createIp, requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}, responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /ips/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getIp, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    delete: {operationId: deleteIp, responses: {"204": {description: ok}}}
+  /ip-lists:
+    get: {operationId: listIpLists, responses: {"200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/T'}}}}}}}
+    post: {operationId: createIpList, requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}, responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /ip-lists/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getIpList, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    delete: {operationId: deleteIpList, responses: {"204": {description: ok}}}
+  /new-ips:
+    get: {operationId: listNewIps, responses: {"200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/T'}}}}}}}
+    post: {operationId: createNewIp, requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}, responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /new-ips/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getNewIp, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    delete: {operationId: deleteNewIp, responses: {"204": {description: ok}}}
+  /ip_2s:
+    get: {operationId: listIp2ss, responses: {"200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/T'}}}}}}}
+    post: {operationId: createIp2s, requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}, responses: {"201": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+  /ip_2s/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getIp2s, responses: {"200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/T'}}}}}}
+    delete: {operationId: deleteIp2s, responses: {"204": {description: ok}}}
+components:
+  schemas:
+    T: {type: object, properties: {id: {type: string, readOnly: true}, name: {type: string}}}

@@ -1,0 +1,60 @@
+---
+page_title: "all-of-nesting-api_get_shipment Data Source - all-of-nesting-api"
+subcategory: ""
+description: |-
+  Get a shipment
+---
+
+# all-of-nesting-api_get_shipment Data Source
+
+Get a shipment
+
+## Example Usage
+
+```terraform
+data "all-of-nesting-api_get_shipment" "example" {
+}
+```
+
+## Schema
+
+### Attributes
+
+In addition to all arguments above, the following attributes are exported:
+
+* `created_at` (String, computed)
+* `destination` (Attributes, computed) (see [below for nested schema](#nestedatt--destination))
+* `id` (String, computed)
+* `items` (Attributes List, computed) (see [below for nested schema](#nestedatt--items))
+* `origin` (Attributes, computed) (see [below for nested schema](#nestedatt--origin))
+
+<a id="nestedatt--destination"></a>
+### Nested Schema for `destination`
+
+Read-Only:
+
+* `city` (String)
+* `created_at` (String)
+* `id` (String)
+* `street` (String)
+
+<a id="nestedatt--items"></a>
+### Nested Schema for `items`
+
+Read-Only:
+
+* `created_at` (String)
+* `id` (String)
+* `name` (String)
+* `weight` (Number)
+
+<a id="nestedatt--origin"></a>
+### Nested Schema for `origin`
+
+Read-Only:
+
+* `city` (String)
+* `created_at` (String)
+* `id` (String)
+* `street` (String)
+

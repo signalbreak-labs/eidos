@@ -1,0 +1,4 @@
+resource "mycloud-pets_pet" "example" {
+  name = "example"
+  tag  = "example"
+}

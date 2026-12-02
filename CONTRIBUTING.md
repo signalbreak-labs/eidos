@@ -7,9 +7,9 @@ project, run the checks, and get a change merged.
 
 Requirements:
 
-- Go 1.26+ (the module pins `go 1.26.0` with `toolchain go1.26.5`; CI reads the
-  version from `go.mod` — do not change the `toolchain` line without reviewing
-  the CI impact)
+- Go 1.26+ (`go.mod` pins the `go` and `toolchain` versions, and CI reads them
+  from there — do not change the `toolchain` line without reviewing the CI
+  impact)
 - `golangci-lint` v2.x (config is `.golangci.yml`, version `"2"`)
 
 Build and run the CLI:
@@ -35,6 +35,8 @@ output:
 ```bash
 EIDOS_UPDATE_GOLDEN=1 go test -run TestGoldenFiles ./pkg/generator
 ```
+
+Review the changes of the `*.golden` files: they are the generated content.
 
 Regenerate the sample generated provider after changing the reference spec or
 the generator:
@@ -62,12 +64,18 @@ make examples
 
 This repo uses [Conventional Commits](https://www.conventionalcommits.org/) and
 [release-please](https://github.com/googleapis/release-please) to drive
-versioning and the changelog. The commit type determines the release bump:
+versioning and `CHANGELOG.md` (do not edit that file by hand). Its settings are
+in `release-please-config.json`. The commit type determines the release bump:
 
-- `feat(...)` → minor
-- `fix(...)` / `perf(...)` / `chore(...)` → patch
-- `BREAKING CHANGE` footer or `<type>!` → major
-- `docs` / `test` / `style` / `refactor` / `build` / `ci` / untyped → no release
+- `BREAKING CHANGE` footer or `<type>!`, with any type → minor while the version
+  is 0.x (`bump-minor-pre-major`), major from 1.0.0 on
+- `feat` → minor
+- the other types of `changelog-sections` (`fix`, `perf`, `chore`, `revert` and
+  `docs`) → patch
+- all other types (`test`, `style`, `refactor`, `build`, `ci`, …) and commits
+  without a type → no release on their own, and no changelog entry
+
+The highest bump of the new commits wins.
 
 ## Submitting a pull request
 

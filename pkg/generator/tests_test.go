@@ -255,95 +255,6 @@ func TestDataSourceTestFiles_Multiple(t *testing.T) {
 	}
 }
 
-// TestMapperTestFile_Render verifies that MapperTestFile emits type and
-// round-trip test functions for the generated value mappers.
-func TestMapperTestFile_Render(t *testing.T) {
-	r := sampleModelResourceIR()
-	providerImport := "example.com/roundtrip/internal/provider"
-
-	file := MapperTestFile([]ir.ResourceIR{r}, providerImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	wantSubstrings := []string{
-		"package protocol",
-		"provider \"example.com/roundtrip/internal/provider\"",
-		"func TestPetModelType",
-		"func TestPetModelRoundTrip",
-		"reflect.DeepEqual",
-		"PetModelToValue",
-		"PetModelFromValue",
-	}
-	for _, want := range wantSubstrings {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated value_mappers_test.go missing %q\ncontent:\n%s", want, got)
-		}
-	}
-}
-
-// TestDataSourceMapperTestFile_Render verifies that DataSourceMapperTestFile
-// emits type and round-trip test functions for data source value mapper models.
-func TestDataSourceMapperTestFile_Render(t *testing.T) {
-	ds := sampleDataSourceIR()
-	providerImport := "example.com/roundtrip/internal/provider"
-
-	file := DataSourceMapperTestFile([]ir.DataSourceIR{ds}, providerImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	wantSubstrings := []string{
-		"package protocol",
-		"provider \"example.com/roundtrip/internal/provider\"",
-		"func TestPetsDataSourceModelType",
-		"func TestPetsDataSourceModelRoundTrip",
-		"reflect.DeepEqual",
-		"PetsDataSourceModelToValue",
-		"PetsDataSourceModelFromValue",
-	}
-	for _, want := range wantSubstrings {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated data_source_value_mappers_test.go missing %q\ncontent:\n%s", want, got)
-		}
-	}
-}
-
-// TestMapperTestFile_RoundTrip compiles the generated model, mapper, and mapper
-// test files in a temporary module and runs them.
-func TestMapperTestFile_RoundTrip(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping compile-time mapper test validation in short mode")
-	}
-
-	r := sampleModelResourceIR()
-	tmp := generateMapperTestModule(t, r)
-
-	ctx, cancel := contextWithTimeout(t, 5*time.Minute)
-	defer cancel()
-
-	tidyCmd := exec.CommandContext(ctx, "go", "mod", "tidy")
-	tidyCmd.Dir = tmp
-	if out, err := tidyCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go mod tidy failed: %v\n%s", err, out)
-	}
-
-	cmd := exec.CommandContext(ctx, "go", "test", "./...", "-v")
-	cmd.Dir = tmp
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go test failed: %v\n%s", err, out)
-	}
-
-	if !strings.Contains(string(out), "PASS") {
-		t.Fatalf("expected test to pass, got:\n%s", out)
-	}
-}
-
 // generateProviderTestModule writes the generated go.mod, provider.go, and
 // provider_test.go files into a temporary module directory and returns the
 // module root. The provider IR is stripped of resources and data sources so the
@@ -429,34 +340,6 @@ func generateDataSourceTestModule(t *testing.T, providerIR ir.ProviderIR, dataSo
 	return tmp
 }
 
-// generateMapperTestModule creates a temporary Go module containing the
-// generated model file, value mapper file, and value mapper test file for a
-// single resource.
-func generateMapperTestModule(t *testing.T, r ir.ResourceIR) string {
-	t.Helper()
-	tmp := t.TempDir()
-
-	cfg := BuildConfig{
-		ProviderName: "roundtrip",
-		Namespace:    "test",
-		ModulePath:   "example.com/roundtrip",
-	}
-
-	h := Harness{OutputDir: tmp}
-	providerImport := cfg.ModulePath + "/internal/provider"
-	files := []File{
-		GoMod(cfg),
-		ModelFile(r),
-		ValueMappersFile([]ir.ResourceIR{r}, providerImport),
-		MapperTestFile([]ir.ResourceIR{r}, providerImport),
-	}
-	if err := h.Generate(files); err != nil {
-		t.Fatalf("Generate() error = %v", err)
-	}
-
-	return tmp
-}
-
 // TestTestFiles verifies that TestFiles aggregates provider, resource, and data
 // source test files in a deterministic order. (The legacy value-mapper test
 // file is no longer part of the generated provider suite — CRUD bodies use
@@ -474,8 +357,10 @@ func TestTestFiles(t *testing.T) {
 		"internal/provider/provider_test.go",
 		"internal/provider/resource_pet_test.go",
 		"internal/provider/resource_pet_acceptance_test.go",
+		"internal/provider/mock_server_test.go",
 		"internal/provider/data_source_pets_test.go",
 		"internal/provider/testing_helpers_test.go",
+		"internal/provider/request_check_test.go",
 		"internal/provider/resource_pet_remote_test.go",
 	}
 	if len(files) != len(wantPaths) {

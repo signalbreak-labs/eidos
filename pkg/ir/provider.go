@@ -10,12 +10,13 @@ package ir
 // struct values, so the tag is omitted here rather than misleadingly implying
 // empty values drop.
 type ProviderIR struct {
-	Name                   string                `json:"name"`
-	FullName               string                `json:"full_name,omitempty"`
-	TypeName               string                `json:"type_name,omitempty"`
-	Version                string                `json:"version,omitempty"`
-	Description            string                `json:"description,omitempty"`
-	SourceSpec             string                `json:"source_spec,omitempty"`
+	Name        string `json:"name"`
+	FullName    string `json:"full_name,omitempty"`
+	TypeName    string `json:"type_name,omitempty"`
+	Version     string `json:"version,omitempty"`
+	Description string `json:"description,omitempty"`
+	// Docs is what else the documentation page says.
+	Docs                   DocsIR                `json:"docs,omitzero"`
 	SourceSpecVersion      string                `json:"source_spec_version,omitempty"`
 	GenerateTerraformTests bool                  `json:"generate_terraform_tests,omitempty"`
 	ConfigSchema           ObjectSchemaIR        `json:"config_schema"`

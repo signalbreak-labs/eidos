@@ -1,0 +1,41 @@
+package provider
+
+import (
+	"fmt"
+	"testing"
+)
+import (
+	providerserver "github.com/hashicorp/terraform-plugin-framework/providerserver"
+	tfprotov6 "github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	resource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+func testAccAlarmResourceConfig(serverURL string, name string) string {
+	return fmt.Sprintf("provider \"upsert-api\" {\n  endpoint = \"%s\"\n}\nresource \"upsert-api_alarm\" \"example\" {\n  id = \"example\"\n  name = \"%s\"\n}\n", serverURL, name)
+}
+
+// newAlarmResourceMockServer starts an API with the operations of AlarmResource.
+func newAlarmResourceMockServer() *mockServer {
+	server := newMockServer()
+	server.create = mockOperation{method: "PUT", path: "/alarms/{id}", status: 200}
+	server.read = mockOperation{method: "GET", path: "/alarms/{id}", status: 200}
+	server.update = mockOperation{method: "PUT", path: "/alarms/{id}", status: 200}
+	server.remove = mockOperation{method: "DELETE", path: "/alarms/{id}", status: 204}
+	server.identifier = []string{"id"}
+	server.newIdentifier = "example-id"
+	server.properties = map[string][]string{"id": []string{"id"}}
+	return server
+}
+
+// testAccAlarmResourceCase creates, updates, imports and destroys the resource.
+func testAccAlarmResourceCase(server *mockServer) resource.TestCase {
+	return resource.TestCase{ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"upsert-api": providerserver.NewProtocol6WithError(New("test")())}, CheckDestroy: server.checkDestroy, Steps: []resource.TestStep{resource.TestStep{Config: testAccAlarmResourceConfig(server.URL, "example"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("upsert-api_alarm.example", "id"), resource.TestCheckResourceAttr("upsert-api_alarm.example", "name", "example"))}, resource.TestStep{Config: testAccAlarmResourceConfig(server.URL, "updated"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("upsert-api_alarm.example", "id"), resource.TestCheckResourceAttr("upsert-api_alarm.example", "name", "updated"))}, resource.TestStep{ResourceName: "upsert-api_alarm.example", ImportState: true, ImportStateIdFunc: importID("upsert-api_alarm.example", "", "id"), ImportStateVerify: true}}}
+}
+
+// TestAccAlarmResourceLifecycle verifies create, update, delete, and import flows against a mock API.
+// It runs Terraform, so it is skipped unless TF_ACC is set (see make testacc).
+func TestAccAlarmResourceLifecycle(t *testing.T) {
+	server := newAlarmResourceMockServer()
+	defer server.Close()
+	resource.Test(t, testAccAlarmResourceCase(server))
+}

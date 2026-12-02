@@ -1,0 +1,194 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+)
+
+// openedResource is what Open leaves for Renew and Close, which get neither the
+// configuration nor the result of an ephemeral resource. Terraform keeps it in
+// memory and discards it at the end of the run.
+type openedResource struct {
+	// Values has the JSON values of the attributes that the requests of Renew
+	// and Close use.
+	Values map[string]any
+	// RenewAfter is how long after Open the ephemeral resource had to be
+	// renewed. It is zero if that is not known.
+	RenewAfter time.Duration
+}
+
+// openedResourceKey is the key of the openedResource in the private data.
+const openedResourceKey = "opened"
+
+const (
+	// renewalMargin is how long before it expires an ephemeral resource is
+	// renewed. One that is valid for less than twice as long is renewed after
+	// half of that time.
+	renewalMargin = 5 * time.Minute
+	// minLifetime is how long an ephemeral resource has to be valid to be
+	// renewed. It prevents requests without a pause between them.
+	minLifetime = 10 * time.Second
+)
+
+// renewalTime returns when to renew an ephemeral resource with the given
+// expiry, which a response has: a time or, with seconds, a number of seconds.
+// The result is zero, which means never, without an expiry.
+func renewalTime(expiry any, seconds bool, diags *diag.Diagnostics) time.Time {
+	if expiry == nil {
+		return time.Time{}
+	}
+	now := time.Now()
+	delay, err := renewalDelay(expiry, seconds, now)
+	if err != nil {
+		diags.AddWarning("Ephemeral Resource Will Not Be Renewed", fmt.Sprintf("Terraform cannot renew it before it expires, because the expiry in the API response cannot be used: %s.", err))
+		return time.Time{}
+	}
+	return now.Add(delay)
+}
+
+// nextRenewalTime returns when to renew an ephemeral resource again that has
+// just been renewed. If the response does not say when it expires now, that is
+// after as much time as the first time.
+func (o openedResource) nextRenewalTime(resp *http.Response, envelope, property string, seconds bool, diags *diag.Diagnostics) time.Time {
+	// The response does not have to have a body.
+	if data, err := decodeResponse(resp, envelope); err == nil && data[property] != nil {
+		return renewalTime(data[property], seconds, diags)
+	}
+	if o.RenewAfter <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(o.RenewAfter)
+}
+
+// renewalDelay returns how long to wait before renewing something that expires
+// after a number of seconds, or else at a time: in RFC 3339 format, or in
+// seconds or milliseconds since 1970.
+func renewalDelay(expiry any, seconds bool, now time.Time) (time.Duration, error) {
+	text := fmt.Sprint(expiry)
+	number, err := strconv.ParseFloat(text, 64)
+	if math.IsNaN(number) {
+		return 0, fmt.Errorf("%q is not a number or time", text)
+	}
+	var lifetime time.Duration
+	switch {
+	case seconds && err != nil:
+		return 0, fmt.Errorf("%q is not a number of seconds", text)
+	case seconds:
+		// The limits avoid overflows.
+		lifetime = time.Duration(max(0, min(number, 1e9)) * float64(time.Second))
+	case err != nil:
+		at, err := time.Parse(time.RFC3339, text)
+		if err != nil {
+			return 0, fmt.Errorf("%q is not a time", text)
+		}
+		lifetime = at.Sub(now)
+	case number >= 1e11:
+		lifetime = time.UnixMilli(int64(min(number, 1e15))).Sub(now)
+	default:
+		lifetime = time.Unix(int64(max(0, number)), 0).Sub(now)
+	}
+	if lifetime < minLifetime {
+		return 0, fmt.Errorf("%q leaves less than %s to renew it", text, minLifetime)
+	}
+	return lifetime - min(renewalMargin, lifetime/2), nil
+}
+
+// privateWriter and privateReader are the private data of ephemeral resources.
+type (
+	privateWriter interface {
+		SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
+	}
+	privateReader interface {
+		GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
+	}
+)
+
+// saveOpenedResource leaves the named attributes of the result for Renew and
+// Close.
+func saveOpenedResource(ctx context.Context, private privateWriter, renewAt time.Time, result any, attributes ...string) diag.Diagnostics {
+	var opened openedResource
+	if !renewAt.IsZero() {
+		opened.RenewAfter = time.Until(renewAt)
+	}
+	var data []byte
+	var err error
+	if opened.Values, err = modelValues(result, attributes...); err == nil {
+		data, err = json.Marshal(opened)
+	}
+	if err != nil {
+		var diags diag.Diagnostics
+		diags.AddError("Could Not Save Ephemeral Resource Data", err.Error())
+		return diags
+	}
+	return private.SetKey(ctx, openedResourceKey, data)
+}
+
+// loadOpenedResource returns what Open left. It is an error if one of the
+// required attributes has no value, because the request would be for something
+// else without it.
+func loadOpenedResource(ctx context.Context, private privateReader, required ...string) (openedResource, diag.Diagnostics) {
+	var opened openedResource
+	data, diags := private.GetKey(ctx, openedResourceKey)
+	if diags.HasError() {
+		return opened, diags
+	}
+	err := errors.New("the provider has no data about it")
+	if data != nil {
+		err = decodeNonEmpty(bytes.NewReader(data), &opened)
+	}
+	for _, attribute := range required {
+		if err == nil && opened.text(attribute) == "" {
+			err = fmt.Errorf("the API did not return its %s", attribute)
+		}
+	}
+	if err != nil {
+		diags.AddError("Unknown Ephemeral Resource", fmt.Sprintf("The request needs information about the opened ephemeral resource that is missing: %s.", err))
+	}
+	return opened, diags
+}
+
+// text returns the value of an attribute as text, for example for a path.
+func (o openedResource) text(attribute string) string {
+	if value := o.Values[attribute]; value != nil {
+		return fmt.Sprint(value)
+	}
+	return ""
+}
+
+// texts returns the elements of a list, or the only value of another attribute,
+// as text. There are none if the attribute has no value.
+func (o openedResource) texts(attribute string) []string {
+	list, ok := o.Values[attribute].([]any)
+	if !ok {
+		if o.Values[attribute] == nil {
+			return nil
+		}
+		return []string{o.text(attribute)}
+	}
+	texts := make([]string, len(list))
+	for i, value := range list {
+		texts[i] = fmt.Sprint(value)
+	}
+	return texts
+}
+
+// body returns a JSON object with the attribute that properties names for each
+// of its keys. Attributes without a value are left out.
+func (o openedResource) body(properties map[string]string) map[string]any {
+	body := make(map[string]any, len(properties))
+	for property, attribute := range properties {
+		if value := o.Values[attribute]; value != nil {
+			body[property] = value
+		}
+	}
+	return body
+}

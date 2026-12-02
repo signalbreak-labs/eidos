@@ -4,15 +4,23 @@ import (
 	"context"
 	"testing"
 )
-import "github.com/hashicorp/terraform-plugin-framework/datasource"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
 
 // TestGetMemberDataSource_Read_Happy exercises GetMemberDataSource.readRemote against an httptest mock: happy path returns the success status with no errors.
 func TestGetMemberDataSource_Read_Happy(t *testing.T) {
-	r := &GetMemberDataSource{client: newMockClientStatus(t, 200, "{}")}
-	m := GetMemberDataSourceModel{}
+	r := &GetMemberDataSource{client: newMockClient(t, respondTo(t, wantRequest{method: "GET", path: "/members/example-id"}, 200, "{\"avatar_url\":\"value of avatar_url\",\"handle\":\"value of handle\",\"html_url\":\"value of html_url\",\"id\":1,\"name\":\"value of name\"}"))}
+	m := GetMemberDataSourceModel{Member: types.StringValue("example-id")}
 	resp := &datasource.ReadResponse{}
 	r.readRemote(context.Background(), &m, resp)
 	requireNoErrors(t, resp.Diagnostics)
+	requireValue(t, "avatar_url", m.AvatarUrl, types.StringValue("value of avatar_url"))
+	requireValue(t, "handle", m.Handle, types.StringValue("value of handle"))
+	requireValue(t, "html_url", m.HtmlUrl, types.StringValue("value of html_url"))
+	requireValue(t, "id", m.Id, types.Int64Value(1))
+	requireValue(t, "name", m.Name, types.StringValue("value of name"))
 }
 
 // TestGetMemberDataSource_Read_NilClient exercises GetMemberDataSource.readRemote against an httptest mock: nil client surfaces the Client Not Configured diagnostic.

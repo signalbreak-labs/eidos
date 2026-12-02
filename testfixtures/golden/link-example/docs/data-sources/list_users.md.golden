@@ -1,0 +1,19 @@
+---
+page_title: "link-example-api_list_users Data Source - link-example-api"
+subcategory: ""
+description: |-
+  List users
+---
+
+# link-example-api_list_users Data Source
+
+List users
+
+~> **Note:** This data source is not yet wired to a remote API endpoint. Invoking it fails with an explicit "not wired" diagnostic instead of calling the API. The OpenAPI operations it was inferred from could not be resolved into a complete mapping; consult the eidos generation warnings for the exact cause.
+
+## Example Usage
+
+```terraform
+data "link-example-api_list_users" "example" {
+}
+```

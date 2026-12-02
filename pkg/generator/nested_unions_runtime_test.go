@@ -10,6 +10,7 @@ import (
 
 	"github.com/signalbreak-labs/eidos/pkg/api"
 	"github.com/signalbreak-labs/eidos/pkg/generator"
+	"github.com/signalbreak-labs/eidos/pkg/pipeline"
 )
 
 // TestNestedUnions_RuntimeRoundTrip generates the nested-unions reference spec
@@ -27,7 +28,7 @@ func TestNestedUnions_RuntimeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp := api.ValidateContextWithName(context.Background(), data, "nested-unions.yaml", "")
+	resp := api.ValidateSpec(context.Background(), pipeline.Source{Data: data, Name: "nested-unions.yaml"}, nil)
 	if !resp.Valid || resp.IRPreview == nil {
 		t.Fatalf("nested-unions spec invalid: %+v", resp.Diagnostics)
 	}
@@ -102,7 +103,7 @@ func TestUnionRoundTrip(t *testing.T) {
 	}
 
 	// #3: a Dynamic value holding objects with different keys parses.
-	if _, err := dynamicValueFromRaw([]any{map[string]any{"a": json.Number("1")}, map[string]any{"b": "x"}}); err != nil {
+	if _, err := dynamicValueFromRaw(nil, []any{map[string]any{"a": json.Number("1")}, map[string]any{"b": "x"}}); err != nil {
 		t.Fatalf("heterogeneous objects: %v", err)
 	}
 }

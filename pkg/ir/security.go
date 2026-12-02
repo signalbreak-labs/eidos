@@ -38,13 +38,13 @@ type SecuritySchemeIR struct {
 	// configures the auth section; the generated provider reads the runtime
 	// fields above (NameField, Flows, OpenIDConnectURL), while the env-var hints
 	// are preserved through the config round-trip so a user-customized env var
-	// is not recomputed from the provider prefix on regeneration (M-5).
+	// is not recomputed from the provider prefix on regeneration.
 	EnvVar          string `json:"env_var,omitempty"`
 	ClientIDEnv     string `json:"client_id_env,omitempty"`
 	ClientSecretEnv string `json:"client_secret_env,omitempty"`
 	// SelectedFlow names the OAuth2 flow the auth override selects. When set,
 	// the generated provider wires that flow instead of the default priority
-	// order (M-5).
+	// order.
 	SelectedFlow string `json:"selected_flow,omitempty"`
 }
 

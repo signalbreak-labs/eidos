@@ -11,58 +11,6 @@ import (
 // schemaType is a shorthand for building SchemaIR values.
 func schemaType(t ir.PrimitiveType) ir.SchemaIR { return ir.SchemaIR{Type: t} }
 
-// TestEphemeralSchemaTypesEqual covers every branch of the recursive type
-// comparison: primitive mismatch, collection presence/kind mismatch, recursive
-// element comparison, union presence/shallow-match, object presence/arity/
-// attribute-name/attribute-type mismatch, and the equal case.
-func TestEphemeralSchemaTypesEqual(t *testing.T) {
-	obj := func(names ...string) ir.SchemaIR {
-		attrs := make([]ir.AttributeIR, 0, len(names))
-		for _, n := range names {
-			attrs = append(attrs, ir.AttributeIR{Name: n, Schema: schemaType(ir.TypeString)})
-		}
-		return ir.SchemaIR{Attributes: attrs}
-	}
-
-	cases := []struct {
-		name string
-		a, b ir.SchemaIR
-		want bool
-	}{
-		{"equal primitives", schemaType(ir.TypeString), schemaType(ir.TypeString), true},
-		{"different primitives", schemaType(ir.TypeString), schemaType(ir.TypeInt), false},
-		{"collection presence mismatch", ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List}}, schemaType(ir.TypeString), false},
-		{"collection kind mismatch",
-			ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List}},
-			ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.Set}},
-			false},
-		{"collection element mismatch",
-			ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeString)}},
-			ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeInt)}},
-			false},
-		{"equal collections",
-			ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeString)}},
-			ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeString)}},
-			true},
-		{"union presence mismatch", ir.SchemaIR{Union: &ir.UnionType{}}, schemaType(ir.TypeString), false},
-		{"both unions shallow match", ir.SchemaIR{Union: &ir.UnionType{Kind: ir.OneOf}}, ir.SchemaIR{Union: &ir.UnionType{Kind: ir.AnyOf}}, true},
-		{"object presence mismatch", obj("a"), schemaType(ir.TypeString), false},
-		{"object arity mismatch", obj("a"), obj("a", "b"), false},
-		{"object attribute name mismatch", obj("a"), obj("b"), false},
-		{"object attribute type mismatch", obj("a"),
-			ir.SchemaIR{Attributes: []ir.AttributeIR{{Name: "a", Schema: schemaType(ir.TypeInt)}}},
-			false},
-		{"equal objects", obj("a", "b"), obj("b", "a"), true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := ephemeralSchemaTypesEqual(tc.a, tc.b); got != tc.want {
-				t.Errorf("ephemeralSchemaTypesEqual() = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 // TestEphemeralCollectionAttributeExpr covers the dynamic-element top-level and
 // nested-nil branches plus the list/set/map element dispatch.
 func TestEphemeralCollectionAttributeExpr(t *testing.T) {
@@ -73,10 +21,16 @@ func TestEphemeralCollectionAttributeExpr(t *testing.T) {
 	if expr == nil || !strings.Contains(renderExpr(t, expr), "DynamicAttribute") {
 		t.Errorf("top-level dynamic collection = %v", renderExpr(t, expr))
 	}
-	// A dynamic element nested inside a path is unrepresentable (nil).
+	// In an object it also is dynamic, but inside a collection there is no
+	// attribute for it.
 	if expr := ephemeralCollectionAttributeExpr(
 		ir.AttributeIR{Schema: ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeNull)}}},
-		"nested.dynamic", "ephemeral"); expr != nil {
+		"nested.dynamic", "ephemeral"); expr == nil || !strings.Contains(renderExpr(t, expr), "DynamicAttribute") {
+		t.Errorf("null-element collection in an object = %v", renderExpr(t, expr))
+	}
+	if expr := ephemeralCollectionAttributeExpr(
+		ir.AttributeIR{Schema: ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeNull)}}},
+		elementPath("nested")+".dynamic", "ephemeral"); expr != nil {
 		t.Errorf("nested null-element collection should be nil, got %v", renderExpr(t, expr))
 	}
 
@@ -128,8 +82,12 @@ func TestEphemeralPrimitiveAttributeExpr(t *testing.T) {
 	if expr := ephemeralPrimitiveAttributeExpr(ir.AttributeIR{Schema: schemaType(ir.TypeDynamic)}, ""); !strings.Contains(renderExpr(t, expr), "DynamicAttribute") {
 		t.Errorf("top-level dynamic = %v", renderExpr(t, expr))
 	}
-	// Nested dynamic is rejected by the framework → nil.
-	if expr := ephemeralPrimitiveAttributeExpr(ir.AttributeIR{Schema: schemaType(ir.TypeDynamic)}, "parent.child"); expr != nil {
+	// Dynamic in an object → DynamicAttribute.
+	if expr := ephemeralPrimitiveAttributeExpr(ir.AttributeIR{Schema: schemaType(ir.TypeDynamic)}, "parent.child"); !strings.Contains(renderExpr(t, expr), "DynamicAttribute") {
+		t.Errorf("dynamic in an object = %v", renderExpr(t, expr))
+	}
+	// Dynamic inside a collection is rejected by the framework → nil.
+	if expr := ephemeralPrimitiveAttributeExpr(ir.AttributeIR{Schema: schemaType(ir.TypeDynamic)}, elementPath("parent")+".child"); expr != nil {
 		t.Errorf("nested dynamic should be nil, got %v", renderExpr(t, expr))
 	}
 	// Unrecognized primitive → nil.
@@ -148,11 +106,13 @@ func TestResourceCollectionAttributeExpr(t *testing.T) {
 	if expr == nil || !strings.Contains(renderExpr(t, expr), "DynamicAttribute") {
 		t.Errorf("top-level dynamic collection = %v", renderExpr(t, expr))
 	}
-	// Nested dynamic/null element is unrepresentable (nil).
-	if expr := resourceCollectionAttributeExpr(
-		ir.AttributeIR{Schema: ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeNull)}}},
-		"nested.dynamic"); expr != nil {
-		t.Errorf("nested null-element collection should be nil, got %v", renderExpr(t, expr))
+	// In an object it does too; in a collection it is unrepresentable (nil).
+	null := ir.AttributeIR{Schema: ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: schemaType(ir.TypeNull)}}}
+	if expr := resourceCollectionAttributeExpr(null, "object.dynamic"); expr == nil || !strings.Contains(renderExpr(t, expr), "DynamicAttribute") {
+		t.Errorf("null-element collection in an object = %v, want a DynamicAttribute", expr)
+	}
+	if expr := resourceCollectionAttributeExpr(null, "list.*.dynamic"); expr != nil {
+		t.Errorf("null-element collection in a collection should be nil, got %v", renderExpr(t, expr))
 	}
 	// List of primitives → ListAttribute.
 	expr = resourceCollectionAttributeExpr(

@@ -1,0 +1,83 @@
+---
+page_title: "all-of-nesting-api_create_shipment Action - all-of-nesting-api"
+subcategory: ""
+description: |-
+  Create a shipment
+---
+
+# all-of-nesting-api_create_shipment Action
+
+Create a shipment
+
+-> **Note:** This action requires Terraform 1.14 or later. Standalone actions are invoked with `terraform apply -invoke=action.<type>.<name>` (or attached to a resource lifecycle `action_trigger`); a plain `terraform apply` does not invoke a standalone action block.
+
+## Example Usage
+
+```terraform
+action "all-of-nesting-api_create_shipment" "example" {
+  config {
+    created_at = "example"
+    destination = {
+      city       = "example"
+      created_at = "example"
+      id         = "example"
+      street     = "example"
+    }
+    id = "example"
+    items = [{
+      created_at = "example"
+      id         = "example"
+      name       = "example"
+      weight     = 1.0
+    }]
+    origin = {
+      city       = "example"
+      created_at = "example"
+      id         = "example"
+      street     = "example"
+    }
+  }
+}
+```
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `created_at` (String, optional)
+* `destination` (Attributes, optional) (see [below for nested schema](#nestedatt--destination))
+* `id` (String, optional)
+* `items` (Attributes List, optional) (see [below for nested schema](#nestedatt--items))
+* `origin` (Attributes, optional) (see [below for nested schema](#nestedatt--origin))
+
+<a id="nestedatt--destination"></a>
+### Nested Schema for `destination`
+
+Optional:
+
+* `city` (String)
+* `created_at` (String)
+* `id` (String)
+* `street` (String)
+
+<a id="nestedatt--items"></a>
+### Nested Schema for `items`
+
+Optional:
+
+* `created_at` (String)
+* `id` (String)
+* `name` (String)
+* `weight` (Number)
+
+<a id="nestedatt--origin"></a>
+### Nested Schema for `origin`
+
+Optional:
+
+* `city` (String)
+* `created_at` (String)
+* `id` (String)
+* `street` (String)
+

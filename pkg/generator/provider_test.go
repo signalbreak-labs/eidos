@@ -3,6 +3,7 @@ package generator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -44,7 +45,7 @@ func TestProviderFile_Render(t *testing.T) {
 		"`tfsdk:\"api_key\"`",
 		"Timeout",
 		"`tfsdk:\"timeout\"`",
-		"func New()",
+		"func New(version string) func() tfframeworkprovider.Provider",
 		"func (p *mycloudProvider) Metadata",
 		"func (p *mycloudProvider) Schema",
 		"func (p *mycloudProvider) Configure",
@@ -181,7 +182,7 @@ func TestProviderFile_ProviderSchemaInProcess(t *testing.T) {
 	}
 }
 
-// TestProviderFile_EmptyConfigSchemaCompiles is a regression test for H-8: a
+// TestProviderFile_EmptyConfigSchemaCompiles covers this case: a
 // provider with an empty config schema must still compile. The generated
 // provider.go previously imported the types package unconditionally even
 // though types.* is only referenced when config attributes or blocks exist,
@@ -230,7 +231,7 @@ func TestProviderFile_EmptyConfigSchemaCompiles(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build failed for provider with empty config schema (H-8 regression): %v\n%s", err, out)
+		t.Fatalf("go build failed for provider with empty config schema (regression): %v\n%s", err, out)
 	}
 }
 
@@ -278,6 +279,18 @@ func TestProviderFile_SchemaValidation(t *testing.T) {
 						},
 					},
 				},
+				{
+					Name:     "matrix",
+					Optional: true,
+					Schema: ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: ir.SchemaIR{
+						Collection: &ir.CollectionType{Kind: ir.List, ElementType: ir.SchemaIR{Type: ir.TypeString}},
+					}}},
+				},
+			},
+			Blocks: []ir.BlockIR{
+				{Name: "single", NestingMode: ir.NestingSingle},
+				{Name: "many", NestingMode: ir.NestingList},
+				{Name: "unique", NestingMode: ir.NestingSet},
 			},
 		},
 	}
@@ -459,40 +472,31 @@ func TestProviderFile_RejectsUnknownNestingMode(t *testing.T) {
 	}
 }
 
-// TestProviderFile_RecoversValidatorPanic locks in the M-56 fix: a hostile
-// provider config attribute that triggers a validator-builder panic (a
-// fractional exclusiveMinimum on an integer schema panics in validateIntBound)
-// must surface as a generation error, not crash the process. Before the recover
+// TestProviderFile_RecoversValidatorPanic checks that a hostile
+// provider config attribute that triggers a validator-builder panic (a pattern
+// that Go cannot compile) must surface as a generation error, not crash the process. Before the recover
 // wrapper, FilesForProviderIR could terminate the generator on such IR.
 //
-// N-31 tightens the classification: a panic wrapping
+// tightens the classification: a panic wrapping
 // schema.ErrInvalidValidatorConstraint is surfaced as an "invalid validator
-// constraint" (a spec problem, e.g. multipleOf: 2.5 on an integer or an
-// RE2-invalid patternProperties pattern) rather than a generic "renderer panic"
+// constraint" rather than a generic "renderer panic"
 // that is indistinguishable from a genuine generator bug, and errors.Is
 // matches the sentinel through the render boundary.
 func TestProviderFile_RecoversValidatorPanic(t *testing.T) {
-	frac := 0.5
-	patternProperties := map[string]*ir.SchemaIR{
-		"(": {Type: ir.TypeString}, // invalid RE2: unclosed group
-	}
 	hostile := []struct {
 		name string
 		attr ir.AttributeIR
 	}{
 		{
-			name: "fractional integer exclusiveMinimum",
+			name: "RE2-invalid pattern",
 			attr: ir.AttributeIR{
-				Name:     "count",
+				Name:     "name",
 				Optional: true,
-				Schema: ir.SchemaIR{
-					Type:             ir.TypeInt,
-					ExclusiveMinimum: &frac,
-				},
+				Schema:   ir.SchemaIR{Type: ir.TypeString, Pattern: "("},
 			},
 		},
 		{
-			name: "RE2-invalid patternProperties pattern",
+			name: "RE2-invalid pattern of map keys",
 			attr: ir.AttributeIR{
 				Name:     "labels",
 				Optional: true,
@@ -501,7 +505,7 @@ func TestProviderFile_RecoversValidatorPanic(t *testing.T) {
 						Kind:        ir.Map,
 						ElementType: ir.SchemaIR{Type: ir.TypeString},
 					},
-					PatternProperties: patternProperties,
+					PropertyNames: &ir.SchemaIR{Pattern: "("},
 				},
 			},
 		},
@@ -530,18 +534,18 @@ func TestProviderFile_RecoversValidatorPanic(t *testing.T) {
 				t.Fatalf("expected error NOT to be mislabeled as a renderer panic, got: %v", err)
 			}
 			if !errors.Is(err, schema.ErrInvalidValidatorConstraint) {
-				t.Fatalf("expected %v to wrap schema.ErrInvalidValidatorConstraint (N-31)", err)
+				t.Fatalf("expected %v to wrap schema.ErrInvalidValidatorConstraint", err)
 			}
 		})
 	}
 }
 
-// TestProviderFile_ValidatorImportRegistered is a regression test for M-8: the
+// TestProviderFile_ValidatorImportRegistered covers this case: the
 // provider file must register the schema/validator import exactly when a
 // provider config attribute or block emits a Validators field
-// (validator.Int64ExclusiveMinimumValidator etc.). Pre-fix, the import gate
+// (Int64MultipleOfValidator etc.). Pre-fix, the import gate
 // functions existed but were never called from generateProviderFile, so an
-// integral exclusiveMinimum on a config attribute rendered the validator
+// integral multipleOf on a config attribute rendered the validator
 // reference with no import and the generated provider did not compile.
 func TestProviderFile_ValidatorImportRegistered(t *testing.T) {
 	if testing.Short() {
@@ -549,7 +553,7 @@ func TestProviderFile_ValidatorImportRegistered(t *testing.T) {
 	}
 	skipIfNetworkRestricted(t)
 
-	exclMin := float64(1)
+	multipleOf := json.Number("2")
 	pir := ir.ProviderIR{
 		Name:        "mycloud",
 		TypeName:    "mycloud",
@@ -560,8 +564,8 @@ func TestProviderFile_ValidatorImportRegistered(t *testing.T) {
 					Name:     "count",
 					Optional: true,
 					Schema: ir.SchemaIR{
-						Type:             ir.TypeInt,
-						ExclusiveMinimum: &exclMin,
+						Type:       ir.TypeInt,
+						MultipleOf: &multipleOf,
 					},
 				},
 			},
@@ -579,11 +583,11 @@ func TestProviderFile_ValidatorImportRegistered(t *testing.T) {
 	got := buf.String()
 
 	if !strings.Contains(got, `"github.com/hashicorp/terraform-plugin-framework/schema/validator"`) {
-		t.Errorf("provider file with constrained config attribute must import schema/validator (M-8):\n%s", got)
+		t.Errorf("provider file with constrained config attribute must import schema/validator:\n%s", got)
 	}
 	// The validator package qualifier is used in the Validators slice type
 	// ([]validator.Int64), not on the constructor call itself.
-	if !strings.Contains(got, "[]validator.Int64{Int64ExclusiveMinimumValidator(1)}") {
+	if !strings.Contains(got, "[]validator.Int64{Int64MultipleOfValidator(2)}") {
 		t.Errorf("provider file with constrained config attribute must reference the validator package in a Validators field:\n%s", got)
 	}
 
@@ -608,11 +612,11 @@ func TestProviderFile_ValidatorImportRegistered(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build failed for provider with validator import (M-8 regression): %v\n%s", err, out)
+		t.Fatalf("go build failed for provider with validator import (regression): %v\n%s", err, out)
 	}
 }
 
-// TestProviderFile_DigitLeadingNamesCompile is a regression test for M-10:
+// TestProviderFile_DigitLeadingNamesCompile is a regression test:
 // digit-leading provider/resource/data source/function names must produce valid
 // Go identifiers. Pre-fix, PascalCase("2fa") == "2fa" was used un-sanitized for
 // struct names, so Name: "2fa" rendered "2faProvider"/"2faResource" and the
@@ -653,7 +657,7 @@ func TestProviderFile_DigitLeadingNamesCompile(t *testing.T) {
 		"X2faTokensDataSource",
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("generated provider missing sanitized struct name %q (M-10):\n%s", want, got)
+			t.Errorf("generated provider missing sanitized struct name %q:\n%s", want, got)
 		}
 	}
 	// Word-boundary match so the sanitized X2faProvider does not false-positive:
@@ -662,7 +666,7 @@ func TestProviderFile_DigitLeadingNamesCompile(t *testing.T) {
 	// appear anywhere in the file.
 	for _, bad := range []string{`\b2faProvider\b`, `\b2faTokenResource\b`, `\b2faTokensDataSource\b`} {
 		if regexp.MustCompile(bad).MatchString(got) {
-			t.Errorf("generated provider must not contain the invalid identifier %q (M-10):\n%s", bad, got)
+			t.Errorf("generated provider must not contain the invalid identifier %q:\n%s", bad, got)
 		}
 	}
 
@@ -688,7 +692,7 @@ func TestProviderFile_DigitLeadingNamesCompile(t *testing.T) {
 	cmd.Dir = tmp
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build failed for digit-leading provider/resource names (M-10 regression): %v\n%s", err, out)
+		t.Fatalf("go build failed for digit-leading provider/resource names (regression): %v\n%s", err, out)
 	}
 }
 
@@ -774,16 +778,34 @@ import (
 	"testing"
 
 	tfframeworkprovider "github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func TestProviderSchemaValidation(t *testing.T) {
-	p := New()
+	ctx := context.Background()
+	p := New("test")()
 	var resp tfframeworkprovider.SchemaResponse
-	p.Schema(context.Background(), tfframeworkprovider.SchemaRequest{}, &resp)
+	p.Schema(ctx, tfframeworkprovider.SchemaRequest{}, &resp)
 
-	diags := resp.Schema.ValidateImplementation(context.Background())
+	diags := resp.Schema.ValidateImplementation(ctx)
 	if diags.HasError() {
 		t.Fatalf("schema validation failed: %s", diags)
+	}
+
+	// Decoding the config fails when the model does not match the schema.
+	objectType := resp.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	values := make(map[string]tftypes.Value)
+	for name, typ := range objectType.AttributeTypes {
+		values[name] = tftypes.NewValue(typ, nil)
+	}
+	var configured tfframeworkprovider.ConfigureResponse
+	p.Configure(ctx, tfframeworkprovider.ConfigureRequest{Config: tfsdk.Config{
+		Schema: resp.Schema,
+		Raw:    tftypes.NewValue(objectType, values),
+	}}, &configured)
+	if configured.Diagnostics.HasError() {
+		t.Fatalf("configure failed: %s", configured.Diagnostics)
 	}
 }
 `

@@ -110,57 +110,78 @@ func TestPlanListResourceWiring(t *testing.T) {
 	})
 }
 
-// TestListIdentityKeys locks in the identity-key probing order: the wire name
-// leads (it is the item object's actual JSON key), then the sanitized attribute
-// name, then "id". The wire name leads because the Terraform attribute name
-// (e.g. "ship_symbol") need not match the item JSON key (e.g. "symbol").
-func TestListIdentityKeys(t *testing.T) {
-	t.Run("wire name leads", func(t *testing.T) {
-		keys := listIdentityKeys("ship_symbol", "symbol")
-		want := []string{"symbol", "ship_symbol", "id"}
-		if !equalStrings(keys, want) {
-			t.Errorf("listIdentityKeys(ship_symbol, symbol) = %v, want %v", keys, want)
-		}
-	})
-
-	t.Run("empty wire name falls back to attribute then id", func(t *testing.T) {
-		keys := listIdentityKeys("id", "")
-		want := []string{"id"}
-		if !equalStrings(keys, want) {
-			t.Errorf("listIdentityKeys(id, \"\") = %v, want %v", keys, want)
-		}
-	})
-
-	t.Run("duplicates dropped", func(t *testing.T) {
-		keys := listIdentityKeys("id", "id")
-		want := []string{"id"}
-		if !equalStrings(keys, want) {
-			t.Errorf("listIdentityKeys(id, id) = %v, want %v", keys, want)
-		}
-	})
-}
-
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
+// TestListedObjects_Identity checks where the identity of a listed object comes
+// from.
+func TestListedObjects_Identity(t *testing.T) {
+	str := ir.SchemaIR{Type: ir.TypeString}
+	parent := func(name string) ir.AttributeIR {
+		return ir.AttributeIR{Name: name, PathPlaceholder: name, Schema: str}
 	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+	for name, test := range map[string]struct {
+		path      string
+		arguments []ir.AttributeIR
+		identity  []ir.AttributeIR
+		paired    *ir.ResourceIR
+		want      []string
+	}{
+		"wire name first, ID last": {
+			"/ships", nil, []ir.AttributeIR{{Name: "ship_symbol", WireName: "symbol"}}, nil,
+			[]string{`properties: map[string][]string{"ship_symbol": {"symbol", "ship_symbol", "id"}}`},
+		},
+		"declared property": {
+			"/ships", nil, []ir.AttributeIR{{Name: "ship_name", WireName: "name"}}, nil,
+			[]string{`{"ship_name": {"name", "ship_name"}}`},
+		},
+		"without duplicates": {
+			"/ships", nil, []ir.AttributeIR{{Name: "id", WireName: "id"}}, nil,
+			[]string{`{"id": {"id"}}`},
+		},
+		"no guessing among several values": {
+			"/ships", nil, []ir.AttributeIR{{Name: "region"}, {Name: "name"}}, nil,
+			[]string{`{"region": {"region"}, "name": {"name"}}`},
+		},
+		"parents with other names in the collection path": {
+			"/orgs/{organization}/teams/{team}/ships",
+			[]ir.AttributeIR{{Name: "organization", Schema: str}, {Name: "team", Schema: str}},
+			[]ir.AttributeIR{parent("org_id"), parent("team_id"), {Name: "ship_id", WireName: "id"}}, nil,
+			[]string{
+				`configured: map[string]string{"org_id": "organization", "team_id": "team"}, config: &config`,
+				`{"ship_id": {"id", "ship_id"}}`,
+			},
+		},
+		"resource attribute": {
+			"/ships", nil, []ir.AttributeIR{{Name: "ship"}},
+			&ir.ResourceIR{Name: "ship", IDAttribute: "call_sign", Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+				{Name: "call_sign", WireName: "callSign", Schema: str},
+			}}, CRUDMapping: ir.CRUDMappingIR{Read: ir.OperationMappingIR{Method: "GET", PathTemplate: "/ships/{ship}"}}},
+			[]string{
+				`{"ship": {"callSign", "call_sign", "ship", "id"}}`,
+				`return &ShipResourceModel{}`,
+				`attributes: map[string]string{"ship": "call_sign"}`,
+			},
+		},
+	} {
+		lr := ir.ListResourceIR{
+			ResourceSchema: &ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{{Name: "name", Schema: str}}},
+			Name:           "ship", ConfigSchema: ir.ObjectSchemaIR{Attributes: test.arguments}, IdentitySchema: ir.ObjectSchemaIR{Attributes: test.identity},
+			ListMapping: ir.OperationMappingIR{Method: "GET", PathTemplate: test.path},
+		}
+		got := renderDocs(t, ListResourceFile(lr, test.paired, testClientImport))
+		for _, want := range test.want {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: missing %s in:\n%s", name, want, got)
+			}
 		}
 	}
-	return true
 }
 
 // TestWiredListResource_Render asserts the wired List body: the stream.Results
-// closure decodes the filter config, fetches pages via client.ListAllPages,
-// probes the identity value from each item, converts it via
-// tftypes.ValueFromJSON, populates the resource only under IncludeResource,
-// and carries no scaffold marker.
+// closure decodes the filter config, streams the items of the pages from
+// client.ListPages through listedObjects, and carries no scaffold marker.
 func TestWiredListResource_Render(t *testing.T) {
 	lr := wiredListResourceIR()
 
-	file := ListResourceFile(lr, testClientImport)
+	file := ListResourceFile(lr, nil, testClientImport)
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -174,25 +195,16 @@ func TestWiredListResource_Render(t *testing.T) {
 		// Config model and decode inside the iterator.
 		`PetsListResourceModel struct`,
 		`req.Config.Get(ctx, &config)`,
-		// Client guard through the pushError closure.
 		`l.client == nil`,
 		// Page fetching.
 		// Optional query parameters are gated on a non-null value so an unset
 		// parameter is omitted rather than sent as the empty string.
 		`if !config.Status.IsNull() {`,
 		`params.Set("status", config.Status.ValueString())`,
-		`client.ListAllPages(ctx, params, fetch, nil)`,
-		`l.client.Do(httpReq)`,
-		// Per-item identity probe and conversion.
-		`identity := map[string]json.RawMessage{}`,
-		`identity["id"] = idValue`,
-		`tftypes.ValueFromJSON(idJSON, req.ResourceIdentitySchema.Type().TerraformType(ctx))`,
-		`result.Identity.Raw = idVal`,
-		// Full resource only when requested, warning on decode failure.
-		`if req.IncludeResource {`,
-		`AddWarning(`,
-		`result.Resource.Raw = resVal`,
-		`if !push(result) {`,
+		`return l.client.NewRequest(ctx, http.MethodGet, reqPath, nil)`,
+		`return listedItems(l.client.ListPages(ctx, params, newRequest, client.Pagination{Style: client.PaginationStyleNone}), "")`,
+		`objects := listedObjects{properties: map[string][]string{"id": {"id"}}}`,
+		`objects.push(ctx, req, "Error listing mycloud_pet", l.listRemote(ctx, &config), push)`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated wired List body missing %q\n--- body ---\n%s", want, got)
@@ -204,13 +216,12 @@ func TestWiredListResource_Render(t *testing.T) {
 }
 
 // TestWiredListResource_Pagination asserts the offset pagination strategy is
-// threaded through the wired List body: the page parameter starts at 1 and the
-// next callback advances it.
+// threaded through the wired List body, with the configured page parameter.
 func TestWiredListResource_Pagination(t *testing.T) {
 	lr := wiredListResourceIR()
-	lr.PaginationStyle = ir.PaginationStyleOffset
+	lr.Pagination = &ir.PaginationIR{Style: ir.PaginationStyleOffset, PageParam: "pageNumber"}
 
-	file := ListResourceFile(lr, testClientImport)
+	file := ListResourceFile(lr, nil, testClientImport)
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -218,9 +229,7 @@ func TestWiredListResource_Pagination(t *testing.T) {
 	got := buf.String()
 
 	for _, want := range []string{
-		`params.Set("page", "1")`,
-		`client.ListAllPages(ctx, params, fetch, next)`,
-		`next := func(resp *http.Response, body []byte, p url.Values) bool {`,
+		`l.client.ListPages(ctx, params, newRequest, client.Pagination{Style: client.PaginationStyleOffset, PageParam: "pageNumber", PageStart: 1})`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated wired List body (offset pagination) missing %q\n--- body ---\n%s", want, got)
@@ -235,7 +244,7 @@ func TestWiredListResource_Scaffolded_Render(t *testing.T) {
 	lr := wiredListResourceIR()
 	lr.IdentitySchema = ir.ObjectSchemaIR{}
 
-	file := ListResourceFile(lr, testClientImport)
+	file := ListResourceFile(lr, nil, testClientImport)
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -261,7 +270,7 @@ func TestWiredListResource_Compiles(t *testing.T) {
 		Name:     "mycloud",
 		TypeName: "mycloud",
 		ClientIR: ir.ClientIR{
-			BaseURLTemplate: "https://api.mycloud.example.com/v1",
+			BaseURL: "https://api.mycloud.example.com/v1",
 		},
 		ConfigSchema: ir.ObjectSchemaIR{
 			Attributes: []ir.AttributeIR{
@@ -279,8 +288,12 @@ func TestWiredListResource_Compiles(t *testing.T) {
 		t.Fatalf("ProviderFileWithClient() error = %v", err)
 	}
 	files := append(BuildFiles(cfg), pf)
-	files = append(files, ListResourceFiles(pir.ListResources, clientImport)...)
+	files = append(files, ListResourceFiles(pir.ListResources, pir.Resources, clientImport)...)
 	files = append(files, ClientFiles(pir)...)
+	files = append(files, conversionFiles(&pir)...)
+	for _, helper := range usedHelperFiles(pir) {
+		files = append(files, helper.file())
+	}
 	h := Harness{OutputDir: tmp}
 	if err := h.Generate(files); err != nil {
 		t.Fatalf("Generate() error = %v", err)

@@ -20,12 +20,23 @@ coordinate disclosure once a fix is available.
 
 ## Scope
 
-This policy covers the `eidos` CLI and its generated output. Note that eidos
-**generates** Terraform provider code from OpenAPI specs — a spec is untrusted
-input. The parser and transformer are hardened against malformed or hostile
-specs (fail-loud diagnostics, no silent drops), and remote `--spec` URL fetching
-applies an SSRF guard, size/timeout caps, and scheme allowlisting. If you find a
-way to bypass those protections, please report it.
+This policy covers the `eidos` CLI, its HTTP API and MCP servers, and the
+generated output. Note that eidos **generates** Terraform provider code from
+OpenAPI specs — a spec is untrusted input:
+
+- Text of a spec must never become code in the generated provider.
+- Malformed or hostile specs must not crash eidos or make it use unlimited time
+  or memory. They are reported as diagnostics.
+- Fetching a spec from a URL applies an SSRF guard, size and time limits, and a
+  list of allowed schemes. Credentials are only sent to the origin they are for.
+- A local spec can only refer to files in its own directory tree, and specs from
+  URLs, API requests or inline MCP arguments cannot refer to files at all.
+- `eidos generate` only writes and deletes provider files below `--output`.
+
+If you find a way to bypass those protections, please report it. The HTTP API
+(`eidos api`) has no authentication or encryption and listens on the loopback
+address by default; exposing it to a network is not supported without a proxy
+that controls access.
 
 ## Supported versions
 

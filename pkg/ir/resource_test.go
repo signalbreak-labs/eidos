@@ -14,8 +14,6 @@ func TestResourceIRRoundTrip(t *testing.T) {
 		IDAttribute:        "id",
 		ImportIDFormat:     "{petId}",
 		Importable:         true,
-		SensitiveAttrs:     []string{"api_key"},
-		Tags:               []string{"pets"},
 		SourceOperation:    "createPet",
 		DeprecationMessage: "Use mycloud_pet_v2 instead.",
 		Schema: ObjectSchemaIR{
@@ -92,7 +90,6 @@ func TestCRUDMappingIRRoundTrip(t *testing.T) {
 		Read:   OperationMappingIR{Method: "GET", PathTemplate: "/pets/{id}"},
 		Update: &OperationMappingIR{Method: "PUT", PathTemplate: "/pets/{id}"},
 		Delete: OperationMappingIR{Method: "DELETE", PathTemplate: "/pets/{id}"},
-		Import: &OperationMappingIR{Method: "GET", PathTemplate: "/pets/{id}"},
 	})
 
 	assertJSONRoundTrip(t, CRUDMappingIR{

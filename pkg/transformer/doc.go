@@ -1,68 +1,41 @@
-// Package transformer maps normalized OpenAPI schemas to Terraform Plugin
-// Framework representations used by the Eidos provider generator.
+// Package transformer turns the parser's version-agnostic model of an OpenAPI
+// document into the parts of the ir.ProviderIR that the generator consumes.
 //
 // # Pipeline role
 //
-// The transformer is the second stage of the generation pipeline
-// (cmd/eidos → parser → transformer → ir → generator). It consumes the
-// parser's version-agnostic model, normalizes it (allOf flattening,
-// polymorphism, parameter/security/server composition, naming), infers
-// resources, data sources, list resources, actions, ephemeral resources, and
-// functions, maps OpenAPI types to Terraform Plugin Framework types, applies
-// generator.yaml overrides, and produces the ProviderIR consumed by the
-// generator.
+// pkg/pipeline runs the stages (parser → transformer → ir → generator) for
+// every entry point. This package is the mechanics of the second one: it
+// extracts operations, groups them into managed resources, converts schemas to
+// Terraform types (with allOf flattening and polymorphism), and applies
+// generator.yaml overrides to the constructs. pkg/pipeline decides what each
+// operation becomes and puts the ProviderIR together.
 //
-// # Live exported API (production callers)
+// # Entry points
 //
-// The production generation path (pkg/api/handler.go, pkg/generator) calls
-// these exported symbols:
+// These are the main functions that pkg/pipeline, pkg/generator and pkg/mcp
+// call:
 //
-//   - OperationsFromSpecWithDiagnostics — operation extraction from a spec.
-//   - InferResourceCRUD / InferListResources — CRUD and list-resource inference.
-//   - ManagedResourceSchema / DataSourceSchema / ListResourceConfigSchema —
-//     schema construction for inferred constructs.
-//   - ObjectSchemaFromSpec / ObjectSchemaFromOperation / ResultSchemaFromResponse
-//     / SchemaSpec — schema conversion helpers.
-//   - ApplyOverrides — applies generator.yaml overrides to the IR.
-//   - ApplyWriteOnlyAttributesWithDiagnostics — write-only attribute handling.
+//   - OperationsFromSpecWithOptions — operation extraction from a spec.
+//   - FilterSpecOperations / UnmatchedPatterns — include/exclude filtering.
+//   - InferResourceCRUDWithDiagnostics / PathShape / SplitCRUD — CRUD groups.
+//   - IsLifecycleSubpath / HasSecretOrExpiry / SingularName — signs that
+//     pkg/pipeline sorts the other operations into constructs by.
+//   - ManagedResourceSchemaWithDiagnostics / DataSourceSchema /
+//     ListResourceConfigSchema — schemas of inferred constructs.
+//   - PathBindings / SetPathBindings — attributes that fill path parameters.
+//   - ApplyOperationShapes — what each request and response of a resource has.
+//   - PlanConditionalRequests — ETag support of resources.
+//   - DetectPagination / ResolvePagination — paging of lists.
+//   - ObjectSchemaFromSpecWithDiagnostics /
+//     ObjectSchemaFromOperationWithDiagnostics /
+//     ResultSchemaFromResponseWithDiagnostics — schema conversion.
+//   - ApplyOverridesWithDiagnostics and the *OverrideMatches functions —
+//     generator.yaml overrides. DidYouMean suggests a name for one that
+//     matches nothing.
+//   - ApplyWriteOnlyAttributesWithDiagnostics / InferSensitiveAttributes —
+//     spec-driven passes over the finished IR.
 //   - MapSecuritySchemeToProviderConfig — security scheme → provider config.
 //   - ApplyDynamicUnion — discriminated-union rendering for the generator.
 //   - ToSnakeCase / NormalizeOperationID / SanitizeAttributeName — naming.
 //   - RequestBodyKind — request media-type selection for wired CRUD bodies.
-//   - FilterSpecOperations — include/exclude operation filtering.
-//   - IsLifecycleSubpath / IsCRUDCreatePath / IDComposite — classification
-//     helpers shared with the api package's operation classification.
-//
-// # Test-only exported API
-//
-// The following exported symbols have no non-test, non-transformer callers
-// today; only tests exercise them. They are preserved so the heuristics can be
-// switched on without re-deriving the API, but every bug in this surface is
-// latent until that wiring lands:
-//
-//   - OperationsFromSpec (the non-diagnostic variant)
-//   - InferActions / InferDataSources / InferEphemeralResources / InferFunctions
-//     — the api package classifies these constructs inline in addPathOperations,
-//     deliberately unified with the transformer's inference rules (see the
-//     comments in pkg/api/handler.go), so these entry points are not called
-//     directly.
-//   - FilterResources / ShouldInclude
-//   - NormalizeOneOf / NormalizeAnyOf
-//   - ToPascalCase
-//   - SelectStrategy / SplitResources
-//   - InferPlanModifiers / ApplyPlanModifiers
-//   - InferValidators / ApplyValidators
-//   - NormalizeOperationSecurity / NormalizeOperationServers
-//
-// validator_inference.go additionally duplicates the live
-// keywords_advanced.go validator pipeline with a divergent output format.
-// The generator renders validators from schema constraints via
-// int64ValidatorExprs/float64ValidatorExprs, NOT from attr.Validators or
-// TypeMapping.Validator, so the inferred validators are currently dead
-// metadata on the IR.
-//
-// Before relying on any of the test-only symbols for runtime behavior, confirm
-// the wiring has landed (grep for non-test, non-transformer callers). Deleting
-// or rewiring this surface is a product decision; it is intentionally retained
-// until that decision is made.
 package transformer

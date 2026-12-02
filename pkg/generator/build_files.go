@@ -1,29 +1,26 @@
 package generator
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"regexp"
-	"runtime"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"text/template"
 
+	"github.com/signalbreak-labs/eidos/pkg/config"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
 // DefaultGoVersion is the Go directive written to generated go.mod files when
-// BuildConfig.GoVersion is empty: the running Go toolchain's language version,
-// raised to MinimumGoVersion when the generator was built with an older Go, so
-// the directive is never below what the pinned dependency floors require.
-var DefaultGoVersion = maxGoVersion(defaultGoVersionFromRuntime()+".0", MinimumGoVersion)
-
-// MinimumGoVersion is the lowest go directive a generated go.mod carries. It
-// is the floor the pinned indirect dependencies need (golang.org/x/net
-// v0.62.0 declares go 1.26.0).
-const MinimumGoVersion = "1.26.0"
+// BuildConfig.GoVersion is empty. It is the lowest version that the pinned
+// indirect dependencies allow (golang.org/x/net v0.62.0 declares go 1.26.0). It
+// must not depend on the Go version eidos is built with: every build of an
+// eidos release has to generate the same files.
+const DefaultGoVersion = "1.26.0"
 
 // DefaultTerraformVersion is the minimum Terraform CLI version stated in a
 // generated README when BuildConfig.TerraformVersion is empty. Protocol 6.0
@@ -31,18 +28,6 @@ const MinimumGoVersion = "1.26.0"
 // (ephemeral resources, actions, list resources) raise the stated minimum via
 // BuildConfigFromIR.
 const DefaultTerraformVersion = "1.0"
-
-func defaultGoVersionFromRuntime() string {
-	ver := runtime.Version()
-	if !strings.HasPrefix(ver, "go") {
-		return "1.26"
-	}
-	parts := strings.Split(strings.TrimPrefix(ver, "go"), ".")
-	if len(parts) < 2 {
-		return "1.26"
-	}
-	return parts[0] + "." + parts[1]
-}
 
 // Pinned framework dependency versions emitted in generated provider go.mod
 // files. Pinning protects generated providers from unexpected upstream
@@ -64,7 +49,7 @@ const (
 	// release compatible with the framework version pinned above (it requires
 	// framework >= v1.16.1). It supplies the standard validators
 	// (stringvalidator.OneOf, int64validator.Between, …) emitted for
-	// spec-declared enum/range/length/pattern constraints (G39).
+	// spec-declared enum/range/length/pattern constraints.
 	TerraformPluginFrameworkValidatorsVersion = "v0.19.0"
 )
 
@@ -78,8 +63,8 @@ const (
 // module. A go_module.require entry in generator.yaml overrides a floor.
 var IndirectRequirementFloors = map[string]string{
 	"golang.org/x/net":       "v0.62.0",
-	"golang.org/x/sys":       "v0.44.0",
-	"golang.org/x/text":      "v0.41.0",
+	"golang.org/x/sys":       "v0.49.0", // required by golang.org/x/net
+	"golang.org/x/text":      "v0.43.0", // required by golang.org/x/net
 	"google.golang.org/grpc": "v1.83.2",
 }
 
@@ -117,6 +102,10 @@ type BuildConfig struct {
 
 	// Namespace is the Terraform Registry namespace, e.g. "mycloud".
 	Namespace string
+
+	// Metadata is the provider section of generator.yaml, if there is one. The
+	// README shows its display name, author, contact address and license.
+	Metadata config.ProviderConfig
 
 	// ModulePath is the generated provider's Go module path. If empty, it
 	// defaults to github.com/<Namespace>/terraform-provider-<ProviderName>.
@@ -166,7 +155,7 @@ type BuildConfig struct {
 func BuildFiles(cfg BuildConfig) []File {
 	return []File{
 		GoMod(cfg),
-		Readme(cfg),
+		Readme(cfg, ir.ProviderIR{}, true),
 		GNUmakefile(cfg),
 		Goreleaser(cfg),
 		ReleaseWorkflow(cfg),
@@ -272,10 +261,12 @@ type goModRequirement struct {
 }
 
 // requirements returns the go.mod require lines for the build, sorted by
-// module path: the pinned terraform-plugin-* modules (direct), then the
+// module path: the pinned terraform-plugin-* modules, then the
 // IndirectRequirementFloors, with Requires overriding either and adding new
-// indirect modules.
-func (cfg BuildConfig) requirements() (direct, indirect []goModRequirement) {
+// indirect modules. A pinned module is a direct requirement when one of the
+// imported packages is in it. Otherwise it is an indirect one if the framework
+// needs it, and left out if not.
+func (cfg BuildConfig) requirements(imported map[string]bool) (direct, indirect []goModRequirement) {
 	versions := cfg.versions()
 	directPins := map[string]string{
 		"github.com/hashicorp/terraform-plugin-framework":            versions.FrameworkVersion,
@@ -287,6 +278,15 @@ func (cfg BuildConfig) requirements() (direct, indirect []goModRequirement) {
 	indirectPins := make(map[string]string, len(IndirectRequirementFloors)+len(cfg.Requires))
 	for path, v := range IndirectRequirementFloors {
 		indirectPins[path] = v
+	}
+	for path, v := range directPins {
+		if importsModule(imported, path) {
+			continue
+		}
+		delete(directPins, path)
+		if frameworkModules[path] {
+			indirectPins[path] = v
+		}
 	}
 	for path, v := range cfg.Requires {
 		path, v = strings.TrimSpace(path), strings.TrimSpace(v)
@@ -310,41 +310,13 @@ func (cfg BuildConfig) requirements() (direct, indirect []goModRequirement) {
 	return collect(directPins, false), collect(indirectPins, true)
 }
 
-// maxGoVersion returns the higher of two go directive versions ("1.26",
-// "1.26.0"), comparing numerically component by component; a missing patch
-// component counts as lower than ".0" so "1.26" < "1.26.0", matching the go
-// command's ordering of language versions and releases.
-func maxGoVersion(a, b string) string {
-	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
-	for i := 0; i < len(pa) || i < len(pb); i++ {
-		if i >= len(pa) {
-			return b
-		}
-		if i >= len(pb) {
-			return a
-		}
-		na, errA := strconv.Atoi(pa[i])
-		nb, errB := strconv.Atoi(pb[i])
-		if errA != nil || errB != nil {
-			return b
-		}
-		if na != nb {
-			if na > nb {
-				return a
-			}
-			return b
-		}
-	}
-	return a
-}
-
 // Validate reports missing, whitespace-only, or malformed required fields.
 // Callers should validate BuildConfig before generating files to avoid
 // malformed output such as an invalid Go module path, goreleaser project name,
 // or Terraform registry source address. ProviderName and Namespace flow
 // unsanitized into `module <path>`, `project_name:`, and
 // `registry.terraform.io/<ns>/<name>`, so they must be safe path/identifier
-// segments: no whitespace, colons, or slashes (M-10).
+// segments: no whitespace, colons, or slashes.
 func (cfg BuildConfig) Validate() error {
 	var msgs []string
 	if cfg.providerName() == "" {
@@ -399,9 +371,14 @@ func isValidRegistrySegment(s string) bool {
 	return registrySegmentRe.MatchString(s)
 }
 
-// GoMod returns the generated go.mod file for the provider.
-func GoMod(cfg BuildConfig) File {
-	direct, indirect := cfg.requirements()
+// GoMod returns the generated go.mod file for a provider that uses all of the
+// pinned modules.
+func GoMod(cfg BuildConfig) File { return goModFile(cfg, nil) }
+
+// goModFile returns the generated go.mod file for a provider that imports the
+// given packages; nil stands for any package.
+func goModFile(cfg BuildConfig, imported map[string]bool) File {
+	direct, indirect := cfg.requirements(imported)
 	return Template("go.mod", goModTemplate, map[string]any{
 		"ModulePath": cfg.modulePath(),
 		"GoVersion":  cfg.goVersion(),
@@ -453,8 +430,8 @@ lint:
 	golangci-lint run
 
 # Run go generate only when a tools/ directory is present. Eidos does not emit
-# one, so on a fresh checkout this target is a no-op rather than a hard failure
-# (M-9); users who add a tools/ directory for code generation get the usual
+# one, so on a fresh checkout this target is a no-op rather than a hard failure;
+# users who add a tools/ directory for code generation get the usual
 # behavior.
 generate:
 	@if [ -d tools ]; then cd tools && go generate ./...; fi
@@ -462,9 +439,12 @@ generate:
 fmt:
 	gofmt -s -w -e .
 
+# Acceptance tests are skipped unless TF_ACC is set.
 test:
 	go test -v -cover -timeout=120s -parallel=10 ./...
 
+# Acceptance tests run the terraform on PATH and download one if there is none.
+# TF_ACC_TERRAFORM_PATH and TF_ACC_TERRAFORM_VERSION select another one.
 testacc:
 	TF_ACC=1 go test -v -cover -timeout 120m ./...
 
@@ -481,8 +461,8 @@ help:
 	@echo "  fmt        Format Go sources (gofmt -s)"
 	@echo "  lint       Run golangci-lint"
 	@echo "  generate   Run go generate (no-op without a tools/ dir)"
-	@echo "  test       Run unit tests"
-	@echo "  testacc    Run acceptance tests (requires TF_ACC=1)"
+	@echo "  test       Run unit tests (no acceptance tests unless TF_ACC is set)"
+	@echo "  testacc    Run all tests with TF_ACC=1 (needs Terraform, downloads it if missing)"
 	@echo "  all        fmt, lint, install, and generate in one pass"
 
 .PHONY: default all help build install fmt lint generate test testacc
@@ -548,45 +528,41 @@ builds:
         goarch: arm64
 
 # The Terraform Registry installs providers only from zip archives; a tar.gz
-# package fails terraform init with "zip: not a valid zip file". Embed the
-# generated terraform-registry-manifest.json in every archive so terraform and
-# the registry can learn the provider's supported protocol versions without
-# launching the binary.
+# package fails terraform init with "zip: not a valid zip file".
 archives:
   - formats:
       - zip
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    files:
-      - src: terraform-registry-manifest.json
-        dst: terraform-registry-manifest.json
 
+# The Registry reads the provider's protocol versions from a release asset with
+# this name, which must be in the checksums file too. Without it, it assumes
+# protocol 5, which this provider does not support.
 checksum:
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
   name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
   algorithm: sha256
 [[ if .SignRelease ]]
 signs:
   - artifacts: checksum
+    # The passphrase comes from gpg-agent, which the release workflow gives it
+    # when it imports the key. As an argument, every process could read it.
     args:
       - --batch
-      # Headless GPG in CI has no agent/pinentry: --pinentry-mode loopback with
-      # the passphrase passed via GPG_PASSPHRASE is what makes --detach-sign
-      # succeed on GitHub Actions runners.
-      - --pinentry-mode
-      - loopback
-      - --passphrase
-      - "{{ .Env.GPG_PASSPHRASE }}"
       - --local-user
       - "{{ .Env.GPG_FINGERPRINT }}"
       - --output
       - "${signature}"
       - --detach-sign
       - "${artifact}"
-    env:
-      - GPG_TTY=/dev/null
 [[- end ]]
 
 release:
   draft: false
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
 
 changelog:
   use: github
@@ -605,11 +581,69 @@ func ReleaseWorkflow(cfg BuildConfig) File {
 	return releaseTemplateFile(".github/workflows/release.yml", releaseWorkflowYAML, cfg)
 }
 
-// Default image for the generated dynamic-release workflow when the generator
-// config does not override it.
+// eidosImage is the repository of the eidos CI images. Every release of eidos
+// publishes one tagged with its version, such as v1.2.3.
+const eidosImage = "ghcr.io/signalbreak-labs/eidos"
+
+// releaseVersion matches the version of a released eidos, with or without the v.
+var releaseVersion = regexp.MustCompile(`^v?(\d+\.\d+\.\d+)$`)
+
+// EidosVersion is the version of the running eidos. The command sets it when it
+// starts; it is empty when the generator is used as a library.
+var EidosVersion string
+
+// defaultDynamicReleaseImage returns the image in which the generated
+// dynamic-release workflow regenerates the provider by default. It is the one of
+// the given eidos version, so that the workflow runs the eidos that generated it
+// and repeating it gives the same provider. Development versions have no image
+// of their own; they get the latest one.
+func defaultDynamicReleaseImage(version string) string {
+	if m := releaseVersion.FindStringSubmatch(version); m != nil {
+		return eidosImage + ":v" + m[1]
+	}
+	return eidosImage + ":latest"
+}
+
+// The actions and the GoReleaser version that generated workflows use are the
+// ones that eidos's own workflows use. Actions are pinned to a commit because
+// they run with a token that can change the repository and publish releases.
+// No action ever gets the GPG key: importGPGKeyStep imports it.
 const (
-	defaultDynamicReleaseImage = "ghcr.io/signalbreak-labs/eidos:latest"
+	checkoutAction    = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7"
+	setupGoAction     = "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7"
+	goreleaserAction  = "goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7"
+	goreleaserVersion = "v2.17.0"
 )
+
+// importGPGKeyStep is the workflow step that imports the signing key and gives
+// gpg-agent its passphrase, so that GoReleaser can sign without it. The key can
+// be armored or base64-encoded.
+const importGPGKeyStep = `      - name: Import GPG key
+        id: import_gpg
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          home="$(gpgconf --list-dirs homedir)"
+          mkdir -p -m 700 "$home"
+          echo allow-preset-passphrase >> "$home/gpg-agent.conf"
+          gpgconf --kill gpg-agent
+          case "$GPG_PRIVATE_KEY" in
+            -----BEGIN*) printf '%s\n' "$GPG_PRIVATE_KEY" ;;
+            *) printf '%s' "$GPG_PRIVATE_KEY" | base64 --decode ;;
+          esac | gpg --batch --import
+          fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" && !n++ { print $10 }')"
+          if [ -n "$GPG_PASSPHRASE" ]; then
+            gpg --batch --with-colons --with-keygrip --list-secret-keys "$fingerprint" |
+              awk -F: '$1 == "grp" { print $10 }' |
+              while read -r keygrip; do
+                printf '%s' "$GPG_PASSPHRASE" |
+                  "$(gpgconf --list-dirs libexecdir)/gpg-preset-passphrase" --preset "$keygrip"
+              done
+          fi
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"`
 
 // DynamicReleaseWorkflow returns the generated
 // .github/workflows/regenerate-and-release.yml file: a manually-dispatched
@@ -622,7 +656,7 @@ const (
 // signed, mirroring release.yml.
 func DynamicReleaseWorkflow(image, specPath string, signRelease bool) File {
 	if strings.TrimSpace(image) == "" {
-		image = defaultDynamicReleaseImage
+		image = defaultDynamicReleaseImage(EidosVersion)
 	}
 	// An empty SpecPath means "regenerate the spec referenced by the
 	// generator.yaml passed via --config"; the workflow only appends an explicit
@@ -631,7 +665,7 @@ func DynamicReleaseWorkflow(image, specPath string, signRelease bool) File {
 		".github/workflows/regenerate-and-release.yml",
 		dynamicReleaseWorkflowYAML,
 		map[string]any{
-			"Image":       image,
+			"Image":       strings.TrimSpace(image),
 			"SpecPath":    strings.TrimSpace(specPath),
 			"SignRelease": signRelease,
 		})
@@ -682,7 +716,7 @@ jobs:
     name: Generate provider and push tag
     runs-on: ubuntu-latest
     container:
-      image: [[ .Image ]]
+      image: [[ yaml .Image ]]
     outputs:
       version: ${{ steps.tag.outputs.version }}
     steps:
@@ -692,7 +726,7 @@ jobs:
           apt-get install -y git
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: [[ checkout ]]
         with:
           fetch-depth: 0
 
@@ -706,8 +740,13 @@ jobs:
         # all overrides from generator.yaml; --force overwrites previously
         # generated files in the working tree. An explicit --spec is appended
         # only when generation.dynamic_release.spec_path overrides the config.
-        run: eidos generate --config generator.yaml --skip-build --output . --force[[ if .SpecPath ]] --spec [[ .SpecPath ]][[ end ]]
+[[- if .SpecPath ]]
+        env:
+          SPEC_PATH: [[ yaml .SpecPath ]]
+[[- end ]]
+        run: eidos generate --config generator.yaml --skip-build --output . --force[[ if .SpecPath ]] --spec "$SPEC_PATH"[[ end ]]
 
+      # Acceptance tests need Terraform and are skipped: TF_ACC is not set.
       - name: Build and test
         run: |
           go mod tidy
@@ -722,8 +761,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # .gitignore ignores generated provider files on the default branch,
-          # so force-add them to the release tag commit.
-          git add -f go.mod go.sum main.go internal/ docs/ examples/ README.md .eidos-generated.json
+          # so force-add them to the release tag commit. generator.yaml decides
+          # which of them there are.
+          for path in go.mod go.sum main.go internal docs examples tests README.md .eidos-generated.json; do
+            if [ -e "$path" ]; then
+              git add -f "$path"
+            fi
+          done
           git commit -m "chore: regenerate provider from spec for ${VERSION}"
           git tag "${VERSION}"
           git push origin "${VERSION}"
@@ -735,39 +779,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: [[ checkout ]]
         with:
           fetch-depth: 0
           ref: ${{ needs.generate-and-tag.outputs.version }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: [[ setupGo ]]
         with:
           go-version-file: 'go.mod'
-[[ if .SignRelease ]]
-      - name: Import GPG key
-        id: import_gpg
-        uses: crazy-max/ghaction-import-gpg@v6
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+[[- if .SignRelease ]]
+
+[[ importGPGKey ]]
 [[- end ]]
+
       - name: Release
-        uses: goreleaser/goreleaser-action@v6
+        uses: [[ goreleaser ]]
         with:
-          version: latest
+          version: [[ goreleaserVersion ]]
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}[[ if .SignRelease ]]
-          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}[[- end ]]
+          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}[[- end ]]
 `
 
 const releaseWorkflowYAML = `# Generated release workflow for terraform-provider-[[ .ProviderName ]].
-# Configure GPG_PRIVATE_KEY and GPG_PASSPHRASE repository secrets before cutting
-# a signed release. To disable signed checksums, set SignRelease to false when
-# generating this workflow and also remove (or comment out) the signs: block in
-# .goreleaser.yml.
+[[- if .SignRelease ]]
+# Set the GPG_PRIVATE_KEY and GPG_PASSPHRASE repository secrets before releasing.
+# To release without signed checksums, set sign_release to false in
+# generator.yaml and generate this file and .goreleaser.yml again.
+[[- else ]]
+# Checksums are not signed. The Terraform Registry requires signatures: to add
+# them, remove sign_release: false from generator.yaml and generate this file and
+# .goreleaser.yml again.
+[[- end ]]
 
 name: Release
 
@@ -785,40 +830,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: [[ checkout ]]
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: [[ setupGo ]]
         with:
           go-version-file: go.mod
           cache: true
-[[ if .SignRelease ]]
-      - name: Import GPG key
-        id: import_gpg
-        uses: crazy-max/ghaction-import-gpg@v6
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+[[- if .SignRelease ]]
+
+[[ importGPGKey ]]
 [[- end ]]
+
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: [[ goreleaser ]]
         with:
-          version: "~> v2"
+          version: [[ goreleaserVersion ]]
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}[[ if .SignRelease ]]
-          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}[[- end ]]
+          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}[[- end ]]
 `
 
 // BuildConfigFromIR derives a BuildConfig from a ProviderIR. It uses the
 // provider name as both the provider type and the registry namespace, leaves
 // the module path at the default derived value, and raises the minimum
 // Terraform CLI version to the highest version the provider's constructs
-// require: actions and list resources need Terraform 1.14+ (`action` blocks
-// and `terraform query`), ephemeral resources 1.10+.
+// require: actions and usable list resources need Terraform 1.14+ (`action` blocks
+// and `terraform query`), write-only arguments 1.11+, ephemeral resources
+// 1.10+, functions 1.8+.
 func BuildConfigFromIR(provider *ir.ProviderIR) BuildConfig {
 	name := "generated"
 	if provider != nil && strings.TrimSpace(provider.Name) != "" {
@@ -836,17 +878,24 @@ func BuildConfigFromIR(provider *ir.ProviderIR) BuildConfig {
 }
 
 // minTerraformVersionForIR returns the minimum Terraform CLI version the
-// provider's construct mix requires: 1.14 for actions or list resources,
-// 1.10 for ephemeral resources, otherwise the DefaultTerraformVersion floor.
+// provider's construct mix requires: 1.14 for actions or usable list resources,
+// 1.11 for write-only arguments, 1.10 for ephemeral resources, 1.8 for
+// functions, otherwise the DefaultTerraformVersion floor.
 func minTerraformVersionForIR(provider *ir.ProviderIR) string {
 	if provider == nil {
 		return DefaultTerraformVersion
 	}
-	if len(provider.Actions) > 0 || len(provider.ListResources) > 0 {
+	if len(provider.Actions) > 0 || len(usableListResources(provider)) > 0 {
 		return "1.14"
+	}
+	if slices.ContainsFunc(provider.Resources, func(r ir.ResourceIR) bool { return hasWriteOnly(r.Schema.Attributes) }) {
+		return "1.11"
 	}
 	if len(provider.EphemeralResources) > 0 {
 		return "1.10"
+	}
+	if len(provider.Functions) > 0 {
+		return "1.8"
 	}
 	return DefaultTerraformVersion
 }
@@ -854,7 +903,18 @@ func minTerraformVersionForIR(provider *ir.ProviderIR) string {
 // FilesForProviderIR assembles the complete set of generated files for a
 // provider according to the supplied collection options. It is the single source
 // of truth for the file list produced by both record mode and write mode.
-func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOptions) ([]File, error) {
+func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOptions) (files []File, err error) {
+	// Some content is generated here already, outside of renderFileSafely, so a
+	// panic on an unexpected IR has to become an error here as well.
+	defer func() {
+		if rec := recover(); rec != nil {
+			files, err = nil, recoverRenderPanic(rec)
+		}
+	}()
+	return filesForProviderIR(provider, cfg, opts)
+}
+
+func filesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOptions) ([]File, error) {
 	if provider == nil {
 		return nil, errors.New("FilesForProviderIR: provider is nil")
 	}
@@ -893,7 +953,7 @@ func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOp
 	// skipping the always-on core files so write mode emits the same files
 	// record mode lists. An opted-in dynamic release workflow is still emitted
 	// so --only-build --dynamic-release produces the regenerate-and-release
-	// workflow alongside the static scaffolding (M-78).
+	// workflow alongside the static scaffolding.
 	if opts.OnlyBuild {
 		files := releaseFiles(cfg)
 		if opts.IncludeDynamicRelease {
@@ -905,6 +965,8 @@ func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOp
 		return files, nil
 	}
 
+	declared := provider
+	provider = withUsableLists(provider)
 	files := make([]File, 0)
 	// Core root files (go module, README, entrypoint) are always emitted; they
 	// are part of any compilable provider. The build/CI/release scaffolding
@@ -912,7 +974,7 @@ func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOp
 	// gated by IncludeBuild so a full run can omit it (--skip-build).
 	// BuildFiles(cfg) returns the full set and is kept for test callers that
 	// assemble a buildable provider directly.
-	files = append(files, GoMod(cfg), Readme(cfg), MainGoFile(cfg))
+	files = append(files, GoMod(cfg), Readme(cfg, *provider, opts.IncludeBuild), MainGoFile(cfg))
 	if opts.IncludeBuild {
 		files = append(files, releaseFiles(cfg)...)
 	}
@@ -927,20 +989,18 @@ func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOp
 	files = append(files, DataSourceFiles(provider.DataSources, cfg.modulePath()+"/internal/client")...)
 	files = append(files, ActionFiles(provider.Actions, cfg.modulePath()+"/internal/client")...)
 	files = append(files, EphemeralFiles(provider.EphemeralResources, cfg.modulePath()+"/internal/client")...)
-	files = append(files, ListResourceFiles(provider.ListResources, cfg.modulePath()+"/internal/client")...)
+	files = append(files, ListResourceFiles(provider.ListResources, provider.Resources, cfg.modulePath()+"/internal/client")...)
 	files = append(files, FunctionFiles(provider.Functions)...)
 	files = append(files, ClientFiles(*provider)...)
 
-	if AnyResourceWired(provider.Resources) || AnyDataSourceWired(provider.DataSources) || AnyEphemeralWired(provider.EphemeralResources) || AnyActionSendsBody(provider.Actions) {
-		// JSON conversion helpers used by resource CRUD bodies, data source
-		// Read bodies, ephemeral resource Open bodies, and body-bearing action
-		// Invoke bodies wired to the generated API client.
-		files = append(files, JSONConvertFile(provider))
-	}
+	files = append(files, conversionFiles(provider)...)
 	if AnyResourceTracksETag(provider.Resources) {
 		// Private-state ETag helpers for resources using If-Match
 		// optimistic concurrency.
 		files = append(files, ETagHelpersFile())
+	}
+	for _, helper := range usedHelperFiles(*provider) {
+		files = append(files, helper.file())
 	}
 	files = append(files, ValidatorsFile(*provider))
 
@@ -957,7 +1017,9 @@ func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOp
 		files = append(files, TerraformTestFiles(*provider, cfg)...)
 	}
 	if opts.IncludeConfig {
-		files = append(files, ConfigFileWithBase(*provider, opts.BaseConfig))
+		// The config also has the list resources that are not generated: without
+		// them, its overrides would turn those operations into data sources only.
+		files = append(files, ConfigFileWithBase(*declared, opts.BaseConfig))
 	}
 	if opts.IncludeDynamicRelease {
 		// The dynamic workflow keeps the default branch free of generated
@@ -966,7 +1028,7 @@ func FilesForProviderIR(provider *ir.ProviderIR, cfg BuildConfig, opts CollectOp
 		files = append(files, ProviderGitignore(), DynamicReleaseWorkflow(opts.DynamicReleaseImage, opts.DynamicReleaseSpecPath, cfg.SignRelease))
 	}
 
-	return files, nil
+	return withImportedModules(cfg, files), nil
 }
 
 // staticFile returns a File that writes a fixed string to the output directory
@@ -986,6 +1048,23 @@ func staticFile(path, content string) File {
 	}
 }
 
+// releaseTemplateFuncs are the functions available in release templates.
+var releaseTemplateFuncs = template.FuncMap{
+	"yaml":              yamlString,
+	"checkout":          func() string { return checkoutAction },
+	"setupGo":           func() string { return setupGoAction },
+	"goreleaser":        func() string { return goreleaserAction },
+	"goreleaserVersion": func() string { return goreleaserVersion },
+	"importGPGKey":      func() string { return importGPGKeyStep },
+}
+
+// yamlString returns s as a YAML string in a single line.
+func yamlString(s string) (string, error) {
+	// JSON strings are valid YAML.
+	quoted, err := json.Marshal(s)
+	return string(quoted), err
+}
+
 // releaseTemplateFile returns a File rendered with Go's text/template package
 // using [[ ... ]] delimiters. The alternate delimiters let the generated
 // .goreleaser.yml and release workflow retain GoReleaser's own {{ ... }}
@@ -995,11 +1074,30 @@ func releaseTemplateFile(path, text string, data any) File {
 	return File{
 		Path: path,
 		Render: func(w io.Writer) error {
-			tmpl, err := template.New(path).Delims("[[", "]]").Parse(text)
+			tmpl, err := template.New(path).Delims("[[", "]]").Funcs(releaseTemplateFuncs).Parse(text)
 			if err != nil {
 				return fmt.Errorf("failed to parse %s template: %w", path, err)
 			}
 			return tmpl.Execute(w, data)
 		},
 	}
+}
+
+// conversionFiles returns the helpers with which wired bodies convert between
+// JSON and the generated models: the conversions that resource CRUD bodies,
+// data source Read bodies, ephemeral resource Open bodies, and body-bearing
+// action Invoke bodies share, and the state handling of wired resources.
+func conversionFiles(provider *ir.ProviderIR) []File {
+	var files []File
+	wired := AnyResourceWired(provider.Resources)
+	if usesJSONConvert(*provider) {
+		files = append(files, JSONConvertFiles(provider)...)
+	}
+	if wired {
+		files = append(files, JSONStateFile(), FieldRulesFile(provider.Resources))
+	}
+	if AnyResourceUploadsFile(provider.Resources) {
+		files = append(files, UploadFile())
+	}
+	return files
 }

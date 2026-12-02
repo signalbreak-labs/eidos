@@ -13,7 +13,6 @@ Trimmed MyCloud API reference spec for golden file regression tests. The compute
 
 ```terraform
 provider "mycloud" {
-  endpoint     = "example"
   bearer_token = "example"
 }
 ```
@@ -25,7 +24,7 @@ provider "mycloud" {
 The following arguments are supported:
 
 * `endpoint` (String, optional) - Overrides the default API base URL derived from the OpenAPI servers. Useful for directing the provider at a test or mock server.
-* `bearer_token` (String, optional) - Bearer token used for HTTP bearer authentication.
+* `bearer_token` (String, optional, sensitive) - Bearer token used for HTTP bearer authentication.
 * `log_file` (String, optional) - Path to a file that receives HTTP request/response trace logs. When unset, trace logging is disabled.
 * `log_capture_request_headers` (Boolean, optional) - Capture request headers in the trace log. Sensitive headers are redacted.
 * `log_capture_request_body` (Boolean, optional) - Capture request bodies in the trace log. Disabled by default to avoid writing sensitive payloads to disk.

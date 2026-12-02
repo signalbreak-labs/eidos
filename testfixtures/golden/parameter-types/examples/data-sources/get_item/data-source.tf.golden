@@ -1,0 +1,6 @@
+data "parameter-types-api_get_item" "example" {
+  include_deleted = true
+  item_id         = "example"
+  session         = "example"
+  x_request_id    = "example"
+}

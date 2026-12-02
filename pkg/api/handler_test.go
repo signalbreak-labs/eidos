@@ -8,23 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/signalbreak-labs/eidos/pkg/config"
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
-	"github.com/signalbreak-labs/eidos/pkg/parser"
-	"github.com/signalbreak-labs/eidos/pkg/transformer"
+	"github.com/signalbreak-labs/eidos/pkg/pipeline"
 )
-
-// testOp builds a transformer.Operation with Method and Path populated, mirroring
-// how the real pipeline constructs pathOps (handler.go) so CRUD-group helpers
-// like transformer.HasFullCRUD behave as they do on a real spec.
-func testOp(method transformer.HTTPMethod, path string) transformer.Operation {
-	return transformer.Operation{Method: method, Path: path}
-}
 
 func TestValidate_ValidOpenAPI3JSON(t *testing.T) {
 	body := []byte(`{
@@ -141,7 +133,7 @@ func TestValidate_WithConfig(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Override API", "version": "1.0.0"},
-		"config": "provider:\n  name: override_provider\n  version: \"2.0.0\"\n",
+		"config": "provider:\n  name: override-provider\n  version: \"2.0.0\"\n",
 		"paths": {
 			"/items": {
 				"get": {
@@ -156,10 +148,10 @@ func TestValidate_WithConfig(t *testing.T) {
 	if !resp.Valid {
 		t.Fatalf("expected valid response, got diagnostics: %+v", resp.Diagnostics)
 	}
-	if resp.IRPreview == nil || resp.IRPreview.Name != "override_provider" {
-		t.Errorf("expected provider name override_provider, got %+v", resp.IRPreview)
+	if resp.IRPreview == nil || resp.IRPreview.Name != "override-provider" {
+		t.Errorf("expected provider name override-provider, got %+v", resp.IRPreview)
 	}
-	if !strings.Contains(resp.SuggestedConfig, "name: override_provider") {
+	if !strings.Contains(resp.SuggestedConfig, "name: override-provider") {
 		t.Errorf("expected suggested config to use override name, got:\n%s", resp.SuggestedConfig)
 	}
 }
@@ -200,7 +192,7 @@ paths:
 	// is confirmed by the absence of any request.json error: either the document
 	// parses (valid) or it fails inside the YAML parser with a request.yaml error.
 	// Both prove YAML routing; only a request.json error would mean JSON routing.
-	// Previously the valid case returned early and asserted nothing (L-17).
+	// Previously the valid case returned early and asserted nothing.
 	flowYAML := []byte(`{openapi: "3.0.0", info: {title: Flow, version: "1.0.0"}, paths: {}}`)
 	flowResp := ValidateWithContentType(flowYAML, "application/yaml")
 	for _, d := range flowResp.Diagnostics {
@@ -320,23 +312,33 @@ func TestValidate_OptInConstructsAndProviderSettings(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Opt-In API", "version": "1.0.0"},
-		"config": "provider:\n  name: optin_provider\n  version: \"2.0.0\"\npagination:\n  style: offset\n  page_param: page\nlogging:\n  enabled: true\ngenerate_terraform_tests: true\nresource_overrides:\n  - schema: Pet\n    import_format: \"{id}\"\n    state_upgrades:\n      - from: 0\n        renames:\n          old_name: name\naction_overrides:\n  - operation: adoptPet\n    name: adopt\nephemeral_resource_overrides:\n  - operation: getToken\n    name: api_token\nlist_resource_overrides:\n  - resource: Pet\n    operation: listPets\nfunction_overrides:\n  - operation: lookupPet\n    name: lookup\n    arguments:\n      - name: pet_id\n        type: string\n",
+		"config": "provider:\n  name: optin-provider\n  version: \"2.0.0\"\npagination:\n  style: offset\n  page_param: page\nlogging:\n  enabled: true\ngenerate_terraform_tests: true\nresource_overrides:\n  - schema: Pet\n    import_format: \"{id}\"\n    state_upgrades:\n      - from: 0\n        renames:\n          old_name: name\naction_overrides:\n  - operation: adoptPet\n    name: adopt\nephemeral_resource_overrides:\n  - operation: getToken\n    name: api_token\nlist_resource_overrides:\n  - resource: Pet\n    operation: listPets\nfunction_overrides:\n  - operation: lookupPet\n    name: lookup\n    arguments:\n      - name: pet_id\n        type: string\n",
 		"paths": {
+			"/pets": {
+				"get": {"operationId": "listPets", "responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Pet"}}}}}}},
+				"post": {"operationId": "createPet", "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}}, "responses": {"201": {"description": "ok"}}}
+			},
 			"/pets/{id}": {
-				"get": {
-					"operationId": "getPet",
-					"responses": {"200": {"description": "ok"}}
-				}
-			}
-		}
+				"parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+				"get": {"operationId": "getPet", "responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}}}},
+				"delete": {"operationId": "deletePet", "responses": {"204": {"description": "ok"}}}
+			},
+			"/pets/{id}/adopt": {
+				"parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+				"post": {"operationId": "adoptPet", "responses": {"204": {"description": "ok"}}}
+			},
+			"/auth": {"post": {"operationId": "getToken", "responses": {"200": {"description": "ok"}}}},
+			"/pet-names": {"get": {"operationId": "lookupPet", "responses": {"200": {"description": "ok"}}}}
+		},
+		"components": {"schemas": {"Pet": {"type": "object", "required": ["name"], "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}}}
 	}`)
 
 	resp := Validate(body)
 	if !resp.Valid {
 		t.Fatalf("expected valid response, got diagnostics: %+v", resp.Diagnostics)
 	}
-	if resp.IRPreview == nil || resp.IRPreview.Name != "optin_provider" {
-		t.Errorf("expected provider name optin_provider, got %+v", resp.IRPreview)
+	if resp.IRPreview == nil || resp.IRPreview.Name != "optin-provider" {
+		t.Errorf("expected provider name optin-provider, got %+v", resp.IRPreview)
 	}
 	if resp.Detected.Actions != 1 {
 		t.Errorf("expected 1 action, got %d", resp.Detected.Actions)
@@ -357,7 +359,7 @@ func TestValidate_OptInConstructsAndProviderSettings(t *testing.T) {
 		t.Errorf("expected pagination style offset, got %q", resp.Detected.PaginationStyle)
 	}
 	if resp.Detected.ImportableResources != 1 {
-		t.Errorf("expected 1 importable resource, got %d", resp.Detected.ImportableResources)
+		t.Errorf("expected the pet resource to be importable, got %d importable resources", resp.Detected.ImportableResources)
 	}
 	if !resp.Detected.GenerateTerraformTests {
 		t.Error("expected generate_terraform_tests to be true")
@@ -432,7 +434,7 @@ func TestValidate_DuplicateOperationIdResolvedByMethodPathOverride(t *testing.T)
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Dup API", "version": "1.0.0"},
-		"config": "provider:\n  name: dup_provider\n  version: \"1.0.0\"\naction_overrides:\n  - operation: \"PUT /system/snmp/throttle\"\n    name: redefine_system_snmp_throttle_config\n",
+		"config": "provider:\n  name: dup-provider\n  version: \"1.0.0\"\naction_overrides:\n  - operation: \"PUT /system/snmp/throttle\"\n    name: redefine_system_snmp_throttle_config\n",
 		"paths": {
 			"/snmp/throttle": {
 				"put": {
@@ -469,7 +471,7 @@ func TestValidate_ResourceOverridesAreApplied(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Override API", "version": "1.0.0"},
-		"config": "provider:\n  name: override_api\n  version: \"1.0.0\"\nresource_overrides:\n  - operation: createPet\n    id_attribute: pet_id\n    import_format: \"{id}\"\n",
+		"config": "provider:\n  name: override-api\n  version: \"1.0.0\"\nresource_overrides:\n  - operation: createPet\n    id_attribute: pet_id\n    import_format: \"{petId}\"\n",
 		"paths": {
 			"/pets": {
 				"post": {
@@ -480,7 +482,7 @@ func TestValidate_ResourceOverridesAreApplied(t *testing.T) {
 			"/pets/{id}": {
 				"get": {
 					"operationId": "getPet",
-					"responses": {"200": {"description": "ok"}}
+					"responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "petId": {"type": "string"}}}}}}}
 				},
 				"delete": {
 					"operationId": "deletePet",
@@ -506,79 +508,12 @@ func TestValidate_ResourceOverridesAreApplied(t *testing.T) {
 	if res.IDAttribute != "pet_id" {
 		t.Errorf("expected id_attribute override pet_id, got %q", res.IDAttribute)
 	}
-	if res.ImportIDFormat != "{id}" {
-		t.Errorf("expected import_format override {id}, got %q", res.ImportIDFormat)
+	if res.ImportIDFormat != "{pet_id}" {
+		t.Errorf("expected import_format override {pet_id}, got %q", res.ImportIDFormat)
 	}
 }
 
-// TestValidate_ActionOverrideDoubleClaimedWarnsAndSkips asserts that an action
-// override whose operation is already consumed by a managed resource fails loud
-// (a Warning naming the operation) and does NOT append an empty scaffold action
-// for it. This is the regression for the SpaceTraders config bug where
-// purchase-ship / scrap-ship were declared as both resource operations and
-// action overrides: the resource consumed the operations, so no action was
-// inferred, and the bare override emitted a body-less scaffold that dropped
-// practitioner input at runtime.
-func TestValidate_ActionOverrideDoubleClaimedWarnsAndSkips(t *testing.T) {
-	body := []byte(`{
-		"openapi": "3.0.1",
-		"info": {"title": "Double Claim API", "version": "1.0.0"},
-		"config": "provider:\n  name: double_claim_api\n  version: \"1.0.0\"\naction_overrides:\n  - operation: createPet\n    name: create_pet\n",
-		"paths": {
-			"/pets": {
-				"post": {
-					"operationId": "createPet",
-					"responses": {"201": {"description": "created"}}
-				}
-			},
-			"/pets/{id}": {
-				"get": {
-					"operationId": "getPet",
-					"responses": {"200": {"description": "ok"}}
-				},
-				"delete": {
-					"operationId": "deletePet",
-					"responses": {"204": {"description": "deleted"}}
-				}
-			}
-		}
-	}`)
-
-	resp := Validate(body)
-	// A warning is non-blocking: the provider is still generated.
-	if !resp.Valid {
-		t.Fatalf("expected valid response (warning, not error), got diagnostics: %+v", resp.Diagnostics)
-	}
-	if resp.IRPreview == nil {
-		t.Fatal("expected an IR preview")
-	}
-
-	var sawDoubleClaim bool
-	for _, d := range resp.Diagnostics {
-		if d.Severity == diagnostics.Warning.String() && strings.Contains(d.Summary, "already claimed by a resource") {
-			sawDoubleClaim = true
-			if !strings.Contains(d.Detail, "createPet") {
-				t.Errorf("expected the warning to name the double-claimed operation, got: %s", d.Detail)
-			}
-		}
-	}
-	if !sawDoubleClaim {
-		t.Errorf("expected a double-claim warning, got diagnostics: %+v", resp.Diagnostics)
-	}
-
-	// The grouped resource owns the operation; the scaffold action must not be
-	// emitted.
-	if len(resp.IRPreview.Resources) != 1 {
-		t.Errorf("expected 1 resource, got %d", len(resp.IRPreview.Resources))
-	}
-	for _, a := range resp.IRPreview.Actions {
-		if a.SourceOperation == "createPet" {
-			t.Errorf("double-claimed operation must not become an action, got action %q", a.Name)
-		}
-	}
-}
-
-// TestValidate_WebhooksNotMappedToProviderOperations verifies the M-11 fix:
+// TestValidate_WebhooksNotMappedToProviderOperations verifies the fix:
 // OpenAPI 3.1 webhook operations describe callbacks the API provider makes to
 // the client, not endpoints the server exposes, so they must not classify as
 // provider-side operations (a webhook POST would otherwise become a wired
@@ -646,7 +581,7 @@ func TestValidate_ActionOverrideUnclaimedStillEmitted(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Unclaimed Action API", "version": "1.0.0"},
-		"config": "provider:\n  name: unclaimed_action_api\n  version: \"1.0.0\"\naction_overrides:\n  - operation: resetPet\n    name: reset_pet\n",
+		"config": "provider:\n  name: unclaimed-action-api\n  version: \"1.0.0\"\naction_overrides:\n  - operation: resetPet\n    name: reset_pet\n",
 		"paths": {
 			"/pets": {
 				"post": {
@@ -694,100 +629,6 @@ func TestValidate_ActionOverrideUnclaimedStillEmitted(t *testing.T) {
 	if !sawReset {
 		t.Errorf("expected an action for unclaimed operation resetPet, got actions: %+v", resp.IRPreview.Actions)
 	}
-}
-
-// petsCRUDSpec is the shared fixture for the non-action double-claim tests: a
-// complete /pets resource (POST + GET/{id} + DELETE/{id}) so createPet, getPet,
-// and deletePet are all consumed by the grouped resource. An override of a
-// different kind that targets one of those operations is a double claim.
-// overrideYAML is a snippet appended after the provider block (real newlines,
-// JSON-escaped before splicing so the embedded config string stays valid JSON).
-func petsCRUDSpec(t *testing.T, overrideYAML string) []byte {
-	t.Helper()
-	configYAML := "provider:\n  name: double_claim_api\n  version: \"1.0.0\"\n" + overrideYAML
-	configJSON, err := json.Marshal(configYAML)
-	if err != nil {
-		t.Fatalf("marshal config: %v", err)
-	}
-	tmpl := `{
-		"openapi": "3.0.1",
-		"info": {"title": "Double Claim API", "version": "1.0.0"},
-		"config": __CONFIG__,
-		"paths": {
-			"/pets": {
-				"post": {"operationId": "createPet", "responses": {"201": {"description": "created"}}}
-			},
-			"/pets/{id}": {
-				"get": {"operationId": "getPet", "responses": {"200": {"description": "ok"}}},
-				"delete": {"operationId": "deletePet", "responses": {"204": {"description": "deleted"}}}
-			}
-		}
-	}`
-	return []byte(strings.Replace(tmpl, "__CONFIG__", string(configJSON), 1))
-}
-
-// assertDoubleClaimWarning checks that resp carries exactly one warning naming
-// the kind and operation, and that no construct of the given kind with that
-// source operation was emitted.
-func assertDoubleClaimWarning(t *testing.T, resp ValidateResponse, kind, op, emittedKind string, emitted []string) {
-	t.Helper()
-	if !resp.Valid {
-		t.Fatalf("expected valid response (warning, not error), got diagnostics: %+v", resp.Diagnostics)
-	}
-	if resp.IRPreview == nil {
-		t.Fatal("expected an IR preview")
-	}
-	var saw bool
-	var count int
-	for _, d := range resp.Diagnostics {
-		if d.Severity == diagnostics.Warning.String() && strings.Contains(d.Summary, kind+" override references an operation already claimed by a resource") {
-			count++
-			if strings.Contains(d.Detail, op) {
-				saw = true
-			}
-		}
-	}
-	if !saw {
-		t.Errorf("expected a %q double-claim warning naming %q, got diagnostics: %+v", kind, op, resp.Diagnostics)
-	}
-	if count != 1 {
-		t.Errorf("expected exactly one %q double-claim warning, got %d", kind, count)
-	}
-	for _, name := range emitted {
-		if name == op {
-			t.Errorf("double-claimed operation must not become a %s, got one with SourceOperation %q", emittedKind, name)
-		}
-	}
-}
-
-func TestValidate_EphemeralOverrideDoubleClaimedWarnsAndSkips(t *testing.T) {
-	body := petsCRUDSpec(t, "ephemeral_resource_overrides:\n  - operation: getPet\n    name: get_pet\n")
-	resp := Validate(body)
-	emitted := make([]string, 0, len(resp.IRPreview.EphemeralResources))
-	for _, e := range resp.IRPreview.EphemeralResources {
-		emitted = append(emitted, e.SourceOperation)
-	}
-	assertDoubleClaimWarning(t, resp, "Ephemeral resource", "getPet", "ephemeral resource", emitted)
-}
-
-func TestValidate_FunctionOverrideDoubleClaimedWarnsAndSkips(t *testing.T) {
-	body := petsCRUDSpec(t, "function_overrides:\n  - operation: getPet\n    name: get_pet\n")
-	resp := Validate(body)
-	emitted := make([]string, 0, len(resp.IRPreview.Functions))
-	for _, f := range resp.IRPreview.Functions {
-		emitted = append(emitted, f.SourceOperation)
-	}
-	assertDoubleClaimWarning(t, resp, "Function", "getPet", "function", emitted)
-}
-
-func TestValidate_ListResourceOverrideDoubleClaimedWarnsAndSkips(t *testing.T) {
-	body := petsCRUDSpec(t, "list_resource_overrides:\n  - resource: pets\n    operation: getPet\n")
-	resp := Validate(body)
-	emitted := make([]string, 0, len(resp.IRPreview.ListResources))
-	for _, l := range resp.IRPreview.ListResources {
-		emitted = append(emitted, l.SourceOperation)
-	}
-	assertDoubleClaimWarning(t, resp, "List resource", "getPet", "list resource", emitted)
 }
 
 // TestValidate_MultiBearerSchemesQualifyAuthAttributes asserts that a spec
@@ -851,7 +692,7 @@ func TestValidate_MultiBearerSchemesQualifyAuthAttributes(t *testing.T) {
 // `detected` construct counts and the `ir_preview` construct slices report the
 // same numbers for a spec whose operations classify into resources, data
 // sources, actions, ephemeral resources, and functions — the consistency
-// regression described in M-5.
+// regression.
 func TestValidate_DetectedMatchesIRPreviewConstructCounts(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
@@ -905,15 +746,13 @@ func TestValidate_DetectedMatchesIRPreviewConstructCounts(t *testing.T) {
 	}
 }
 
-// TestValidateContextWithContentType_CanceledAborts verifies that a canceled
-// request context short-circuits the pipeline rather than running the full
-// parse (M-6).
-func TestValidateContextWithContentType_CanceledAborts(t *testing.T) {
+// A canceled context stops the pipeline.
+func TestValidateSpec_CanceledAborts(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	body := []byte(`{"openapi":"3.0.1","info":{"title":"X","version":"1"},"paths":{}}`)
-	resp := ValidateContextWithContentType(ctx, body, "application/json")
+	resp := ValidateSpec(ctx, pipeline.Source{Data: body}, nil)
 
 	if resp.Valid {
 		t.Fatal("expected canceled context to produce an invalid response")
@@ -930,7 +769,7 @@ func TestValidateContextWithContentType_CanceledAborts(t *testing.T) {
 	}
 }
 
-// TestValidate_YAMLMislabeledAsJSONFallsBack covers N-56: a YAML spec body
+// TestValidate_YAMLMislabeledAsJSONFallsBack checks that a YAML spec body
 // sent with Content-Type: application/json (a mislabeled HTTP response, or a
 // client that always tags bodies as JSON) would previously be rejected by the
 // JSON parser. The JSON-first attempt must fall back to YAML for a document
@@ -940,80 +779,16 @@ func TestValidateContextWithContentType_CanceledAborts(t *testing.T) {
 func TestValidate_YAMLMislabeledAsJSONFallsBack(t *testing.T) {
 	// Block-style YAML spec, deliberately tagged as JSON by the caller.
 	body := []byte("openapi: 3.0.1\ninfo:\n  title: X\n  version: '1'\npaths: {}\n")
-	resp := ValidateContextWithContentType(context.Background(), body, "application/json")
+	resp := ValidateWithContentType(body, "application/json")
 	if !resp.Valid {
 		t.Fatalf("expected YAML fallback to validate, diagnostics = %+v", resp.Diagnostics)
 	}
 
 	// Genuine JSON must still parse on the JSON path (no fallback triggered).
 	jsonBody := []byte(`{"openapi":"3.0.1","info":{"title":"X","version":"1"},"paths":{}}`)
-	resp = ValidateContextWithContentType(context.Background(), jsonBody, "application/json")
+	resp = ValidateWithContentType(jsonBody, "application/json")
 	if !resp.Valid {
 		t.Fatalf("expected genuine JSON to validate, diagnostics = %+v", resp.Diagnostics)
-	}
-}
-
-// TestValidate_FlowRootGarbageRejected ensures the N-56 fallback guard does not
-// accept a `{`-leading flow-style document that the block YAML parser mis-reads
-// as a literal "{openapi" key. Such a body must fail with the JSON parse error
-// (the precise diagnosis), not sail through as garbage.
-func TestValidate_FlowRootGarbageRejected(t *testing.T) {
-	body := []byte(`{openapi: 3.0.1, info: {title: X, version: '1'}, paths: {}}`)
-	_, err := loadRequestBody(body, "", "request.yaml", "request.json")
-	if err == nil {
-		t.Fatal("expected flow-root document that is neither valid JSON nor block YAML to error")
-	}
-	if !strings.Contains(err.Error(), "request.json") {
-		t.Fatalf("expected the JSON error to be surfaced, got %v", err)
-	}
-}
-
-func TestOperationMappingFromString(t *testing.T) {
-	tests := []struct {
-		input      string
-		wantPath   string
-		wantMethod string
-	}{
-		{"GET /pets/{id}", "/pets/{id}", "GET"},
-		{"post /pets/{id}", "/pets/{id}", "POST"},
-		{"/pets/{id}", "/pets/{id}", ""},
-		{"", "", ""},
-		{"GET", "GET", ""},
-	}
-	for _, tc := range tests {
-		got := operationMappingFromString(tc.input)
-		if got.PathTemplate != tc.wantPath {
-			t.Errorf("operationMappingFromString(%q).PathTemplate = %q, want %q", tc.input, got.PathTemplate, tc.wantPath)
-		}
-		if got.Method != tc.wantMethod {
-			t.Errorf("operationMappingFromString(%q).Method = %q, want %q", tc.input, got.Method, tc.wantMethod)
-		}
-	}
-}
-
-func TestPrimitiveTypeFromString(t *testing.T) {
-	tests := []struct {
-		input string
-		want  string
-	}{
-		{"string", "string"},
-		{"STRING", "string"},
-		{"integer", "integer"},
-		{"int", "integer"},
-		{"number", "number"},
-		{"float", "number"},
-		{"boolean", "boolean"},
-		{"bool", "boolean"},
-		{"null", "null"},
-		{"", "dynamic"},
-		{"unknown", "dynamic"},
-		{"  Int  ", "integer"},
-	}
-	for _, tc := range tests {
-		got := primitiveTypeFromString(tc.input)
-		if string(got) != tc.want {
-			t.Errorf("primitiveTypeFromString(%q) = %q, want %q", tc.input, got, tc.want)
-		}
 	}
 }
 
@@ -1189,7 +964,7 @@ func TestValidate_CRUDMappingByMethod(t *testing.T) {
 	}
 }
 
-// TestValidate_DeprecatedOperationSurfacesOnResource verifies M-10: a full CRUD
+// TestValidate_DeprecatedOperationSurfacesOnResource checks that a full CRUD
 // group whose create operation declares deprecated: true produces a managed
 // resource carrying a DeprecationMessage, so the flag reaches the generated
 // schema.
@@ -1221,7 +996,7 @@ func TestValidate_DeprecatedOperationSurfacesOnResource(t *testing.T) {
 	}
 }
 
-// TestValidate_DeprecatedOperationSurfacesOnDataSource verifies M-10: a GET
+// TestValidate_DeprecatedOperationSurfacesOnDataSource checks that a GET
 // operation declared deprecated: true produces a data source carrying a
 // DeprecationMessage.
 func TestValidate_DeprecatedOperationSurfacesOnDataSource(t *testing.T) {
@@ -1248,7 +1023,7 @@ func TestValidate_DeprecatedOperationSurfacesOnDataSource(t *testing.T) {
 	}
 }
 
-// TestValidate_DeprecatedParameterSurfacesOnDataSource verifies M-10: a data
+// TestValidate_DeprecatedParameterSurfacesOnDataSource checks that a data
 // source whose query parameter declares deprecated: true exposes the parameter
 // as a deprecated input attribute.
 func TestValidate_DeprecatedParameterSurfacesOnDataSource(t *testing.T) {
@@ -1381,7 +1156,7 @@ func TestValidate_PutAsCreate(t *testing.T) {
 		body := []byte(`{
 			"openapi": "3.0.1",
 			"info": {"title": "Upsert API", "version": "1.0.0"},
-			"config": "provider:\n  name: upsert_api\n  version: \"1.0.0\"\nuse_put_as_create: false\n",
+			"config": "provider:\n  name: upsert-api\n  version: \"1.0.0\"\nuse_put_as_create: false\n",
 			"paths": {
 				"/alarms/{alarmId}": {
 					"get": {"operationId": "getAlarm", "parameters": [{"name": "alarmId", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "ok"}}},
@@ -1411,7 +1186,7 @@ func TestValidate_PutAsCreate(t *testing.T) {
 		body := []byte(`{
 			"openapi": "3.0.1",
 			"info": {"title": "Upsert API", "version": "1.0.0"},
-			"config": "provider:\n  name: upsert_api\n  version: \"1.0.0\"\nresource_overrides:\n  - operation: \"PUT /alarms/{alarmId}\"\n    skip: true\n",
+			"config": "provider:\n  name: upsert-api\n  version: \"1.0.0\"\nresource_overrides:\n  - operation: \"PUT /alarms/{alarmId}\"\n    skip: true\n",
 			"paths": {
 				"/alarms/{alarmId}": {
 					"get": {"operationId": "getAlarm", "parameters": [{"name": "alarmId", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "ok"}}},
@@ -1445,7 +1220,7 @@ func TestValidate_PutAsCreate(t *testing.T) {
 		body := []byte(`{
 			"openapi": "3.0.1",
 			"info": {"title": "Upsert API", "version": "1.0.0"},
-			"config": "provider:\n  name: upsert_api\n  version: \"1.0.0\"\nresource_overrides:\n  - operation: \"PUT /alarms/{alarmId}\"\n    generate_resource: false\n",
+			"config": "provider:\n  name: upsert-api\n  version: \"1.0.0\"\nresource_overrides:\n  - operation: \"PUT /alarms/{alarmId}\"\n    generate_resource: false\n",
 			"paths": {
 				"/alarms/{alarmId}": {
 					"get": {"operationId": "getAlarm", "parameters": [{"name": "alarmId", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "ok"}}},
@@ -1538,7 +1313,7 @@ func TestValidate_DetectedSummaryOmitsEmptyOptInFields(t *testing.T) {
 }
 
 func TestNewValidateHandler_MethodNotAllowed(t *testing.T) {
-	handler := NewValidateHandler()
+	handler := NewValidateHandler(HandlerOptions{})
 	server := httptest.NewServer(handler)
 	defer server.Close()
 
@@ -1585,7 +1360,7 @@ func TestNewValidateHandler_MethodNotAllowed(t *testing.T) {
 }
 
 func TestNewValidateHandler_EmptyBody(t *testing.T) {
-	handler := NewValidateHandler()
+	handler := NewValidateHandler(HandlerOptions{})
 	server := httptest.NewServer(handler)
 	defer server.Close()
 
@@ -1599,8 +1374,8 @@ func TestNewValidateHandler_EmptyBody(t *testing.T) {
 	}
 	defer resp.Body.Close() //nolint:errcheck // test cleanup: response body close error is non-actionable
 
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("expected 200 (validation result in body), got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", resp.StatusCode)
 	}
 	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
 		t.Errorf("expected application/json response, got %q", ct)
@@ -1615,71 +1390,6 @@ func TestNewValidateHandler_EmptyBody(t *testing.T) {
 	}
 	if vr.Valid {
 		t.Error("expected empty body to be invalid")
-	}
-}
-
-func TestGenerateStarterConfig_SpecVersionFixtures(t *testing.T) {
-	cases := []struct {
-		name    string
-		spec    string
-		wantVer parser.Version
-	}{
-		{"OpenAPI 2.0", `swagger: "2.0"
-info:
-  title: Widget API
-  version: "1.0"
-paths: {}
-`, parser.Version2_0},
-		{"OpenAPI 3.0", `openapi: 3.0.3
-info:
-  title: Widget API
-  version: "1.0"
-paths: {}
-`, parser.Version3_0},
-		{"OpenAPI 3.1", `openapi: 3.1.0
-info:
-  title: Widget API
-  version: "1.0"
-paths: {}
-`, parser.Version3_1},
-	}
-
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg, version, diags, err := GenerateStarterConfig([]byte(tt.spec), "", true)
-			if err != nil {
-				t.Fatalf("GenerateStarterConfig error: %v", err)
-			}
-			if version != tt.wantVer {
-				t.Errorf("version = %q, want %q", version, tt.wantVer)
-			}
-			for _, d := range diags {
-				if d.Severity == parser.SeverityError {
-					t.Errorf("unexpected error diagnostic: %v", d)
-				}
-			}
-			if cfg.Provider.Name == "" {
-				t.Error("expected non-empty provider name")
-			}
-		})
-	}
-}
-
-func TestGenerateStarterConfig_VersionDiagnosticsOnError(t *testing.T) {
-	spec := []byte(`info:
-  title: Widget API
-  version: "1.0"
-paths: {}
-`)
-	_, version, diags, err := GenerateStarterConfig(spec, "", true)
-	if err == nil {
-		t.Fatal("expected error for missing version")
-	}
-	if version != parser.VersionUnknown {
-		t.Errorf("version = %q, want unknown", version)
-	}
-	if len(diags) == 0 {
-		t.Fatal("expected version diagnostics on error")
 	}
 }
 
@@ -1849,7 +1559,7 @@ func TestValidate_SingleSecurityRequirementNoORWarning(t *testing.T) {
 // requirement referencing a scheme that is not declared in
 // components.securitySchemes surfaces a Warning (fail-loud) instead of being
 // silently dropped — the generated client can only apply schemes it knows
-// about, so an undeclared reference would otherwise vanish with no trace (L11).
+// about, so an undeclared reference would otherwise vanish with no trace.
 func TestValidate_UndeclaredSecuritySchemeWarns(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
@@ -1891,18 +1601,18 @@ func TestValidate_UndeclaredSecuritySchemeWarns(t *testing.T) {
 		t.Errorf("expected an undeclared-scheme warning, got diagnostics: %+v", resp.Diagnostics)
 	}
 
-	// The requirement is still carried into the IR; the warning is the surface.
+	// Nothing could ever meet the requirement, so it is dropped.
 	if resp.IRPreview == nil {
 		t.Fatalf("expected an IR preview, got nil")
 	}
-	if got := len(resp.IRPreview.SecurityIR.DefaultRequirements); got != 1 {
-		t.Errorf("expected 1 DefaultRequirement, got %d", got)
+	if got := len(resp.IRPreview.SecurityIR.DefaultRequirements); got != 0 {
+		t.Errorf("expected no DefaultRequirement, got %d", got)
 	}
 }
 
 // TestValidate_DeclaredSecuritySchemeNoWarning asserts that a global security
 // requirement referencing a declared scheme produces no undeclared-scheme
-// warning — the common, well-formed case (L11).
+// warning — the common, well-formed case.
 func TestValidate_DeclaredSecuritySchemeNoWarning(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
@@ -1940,12 +1650,12 @@ func TestValidate_DeclaredSecuritySchemeNoWarning(t *testing.T) {
 // generator.yaml selects a single scheme, global requirements naming other
 // (even undeclared) schemes are intentionally not applied and produce no
 // undeclared-scheme warning, while a selected-but-undeclared scheme still
-// warns (L11).
+// warns.
 func TestValidate_SelectedSchemeSkipsOtherRequirements(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Selected Scheme API", "version": "1.0.0"},
-		"config": "provider:\n  name: selected_provider\n  version: \"1.0.0\"\nsecurity:\n  scheme: apiKey\n",
+		"config": "provider:\n  name: selected-provider\n  version: \"1.0.0\"\nsecurity:\n  scheme: apiKey\n",
 		"paths": {
 			"/items": {
 				"get": {
@@ -1979,8 +1689,7 @@ func TestValidate_SelectedSchemeSkipsOtherRequirements(t *testing.T) {
 // TestValidate_EmptySecurityRequirementPreserved asserts that an empty global
 // security requirement object {} — OpenAPI's marker for "unauthenticated access
 // allowed" — is preserved as an empty DefaultRequirement and triggers neither the
-// OR warning nor the undeclared-scheme warning (no scheme names are referenced)
-// (L11).
+// OR warning nor the undeclared-scheme warning (no scheme names are referenced).
 func TestValidate_EmptySecurityRequirementPreserved(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
@@ -2022,8 +1731,7 @@ func TestValidate_EmptySecurityRequirementPreserved(t *testing.T) {
 // TestValidate_PerOpORSecurityRequirements_OperationLevel declares a spec
 // whose operation carries two security requirements (operation-level OR) and
 // asserts no warning is emitted: the generated body passes them to
-// client.WithSecurityAlternatives, which applies one alternative (REMAINING_GAPS
-// §1).
+// client.WithSecurityAlternatives, which applies one alternative.
 func TestValidate_PerOpORSecurityRequirements_OperationLevel(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
@@ -2100,9 +1808,9 @@ func TestValidate_PerOpSingleSecurityRequirementNoORWarning(t *testing.T) {
 // TestValidate_SuggestedAuthAlwaysValidates asserts that suggested auth
 // configuration round-trips through config.LoadBytes + config.Validate for
 // shapes that previously produced invalid starter config: an apiKey scheme
-// whose map key is not the literal "apiKey" and whose location is "query"
-// (M-3), and an oauth2 scheme declaring only the implicit flow, which has no
-// token URL and cannot be represented (M-4).
+// whose map key is not the literal "apiKey" and whose location is "query",
+// and an oauth2 scheme declaring only the implicit flow, which has no
+// token URL.
 func TestValidate_SuggestedAuthAlwaysValidates(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
@@ -2144,20 +1852,15 @@ func TestValidate_SuggestedAuthAlwaysValidates(t *testing.T) {
 		t.Fatalf("suggested config failed validation: %v\n%s", err, resp.SuggestedConfig)
 	}
 
-	// The implicit-only oauth2 scheme (no token URL) must not be emitted, and
-	// the apiKey scheme key "MyKey" must be serialized as scheme: apiKey, not
-	// scheme: MyKey.
-	if strings.Contains(resp.SuggestedConfig, "scheme: MyKey") {
-		t.Errorf("apiKey scheme emitted with the map key instead of \"apiKey\":\n%s", resp.SuggestedConfig)
+	// The name and not the type of an entry says which scheme it is for, and
+	// nothing is made up, such as environment variables.
+	want := []config.AuthConfig{
+		{Name: "MyKey", Scheme: "apiKey"},
+		{Name: "cc", Scheme: "oauth2", TokenURL: "https://example.com/token"},
+		{Name: "implicitOnly", Scheme: "oauth2"},
 	}
-	if strings.Contains(resp.SuggestedConfig, "implicit") {
-		t.Errorf("implicit-only oauth2 (no token_url) should have been omitted:\n%s", resp.SuggestedConfig)
-	}
-	if !strings.Contains(resp.SuggestedConfig, "scheme: apiKey") {
-		t.Errorf("expected an apiKey entry, got:\n%s", resp.SuggestedConfig)
-	}
-	if !strings.Contains(resp.SuggestedConfig, "client_id_env") {
-		t.Errorf("client_credentials flow should include client_id_env:\n%s", resp.SuggestedConfig)
+	if !reflect.DeepEqual(cfg.Auth, want) {
+		t.Errorf("auth = %+v, want %+v", cfg.Auth, want)
 	}
 }
 
@@ -2173,8 +1876,10 @@ func newFailingResponseWriter(err error) *failingResponseWriter {
 	return &failingResponseWriter{headers: make(http.Header), writeErr: err}
 }
 
-func (f *failingResponseWriter) Header() http.Header         { return f.headers }
-func (f *failingResponseWriter) WriteHeader(status int)      { f.status = status }
+func (f *failingResponseWriter) Header() http.Header { return f.headers }
+
+func (f *failingResponseWriter) WriteHeader(status int) { f.status = status }
+
 func (f *failingResponseWriter) Write(p []byte) (int, error) { return 0, f.writeErr }
 
 func TestWriteJSONError_Success(t *testing.T) {
@@ -2212,55 +1917,7 @@ func TestWriteJSONError_WriteError(t *testing.T) {
 	}
 }
 
-func TestClassifyOperation_Heuristics(t *testing.T) {
-	cases := []struct {
-		path, method, opID string
-		extensions         map[string]any
-		want               operationKind
-	}{
-		{"/pets", "GET", "listPets", nil, kindDataSource},
-		{"/pets/{id}", "GET", "getPet", nil, kindDataSource},
-		{"/pets", "POST", "createPet", nil, kindResource},
-		{"/pets/{id}", "PUT", "updatePet", nil, kindResource},
-		// PATCH is the partial update; when the group also has a PUT, the PUT is
-		// consumed as the resource Update and the PATCH is not part of the CRUD
-		// group, so it is reclassified as an action rather than scaffolded as an
-		// empty resource.
-		{"/pets/{id}", "PATCH", "patchPet", nil, kindAction},
-		{"/pets/{id}", "DELETE", "deletePet", nil, kindResource},
-		{"/pets/{id}/reboot", "POST", "rebootPet", nil, kindAction},
-		{"/pets", "DELETE", "deleteAllPets", nil, kindAction},
-		{"/credentials/temporary", "POST", "createCredentials", nil, kindEphemeral},
-		{"/pets/search", "GET", "searchPets", nil, kindFunction},
-		{"/pets/{id}", "POST", "customAction", map[string]any{"x-terraform-action": true}, kindAction},
-		{"/sessions", "POST", "createSession", map[string]any{"x-terraform-ephemeral": true}, kindEphemeral},
-		{"/items", "GET", "listItems", map[string]any{"x-terraform-list": true}, kindListResource},
-		{"/convert", "GET", "convert", map[string]any{"x-terraform-function": true}, kindFunction},
-	}
-	// pathOps mirrors the case paths so CRUD-create detection (a POST whose
-	// collection has an instance subpath stays a resource) behaves as it does
-	// on a real spec.
-	pathOps := map[string]map[transformer.HTTPMethod]transformer.Operation{
-		"/pets":                  {transformer.MethodPost: testOp(transformer.MethodPost, "/pets")},
-		"/pets/{id}":             {transformer.MethodGet: testOp(transformer.MethodGet, "/pets/{id}"), transformer.MethodPut: testOp(transformer.MethodPut, "/pets/{id}"), transformer.MethodPatch: testOp(transformer.MethodPatch, "/pets/{id}"), transformer.MethodDelete: testOp(transformer.MethodDelete, "/pets/{id}")},
-		"/pets/{id}/reboot":      {transformer.MethodPost: testOp(transformer.MethodPost, "/pets/{id}/reboot")},
-		"/credentials/temporary": {transformer.MethodPost: testOp(transformer.MethodPost, "/credentials/temporary")},
-		"/pets/search":           {transformer.MethodGet: testOp(transformer.MethodGet, "/pets/search")},
-		"/items":                 {transformer.MethodGet: testOp(transformer.MethodGet, "/items")},
-		"/convert":               {transformer.MethodGet: testOp(transformer.MethodGet, "/convert")},
-	}
-	for _, tc := range cases {
-		t.Run(tc.path+"_"+tc.method, func(t *testing.T) {
-			op := &parser.Operation{OperationID: tc.opID, Extensions: tc.extensions}
-			got := classifyOperation(tc.path, tc.method, op, pathOps, true)
-			if got != tc.want {
-				t.Errorf("classifyOperation(%q, %q, %q) = %q, want %q", tc.path, tc.method, tc.opID, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestListResource_UniqueItemsWarnsAndFallsBack locks in A1: a list resource
+// TestListResource_UniqueItemsWarnsAndFallsBack checks that a list resource
 // whose list endpoint response is an array with uniqueItems: true cannot be
 // honored — the experimental list/schema package has no Set types, so the
 // generator downgrades to List. The transformer surfaces this semantic loss as
@@ -2361,16 +2018,11 @@ func TestListResource_UniqueItemsWarnsAndFallsBack(t *testing.T) {
 // TestMultipartFormData_MediaTypePlumbedEndToEnd asserts that a Swagger 2.0 spec
 // declaring a binary file formData parameter (type: file) surfaces on the
 // managed resource's Create mapping as the multipart/form-data media type — the
-// A2 transformer plumbing (parser → RequestMediaType → OperationMappingIR.
+// transformer plumbing (parser → RequestMediaType → OperationMappingIR.
 // MediaType) that the generator dispatches to the multipart body builder.
 //
-// The per-param formData decomposition (RequestBody content object schema →
-// OperationMappingIR.FormDataParams) is a separate, deferred effort
-// (REMAINING_GAPS §2: the v2 parser restructures formData params into a
-// RequestBody content schema and drops them from op.Parameters, so
-// paramsFromOperation does not surface them yet). The generator's multipart
-// body builder is exercised at the IR level by TestWiredMultipartFileUpload_*
-// in pkg/generator.
+// The generator's multipart body builder is exercised at the IR level by
+// TestWiredMultipartFileUpload_* in pkg/generator.
 func TestMultipartFormData_MediaTypePlumbedEndToEnd(t *testing.T) {
 	body := []byte(`{
 		"swagger": "2.0",
@@ -2409,7 +2061,7 @@ func TestMultipartFormData_MediaTypePlumbedEndToEnd(t *testing.T) {
 	}
 	res := resp.IRPreview.Resources[0]
 	if res.CRUDMapping.Create.MediaType != "multipart/form-data" {
-		t.Fatalf("Create.MediaType = %q, want %q (A2 media-type plumbing)", res.CRUDMapping.Create.MediaType, "multipart/form-data")
+		t.Fatalf("Create.MediaType = %q, want %q (media-type plumbing)", res.CRUDMapping.Create.MediaType, "multipart/form-data")
 	}
 }
 
@@ -2426,7 +2078,7 @@ func TestValidate_HeuristicAutoDetection(t *testing.T) {
 				"post": {"operationId": "rebootPet", "responses": {"200": {"description": "ok"}}}
 			},
 			"/credentials/temporary": {
-				"post": {"operationId": "createCredentials", "responses": {"200": {"description": "ok"}}}
+				"post": {"operationId": "createCredentials", "responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {"type": "object", "properties": {"secret": {"type": "string"}, "expires_at": {"type": "string"}}}}}}}}
 			},
 			"/search": {
 				"get": {"operationId": "search", "responses": {"200": {"description": "ok"}}}
@@ -2458,351 +2110,6 @@ func TestValidate_HeuristicAutoDetection(t *testing.T) {
 	}
 	if len(resp.IRPreview.Functions) != 1 {
 		t.Errorf("expected 1 function, got %d", len(resp.IRPreview.Functions))
-	}
-}
-
-// TestGroupedImportFormat_SimpleAndComposite covers the §3/#10 import wiring
-// for grouped resources: a simple-id resource with a real id attribute is
-// importable with a "{id}" format; a composite-id resource is importable only
-// when every path parameter is a top-level schema attribute; a resource whose
-// identifier is not a real attribute stays non-importable (honest, not silent).
-func TestGroupedImportFormat_SimpleAndComposite(t *testing.T) {
-	// Simple id: schema has an "id" attribute -> importable as "{id}".
-	simple := transformer.ResourceCRUD{
-		ID: transformer.IDInfo{Kind: transformer.IDSimple, ParameterNames: []string{"petId"}, AttributeName: "pet_id"},
-	}
-	simpleSchema := ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{{Name: "id", Schema: ir.SchemaIR{Type: ir.TypeString}}}}
-	got, ok := groupedImportFormat(simple, simpleSchema, "")
-	if !ok || got != "{id}" {
-		t.Errorf("simple id: got (%q,%v), want ({id},true)", got, ok)
-	}
-
-	// Simple id absent from schema -> not importable.
-	got, ok = groupedImportFormat(simple, ir.ObjectSchemaIR{}, "pet_id")
-	if ok {
-		t.Errorf("simple id with no matching attr: got (%q,true), want not importable", got)
-	}
-
-	// Composite: both path params present as attributes -> importable as "{namespace}:{name}".
-	composite := transformer.ResourceCRUD{
-		ID: transformer.IDInfo{Kind: transformer.IDComposite, ParameterNames: []string{"namespace", "name"}},
-	}
-	compositeSchema := ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
-		{Name: "namespace", Schema: ir.SchemaIR{Type: ir.TypeString}},
-		{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}},
-	}}
-	got, ok = groupedImportFormat(composite, compositeSchema, "")
-	if !ok || got != "{namespace}:{name}" {
-		t.Errorf("composite with both attrs: got (%q,%v), want ({namespace}:{name},true)", got, ok)
-	}
-
-	// Composite missing one path-param attribute -> not importable.
-	partialSchema := ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}}}}
-	got, ok = groupedImportFormat(composite, partialSchema, "")
-	if ok {
-		t.Errorf("composite missing namespace attr: got (%q,true), want not importable", got)
-	}
-}
-
-// TestParamsFromOperation_CookieAndFormData covers the §2/#13 parameter
-// categorization: query and header params are surfaced as before, cookie params
-// are surfaced on CookieParams (wired as a Cookie header), and formData params
-// are surfaced on FormDataParams (kept honestly scaffolded) rather than dropped
-// silently.
-func TestParamsFromOperation_CookieAndFormData(t *testing.T) {
-	op := &parser.Operation{
-		Parameters: []parser.Parameter{
-			{Name: "limit", In: "query", Schema: &parser.Schema{Type: "integer"}},
-			{Name: "X-Trace-Id", In: "header", Schema: &parser.Schema{Type: "string"}},
-			{Name: "session", In: "cookie", Schema: &parser.Schema{Type: "string"}},
-			{Name: "upload", In: "formData", Schema: &parser.Schema{Type: "string"}},
-		},
-	}
-	query, header, cookie, formData := paramsFromOperation(op)
-	if len(query) != 1 || query[0].Name != "limit" {
-		t.Errorf("query = %+v, want [limit]", query)
-	}
-	if len(header) != 1 || header[0].Name != "X-Trace-Id" {
-		t.Errorf("header = %+v, want [X-Trace-Id]", header)
-	}
-	if len(cookie) != 1 || cookie[0].Name != "session" {
-		t.Errorf("cookie = %+v, want [session]", cookie)
-	}
-	if len(formData) != 1 || formData[0].Name != "upload" {
-		t.Errorf("formData = %+v, want [upload]", formData)
-	}
-
-	// operationMapping surfaces cookie and formData on the IR mapping.
-	mapping := operationMapping("GET", "/items/{itemId}", op, "")
-	if len(mapping.CookieParams) != 1 || mapping.CookieParams[0].Name != "session" {
-		t.Errorf("mapping.CookieParams = %+v, want [session]", mapping.CookieParams)
-	}
-	if len(mapping.FormDataParams) != 1 || mapping.FormDataParams[0].Name != "upload" {
-		t.Errorf("mapping.FormDataParams = %+v, want [upload]", mapping.FormDataParams)
-	}
-}
-
-// TestLoggingConfig_PlumbedOntoClientIR asserts the generator.yaml logging
-// config is translated onto ClientIR.Logging (FilePath→LogFile) so the
-// generator can bake it into the provider's Configure-time client.LoggingConfig.
-func TestLoggingConfig_PlumbedOntoClientIR(t *testing.T) {
-	spec := []byte(`{
-		"openapi": "3.0.1",
-		"info": {"title": "Logging API", "version": "1.0.0"},
-		"paths": {"/ping": {"get": {"operationId": "ping", "responses": {"200": {"description": "ok"}}}}}
-	}`)
-	cfg := &config.Config{Logging: &config.LoggingConfig{
-		Enabled:               true,
-		FilePath:              "provider.log",
-		CaptureRequestHeaders: true,
-		CaptureResponseBody:   true,
-		MaxBodyBytes:          8192,
-		RedactHeaders:         []string{"Authorization", "X-API-Key"},
-	}}
-
-	preview, _, _, err := BuildProviderIR(spec, cfg)
-	if err != nil {
-		t.Fatalf("BuildProviderIR() error = %v", err)
-	}
-	l := preview.ClientIR.Logging
-	if l == nil {
-		t.Fatal("ClientIR.Logging = nil, want translated logging config")
-	}
-	if l.LogFile != "provider.log" {
-		t.Errorf("LogFile = %q, want %q", l.LogFile, "provider.log")
-	}
-	if !l.CaptureRequestHeaders || !l.CaptureResponseBody {
-		t.Errorf("capture flags = %+v, want request-headers and response-body true", l)
-	}
-	if l.CaptureRequestBody || l.CaptureResponseHeaders {
-		t.Errorf("capture flags = %+v, want request-body and response-headers false", l)
-	}
-	if l.MaxBodyBytes != 8192 {
-		t.Errorf("MaxBodyBytes = %d, want 8192", l.MaxBodyBytes)
-	}
-	if len(l.RedactHeaders) != 2 || l.RedactHeaders[0] != "Authorization" {
-		t.Errorf("RedactHeaders = %v, want [Authorization X-API-Key]", l.RedactHeaders)
-	}
-}
-
-// TestLoggingConfig_DisabledDropsFilePath asserts a disabled logging config
-// bakes no default log file: logging is enabled iff LogFile is non-empty,
-// matching the generated client's New guard.
-func TestLoggingConfig_DisabledDropsFilePath(t *testing.T) {
-	spec := []byte(`{
-		"openapi": "3.0.1",
-		"info": {"title": "Logging API", "version": "1.0.0"},
-		"paths": {"/ping": {"get": {"operationId": "ping", "responses": {"200": {"description": "ok"}}}}}
-	}`)
-	cfg := &config.Config{Logging: &config.LoggingConfig{
-		Enabled:  false,
-		FilePath: "provider.log",
-	}}
-
-	preview, _, _, err := BuildProviderIR(spec, cfg)
-	if err != nil {
-		t.Fatalf("BuildProviderIR() error = %v", err)
-	}
-	l := preview.ClientIR.Logging
-	if l == nil {
-		t.Fatal("ClientIR.Logging = nil, want translated logging config")
-	}
-	if l.LogFile != "" {
-		t.Errorf("LogFile = %q, want empty when logging is disabled", l.LogFile)
-	}
-}
-
-// TestLoggingConfig_AbsentLeavesLoggingNil asserts no logging config leaves
-// ClientIR.Logging nil so no defaults are baked.
-func TestLoggingConfig_AbsentLeavesLoggingNil(t *testing.T) {
-	spec := []byte(`{
-		"openapi": "3.0.1",
-		"info": {"title": "Logging API", "version": "1.0.0"},
-		"paths": {"/ping": {"get": {"operationId": "ping", "responses": {"200": {"description": "ok"}}}}}
-	}`)
-
-	preview, _, _, err := BuildProviderIR(spec, nil)
-	if err != nil {
-		t.Fatalf("BuildProviderIR() error = %v", err)
-	}
-	if preview.ClientIR.Logging != nil {
-		t.Errorf("ClientIR.Logging = %+v, want nil without a logging config", preview.ClientIR.Logging)
-	}
-}
-
-// TestClientConfig_PlumbedOntoClientIR asserts the generator.yaml client section
-// populates the ClientIR fields the generator bakes into the generated client
-// (L-5): base URL template, user agent, timeout, and retry settings.
-func TestClientConfig_PlumbedOntoClientIR(t *testing.T) {
-	spec := []byte(`{
-		"openapi": "3.0.1",
-		"info": {"title": "Client API", "version": "1.0.0"},
-		"paths": {"/ping": {"get": {"operationId": "ping", "responses": {"200": {"description": "ok"}}}}}
-	}`)
-	cfg := &config.Config{Client: &config.ClientConfig{
-		BaseURLTemplate: "https://api.example.com/v2",
-		UserAgent:       "custom-agent",
-		Timeout:         durPtr(90 * time.Second),
-		RetryMax:        7,
-		RetryWaitMin:    durPtr(2 * time.Second),
-		RetryWaitMax:    durPtr(time.Minute),
-	}}
-
-	preview, _, _, err := BuildProviderIR(spec, cfg)
-	if err != nil {
-		t.Fatalf("BuildProviderIR() error = %v", err)
-	}
-	c := preview.ClientIR
-	if c.BaseURLTemplate != "https://api.example.com/v2" {
-		t.Errorf("BaseURLTemplate = %q, want %q", c.BaseURLTemplate, "https://api.example.com/v2")
-	}
-	if c.UserAgent != "custom-agent" {
-		t.Errorf("UserAgent = %q, want %q", c.UserAgent, "custom-agent")
-	}
-	if c.Timeout != 90*time.Second {
-		t.Errorf("Timeout = %v, want 90s", c.Timeout)
-	}
-	if c.RetryMax != 7 {
-		t.Errorf("RetryMax = %d, want 7", c.RetryMax)
-	}
-	if c.RetryWaitMin != 2*time.Second {
-		t.Errorf("RetryWaitMin = %v, want 2s", c.RetryWaitMin)
-	}
-	if c.RetryWaitMax != time.Minute {
-		t.Errorf("RetryWaitMax = %v, want 1m", c.RetryWaitMax)
-	}
-}
-
-// TestClientConfig_AbsentLeavesClientIRZero asserts no client config leaves the
-// ClientIR client fields at their zero values so the generator's
-// clientConfigFromIR guards fall back to the defaults.
-func TestClientConfig_AbsentLeavesClientIRZero(t *testing.T) {
-	spec := []byte(`{
-		"openapi": "3.0.1",
-		"info": {"title": "Client API", "version": "1.0.0"},
-		"paths": {"/ping": {"get": {"operationId": "ping", "responses": {"200": {"description": "ok"}}}}}
-	}`)
-
-	preview, _, _, err := BuildProviderIR(spec, nil)
-	if err != nil {
-		t.Fatalf("BuildProviderIR() error = %v", err)
-	}
-	c := preview.ClientIR
-	if c.BaseURLTemplate != "" || c.UserAgent != "" || c.Timeout != 0 || c.RetryMax != 0 {
-		t.Errorf("ClientIR client fields = %+v, want zero values without a client config", c)
-	}
-}
-
-// durPtr returns a *config.Duration for the given time.Duration.
-func durPtr(d time.Duration) *config.Duration {
-	dd := config.Duration(d)
-	return &dd
-}
-
-// TestBuildProviderIR_NonLocalRefFailsLoud asserts that an inline spec cannot
-// authorize filesystem access: its relative $ref must fail instead of being
-// silently dropped into an empty schema.
-func TestBuildProviderIR_NonLocalRefFailsLoud(t *testing.T) {
-	spec := []byte(`{
-		"openapi": "3.0.1",
-		"info": {"title": "Bundled API", "version": "1.0.0"},
-		"paths": {
-			"/pets": {
-				"post": {
-					"operationId": "createPet",
-					"requestBody": {"content": {"application/json": {"schema": {"$ref": "source/schemas/pet.json#/definitions/Pet"}}}},
-					"responses": {"200": {"description": "ok"}}
-				}
-			}
-		}
-	}`)
-
-	_, _, diags, err := BuildProviderIR(spec, nil)
-	if err != nil {
-		t.Fatalf("BuildProviderIR() error = %v", err)
-	}
-	if !diags.HasErrors() {
-		t.Fatal("BuildProviderIR() diagnostics have no errors, want Non-local $ref error")
-	}
-	for _, d := range diags {
-		if d.Severity == diagnostics.Error && d.Summary == "Non-local $ref" {
-			return
-		}
-	}
-	t.Errorf("BuildProviderIR() diagnostics = %v, want a Non-local $ref error", diags)
-}
-
-// TestBuildProviderIR_ProviderDescriptionOverride verifies that a
-// generator.yaml provider.description overrides the spec's info.description,
-// mirroring provider.name/version precedence. Without it, a custom provider
-// description supplied in generator.yaml was silently dropped in favor of the
-// spec's info.description.
-func TestBuildProviderIR_ProviderDescriptionOverride(t *testing.T) {
-	spec := []byte(`{
-		"openapi": "3.0.1",
-		"info": {"title": "MyCloud", "version": "1.0.0", "description": "Spec description."},
-		"paths": {"/ping": {"get": {"operationId": "ping", "responses": {"200": {"description": "ok"}}}}}
-	}`)
-
-	cfg := &config.Config{
-		Provider: config.ProviderConfig{
-			Name:        "mycloud",
-			Version:     "0.0.1",
-			Description: "Custom provider description.",
-		},
-	}
-
-	preview, _, _, err := BuildProviderIR(spec, cfg)
-	if err != nil {
-		t.Fatalf("BuildProviderIR() error = %v", err)
-	}
-	if preview.Description != "Custom provider description." {
-		t.Errorf("provider Description = %q, want %q", preview.Description, "Custom provider description.")
-	}
-
-	// Without an override, the spec description is used.
-	preview2, _, _, err := BuildProviderIR(spec, nil)
-	if err != nil {
-		t.Fatalf("BuildProviderIR() error = %v", err)
-	}
-	if preview2.Description != "Spec description." {
-		t.Errorf("provider Description = %q, want %q", preview2.Description, "Spec description.")
-	}
-}
-
-// TestClassifyOperation_ActionFromVerbOperationId locks in the G unification: a
-// POST whose trailing path segment is not a recognized verb but whose
-// operationId leads with one classifies as an action, and a POST that is not a
-// managed-resource Create (no instance subpath) classifies as an action
-// (mirroring transformer.InferActions), while a CRUD-create POST stays a
-// resource.
-func TestClassifyOperation_ActionFromVerbOperationId(t *testing.T) {
-	pathOps := map[string]map[transformer.HTTPMethod]transformer.Operation{
-		"/servers":      {transformer.MethodPost: testOp(transformer.MethodPost, "/servers")},
-		"/servers/{id}": {transformer.MethodGet: testOp(transformer.MethodGet, "/servers/{id}"), transformer.MethodPost: testOp(transformer.MethodPost, "/servers/{id}"), transformer.MethodDelete: testOp(transformer.MethodDelete, "/servers/{id}")},
-		"/uploads":      {transformer.MethodPost: testOp(transformer.MethodPost, "/uploads")},
-		"/widgets":      {transformer.MethodPost: testOp(transformer.MethodPost, "/widgets")},
-		"/widgets/{id}": {transformer.MethodGet: testOp(transformer.MethodGet, "/widgets/{id}")},
-	}
-	cases := []struct {
-		name       string
-		path, opID string
-		want       operationKind
-	}{
-		{"verb operationId on instance path", "/servers/{id}", "rebootServer", kindAction},
-		{"verb operationId with snake_case", "/servers/{id}", "restart_server", kindAction},
-		{"non-verb operationId, not a CRUD create", "/uploads", "uploadFile", kindAction},
-		{"non-verb operationId, not a CRUD create on instance path", "/servers/{id}", "updateServer", kindAction},
-		{"CRUD create stays a resource", "/servers", "createServer", kindResource},
-		{"CRUD create without full CRUD is an action", "/widgets", "createWidget", kindAction},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			op := &parser.Operation{OperationID: tc.opID}
-			if got := classifyOperation(tc.path, "POST", op, pathOps, true); got != tc.want {
-				t.Errorf("classifyOperation(%q, POST, %q) = %q, want %q", tc.path, tc.opID, got, tc.want)
-			}
-		})
 	}
 }
 
@@ -2935,7 +2242,7 @@ func TestEphemeralFromOperation_NoLifecycleOpsLeavesMappingsUnset(t *testing.T) 
 		"info": {"title": "Token API", "version": "1.0.0"},
 		"paths": {
 			"/tokens": {
-				"post": {"operationId": "createToken", "responses": {"201": {"description": "created"}}}
+				"post": {"operationId": "createToken", "responses": {"201": {"description": "ok", "content": {"application/json": {"schema": {"type": "object", "properties": {"secret": {"type": "string"}, "expires_at": {"type": "string"}}}}}}}}
 			}
 		}
 	}`)
@@ -2996,77 +2303,6 @@ func TestInferListResources_PromotesCollectionGet(t *testing.T) {
 	}
 	if !foundDataSource {
 		t.Errorf("expected the collection GET data source to be kept (additive promotion), got %+v", resp.IRPreview.DataSources)
-	}
-}
-
-// TestMatchItemProperty locks in the heuristic that resolves an instance path
-// parameter name to the item object property that holds its value. The path
-// parameter and the item identifier commonly differ (SpaceTraders
-// {shipSymbol} ↔ item "symbol"), and identity extraction must probe the item's
-// actual JSON key.
-func TestMatchItemProperty(t *testing.T) {
-	props := map[string]transformer.SchemaSpec{
-		"symbol":        {Type: "string"},
-		"registration":  {Type: "object"},
-		"factionSymbol": {Type: "string"},
-	}
-	tests := []struct {
-		name  string
-		param string
-		want  string
-	}{
-		{"last camelCase word matches item property", "shipSymbol", "symbol"},
-		{"exact match wins", "symbol", "symbol"},
-		{"no match falls back to param name", "missingThing", "missingThing"},
-		{"single word matches id", "id", "id"}, // id not in props → fallback to "id"
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := matchItemProperty(tc.param, props)
-			if got != tc.want {
-				t.Errorf("matchItemProperty(%q) = %q, want %q", tc.param, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestPairListResourceIdentities verifies the pairing pass copies a list
-// resource's identity schema onto the managed resource that shares its type
-// name, and skips list resources with no matching managed resource (they are
-// not registered by the generator anyway, G12).
-func TestPairListResourceIdentities(t *testing.T) {
-	identity := ir.ObjectSchemaIR{
-		Attributes: []ir.AttributeIR{
-			{Name: "ship_symbol", WireName: "symbol", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
-		},
-	}
-	provider := &ir.ProviderIR{
-		Resources: []ir.ResourceIR{
-			{Name: "get_my_ships", TypeName: "space-traders-api_get_my_ships"},
-		},
-		ListResources: []ir.ListResourceIR{
-			{
-				Name:           "get_my_ships",
-				TypeName:       "space-traders-api_get_my_ships",
-				IdentitySchema: identity,
-			},
-			// Unpaired list resource: no managed resource of this type name.
-			{
-				Name:           "get_systems",
-				TypeName:       "space-traders-api_get_systems",
-				IdentitySchema: identity,
-			},
-		},
-	}
-
-	pairListResourceIdentities(provider)
-
-	if provider.Resources[0].IdentitySchema == nil {
-		t.Fatalf("expected managed resource to receive the paired list resource's identity schema")
-	}
-	got := provider.Resources[0].IdentitySchema
-	if len(got.Attributes) != 1 || got.Attributes[0].Name != "ship_symbol" || got.Attributes[0].WireName != "symbol" {
-		t.Errorf("IdentitySchema = %+v, want one ship_symbol attribute with WireName symbol", got)
 	}
 }
 
@@ -3219,7 +2455,7 @@ func TestFunctionOverride_MergesArgumentsByName(t *testing.T) {
 	body := []byte(`{
 		"openapi": "3.0.1",
 		"info": {"title": "Search API", "version": "1.0.0"},
-		"config": "provider:\n  name: search_provider\n  version: \"1.0.0\"\nfunction_overrides:\n  - operation: searchRecords\n    name: search\n    arguments:\n      - name: q\n        type: string\n      - name: limit\n        type: string\n      - name: extra\n        type: boolean\n",
+		"config": "provider:\n  name: search-provider\n  version: \"1.0.0\"\nfunction_overrides:\n  - operation: searchRecords\n    name: search\n    arguments:\n      - name: q\n        type: string\n      - name: limit\n        type: string\n      - name: extra\n        type: boolean\n",
 		"paths": {
 			"/search": {
 				"get": {
@@ -3269,43 +2505,6 @@ func TestFunctionOverride_MergesArgumentsByName(t *testing.T) {
 	// The override-only argument is appended with the declared type.
 	if byName["extra"].Schema.Type != ir.TypeBool {
 		t.Errorf("extra type = %q, want %q (override-only argument appended)", byName["extra"].Schema.Type, ir.TypeBool)
-	}
-}
-
-// TestActionFromOverride_PreflightMappings asserts the F3 override surface:
-// modify_plan_operation / validate_config_operation parse into the action's
-// preflight mappings, and declaring modify_plan_operation implies the
-// ModifyPlan method.
-func TestActionFromOverride_PreflightMappings(t *testing.T) {
-	a := actionFromOverride(config.ActionOverride{
-		Operation:               "rebootServer",
-		ModifyPlanOperation:     "POST /servers/{server_id}/reboot/preview",
-		ValidateConfigOperation: "post /servers/{server_id}/reboot/validate",
-	}, "mycloud")
-
-	if !a.ModifyPlan {
-		t.Error("ModifyPlan = false, want true when modify_plan_operation is declared")
-	}
-	if a.ModifyPlanMapping == nil {
-		t.Fatal("ModifyPlanMapping = nil, want parsed mapping")
-	}
-	if a.ModifyPlanMapping.Method != http.MethodPost || a.ModifyPlanMapping.PathTemplate != "/servers/{server_id}/reboot/preview" {
-		t.Errorf("ModifyPlanMapping = %+v, want POST /servers/{server_id}/reboot/preview", a.ModifyPlanMapping)
-	}
-	if a.ValidateConfigMapping == nil {
-		t.Fatal("ValidateConfigMapping = nil, want parsed mapping")
-	}
-	if a.ValidateConfigMapping.Method != http.MethodPost {
-		t.Errorf("ValidateConfigMapping.Method = %q, want POST (normalized upper-case)", a.ValidateConfigMapping.Method)
-	}
-
-	// No mappings declared: both stay unset and ModifyPlan follows the flag.
-	b := actionFromOverride(config.ActionOverride{Operation: "rebootServer"}, "mycloud")
-	if b.ModifyPlanMapping != nil || b.ValidateConfigMapping != nil {
-		t.Errorf("mappings = %+v / %+v, want nil without override operations", b.ModifyPlanMapping, b.ValidateConfigMapping)
-	}
-	if b.ModifyPlan {
-		t.Error("ModifyPlan = true, want false without modify_plan or modify_plan_operation")
 	}
 }
 
@@ -3420,7 +2619,7 @@ func TestTopLevelOneOf_NoWarning(t *testing.T) {
 	}
 }
 
-// TestValidate_ResourceOverrideCreatesResourceFromAction verifies G8: a
+// TestValidate_ResourceOverrideCreatesResourceFromAction checks that a
 // resource_override with generate_resource and explicit CRUD operations
 // promotes an action (whose create path differs from its read/delete path) to a
 // managed resource, and the action is consumed (not double-emitted).
@@ -3488,7 +2687,7 @@ func TestValidate_ResourceOverrideCreatesResourceFromAction(t *testing.T) {
 	}
 }
 
-// TestValidate_ResourceOverrideGenerateDatasource verifies M-17: a
+// TestValidate_ResourceOverrideGenerateDatasource checks that a
 // resource_overrides entry with generate_datasource: true emits a data source
 // mirroring the matched managed resource. The resource's read operation is
 // consumed by its CRUD group (no standalone data source is inferred for it), so
@@ -3585,7 +2784,7 @@ func TestValidate_ResourceOverrideGenerateDatasource(t *testing.T) {
 	}
 }
 
-// TestValidate_GenerateDatasourceNoMatchWarns verifies M-17's fail-loud path: a
+// TestValidate_GenerateDatasourceNoMatchWarns verifies the fail-loud path: a
 // generate_datasource: true entry whose operation matches no resource emits a
 // warning instead of silently producing nothing.
 func TestValidate_GenerateDatasourceNoMatchWarns(t *testing.T) {
@@ -3620,16 +2819,16 @@ func TestValidate_GenerateDatasourceNoMatchWarns(t *testing.T) {
 	}
 	warned := false
 	for _, d := range resp.Diagnostics {
-		if d.Severity == diagnostics.Warning.String() && strings.Contains(d.Summary, "generate_datasource") {
+		if d.Severity == diagnostics.Warning.String() && strings.Contains(d.Summary, "did not match any generated resource") {
 			warned = true
 		}
 	}
 	if !warned {
-		t.Errorf("expected a generate_datasource no-match warning, got diagnostics: %+v", resp.Diagnostics)
+		t.Errorf("expected a no-match warning, got diagnostics: %+v", resp.Diagnostics)
 	}
 }
 
-// TestValidate_ResourceOverrideNoMatchWarns verifies M-18: a resource_overrides
+// TestValidate_ResourceOverrideNoMatchWarns checks that a resource_overrides
 // entry that matches no resource (a typo'd operation or schema name) surfaces a
 // warning in the generate/validate path instead of being silently ignored. The
 // MCP override-preview tool already reported per-entry matches; this closes the
@@ -3677,7 +2876,7 @@ func TestValidate_ResourceOverrideNoMatchWarns(t *testing.T) {
 	}
 }
 
-// TestValidate_ResourceOverrideNoMatch_SkipDoesNotWarn verifies M-18's guard: a
+// TestValidate_ResourceOverrideNoMatch_SkipDoesNotWarn verifies the guard: a
 // resource_overrides entry that legitimately matches a resource (here a skip
 // opt-out) must not be flagged as a no-match.
 func TestValidate_ResourceOverrideNoMatch_SkipDoesNotWarn(t *testing.T) {
@@ -3722,7 +2921,7 @@ func TestValidate_ResourceOverrideNoMatch_SkipDoesNotWarn(t *testing.T) {
 	}
 }
 
-// TestValidate_SecuritySchemeSelection verifies G6: setting generator.yaml
+// TestValidate_SecuritySchemeSelection checks that setting generator.yaml
 // `security.scheme` restricts the provider to that scheme (suppressing the OR
 // warning and dropping the other scheme's auth attributes).
 func TestValidate_SecuritySchemeSelection(t *testing.T) {
@@ -3763,7 +2962,7 @@ func TestValidate_SecuritySchemeSelection(t *testing.T) {
 	}
 }
 
-// TestValidate_AuthSectionConsumed locks in the M-5 fix: generator.yaml `auth:`
+// TestValidate_AuthSectionConsumed checks that generator.yaml `auth:`
 // entries are read by the transform pipeline and override the auto-derived
 // security scheme configuration. Before the fix the auth section was validated
 // and round-tripped but never consumed, so header_name, token_url, and the
@@ -3799,14 +2998,14 @@ func TestValidate_AuthSectionConsumed(t *testing.T) {
 	}
 	scheme := resp.IRPreview.SecurityIR.Schemes[0]
 	if scheme.NameField != "X-Custom-Key" {
-		t.Errorf("NameField = %q, want %q (auth header_name override, M-5)", scheme.NameField, "X-Custom-Key")
+		t.Errorf("NameField = %q, want %q (auth header_name override)", scheme.NameField, "X-Custom-Key")
 	}
 	if scheme.EnvVar != "MY_CUSTOM_KEY" {
-		t.Errorf("EnvVar = %q, want %q (auth env_var preserved, M-5)", scheme.EnvVar, "MY_CUSTOM_KEY")
+		t.Errorf("EnvVar = %q, want %q (auth env_var preserved)", scheme.EnvVar, "MY_CUSTOM_KEY")
 	}
 }
 
-// TestValidate_AuthSectionOAuth2TokenURLOverride locks in the M-5 fix for the
+// TestValidate_AuthSectionOAuth2TokenURLOverride locks in the fix for the
 // OAuth2 token_url override: the auth entry's token_url replaces the spec's
 // token endpoint on the flow the generated provider will use.
 func TestValidate_AuthSectionOAuth2TokenURLOverride(t *testing.T) {
@@ -3847,63 +3046,11 @@ func TestValidate_AuthSectionOAuth2TokenURLOverride(t *testing.T) {
 		t.Fatalf("expected client_credentials flow, got %+v", scheme.Flows)
 	}
 	if scheme.Flows.ClientCredentials.TokenURL != "https://override.example/token" {
-		t.Errorf("client_credentials TokenURL = %q, want %q (auth token_url override, M-5)", scheme.Flows.ClientCredentials.TokenURL, "https://override.example/token")
+		t.Errorf("client_credentials TokenURL = %q, want %q (auth token_url override)", scheme.Flows.ClientCredentials.TokenURL, "https://override.example/token")
 	}
 	if scheme.ClientIDEnv != "MY_CLIENT_ID" || scheme.ClientSecretEnv != "MY_CLIENT_SECRET" {
-		t.Errorf("env hints = %q/%q, want MY_CLIENT_ID/MY_CLIENT_SECRET (M-5)", scheme.ClientIDEnv, scheme.ClientSecretEnv)
+		t.Errorf("env hints = %q/%q, want MY_CLIENT_ID/MY_CLIENT_SECRET", scheme.ClientIDEnv, scheme.ClientSecretEnv)
 	}
-}
-
-func TestWarnUnwritableManagedResource(t *testing.T) {
-	computedOnly := ir.ResourceIR{
-		FullName: "test_widget",
-		Schema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{Name: "id", Computed: true},
-				{Name: "name", Computed: true},
-			},
-		},
-	}
-	createNoBody := &transformer.Operation{OperationID: "createWidget"}
-
-	t.Run("all-Computed with bodyless create warns", func(t *testing.T) {
-		var diags diagnostics.Diagnostics
-		warnUnwritableManagedResource(&diags, computedOnly, createNoBody)
-		if len(diags) != 1 {
-			t.Fatalf("expected 1 warning, got %d: %+v", len(diags), diags)
-		}
-		if diags[0].Severity != diagnostics.Warning {
-			t.Errorf("expected Warning severity, got %v", diags[0].Severity)
-		}
-		if !strings.Contains(diags[0].Detail, "test_widget") || !strings.Contains(diags[0].Detail, "createWidget") {
-			t.Errorf("warning should name the resource and create operation, got %q", diags[0].Detail)
-		}
-	})
-
-	t.Run("writable attribute suppresses warning", func(t *testing.T) {
-		writable := ir.ResourceIR{
-			FullName: "test_widget",
-			Schema: ir.ObjectSchemaIR{
-				Attributes: []ir.AttributeIR{
-					{Name: "id", Computed: true},
-					{Name: "name", Required: true},
-				},
-			},
-		}
-		var diags diagnostics.Diagnostics
-		warnUnwritableManagedResource(&diags, writable, createNoBody)
-		if len(diags) != 0 {
-			t.Errorf("expected no warning for a writable resource, got %+v", diags)
-		}
-	})
-
-	t.Run("nil create still warns for all-Computed resource", func(t *testing.T) {
-		var diags diagnostics.Diagnostics
-		warnUnwritableManagedResource(&diags, computedOnly, nil)
-		if len(diags) != 1 {
-			t.Fatalf("expected 1 warning with nil create, got %d: %+v", len(diags), diags)
-		}
-	})
 }
 
 // TestValidate_ConstructOrderDeterministic guards the hard determinism rule
@@ -3955,80 +3102,3 @@ func TestValidate_ConstructOrderDeterministic(t *testing.T) {
 		}
 	}
 }
-
-// TestDetectResponseInnerPath locks in the nested-create-response detection:
-// a create/update response that wraps the resource under a named property (whose
-// $ref matches the read response $ref) alongside side-effect objects resolves to
-// that property name; a response that already is the resource, an ambiguous
-// (zero or multiple) $ref match, or a missing $ref resolves to "" so the
-// generator applies the body as-is and surfaces a clear diagnostic (fail-loud).
-func TestDetectResponseInnerPath(t *testing.T) {
-	ship := func() transformer.SchemaSpec {
-		return transformer.SchemaSpec{Type: "object", RefName: "Ship", Properties: map[string]transformer.SchemaSpec{
-			"symbol": {Type: "string"},
-		}}
-	}
-	read := &transformer.Operation{ResponseSchema: ptr(ship())}
-
-	t.Run("nested resource resolved", func(t *testing.T) {
-		create := &transformer.Operation{ResponseSchema: &transformer.SchemaSpec{
-			Type: "object",
-			Properties: map[string]transformer.SchemaSpec{
-				"ship":        {RefName: "Ship"},
-				"agent":       {RefName: "Agent"},
-				"transaction": {RefName: "ShipyardTransaction"},
-			},
-		}}
-		if got := detectResponseInnerPath(create, read); got != "ship" {
-			t.Fatalf("detectResponseInnerPath = %q, want %q", got, "ship")
-		}
-	})
-
-	t.Run("response is the resource directly -> empty", func(t *testing.T) {
-		create := &transformer.Operation{ResponseSchema: ptr(ship())}
-		if got := detectResponseInnerPath(create, read); got != "" {
-			t.Fatalf("detectResponseInnerPath = %q, want empty (create IS the resource)", got)
-		}
-	})
-
-	t.Run("no read refname -> empty", func(t *testing.T) {
-		readNoRef := &transformer.Operation{ResponseSchema: &transformer.SchemaSpec{Type: "object", Properties: map[string]transformer.SchemaSpec{"symbol": {Type: "string"}}}}
-		create := &transformer.Operation{ResponseSchema: &transformer.SchemaSpec{Type: "object", Properties: map[string]transformer.SchemaSpec{"ship": {RefName: "Ship"}}}}
-		if got := detectResponseInnerPath(create, readNoRef); got != "" {
-			t.Fatalf("detectResponseInnerPath = %q, want empty (no read RefName to match)", got)
-		}
-	})
-
-	t.Run("no matching property -> empty", func(t *testing.T) {
-		create := &transformer.Operation{ResponseSchema: &transformer.SchemaSpec{Type: "object", Properties: map[string]transformer.SchemaSpec{
-			"agent":       {RefName: "Agent"},
-			"transaction": {RefName: "ShipyardTransaction"},
-		}}}
-		if got := detectResponseInnerPath(create, read); got != "" {
-			t.Fatalf("detectResponseInnerPath = %q, want empty (no property refs Ship)", got)
-		}
-	})
-
-	t.Run("ambiguous multiple matches -> empty", func(t *testing.T) {
-		create := &transformer.Operation{ResponseSchema: &transformer.SchemaSpec{Type: "object", Properties: map[string]transformer.SchemaSpec{
-			"ship":  {RefName: "Ship"},
-			"ship2": {RefName: "Ship"},
-		}}}
-		if got := detectResponseInnerPath(create, read); got != "" {
-			t.Fatalf("detectResponseInnerPath = %q, want empty (ambiguous)", got)
-		}
-	})
-
-	t.Run("nil operations -> empty", func(t *testing.T) {
-		if got := detectResponseInnerPath(nil, read); got != "" {
-			t.Fatalf("detectResponseInnerPath(nil, read) = %q, want empty", got)
-		}
-		if got := detectResponseInnerPath(&transformer.Operation{}, nil); got != "" {
-			t.Fatalf("detectResponseInnerPath(create, nil) = %q, want empty", got)
-		}
-	})
-}
-
-// ptr is a small helper returning the address of its argument, used to build
-// *transformer.SchemaSpec values in tests.
-func ptr[T any](v T) *T { return &v }

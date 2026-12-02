@@ -1,0 +1,436 @@
+openapi: 3.0.3
+info: {title: Crud, version: 1.0.0}
+servers: [{url: https://api.example.com}]
+paths:
+  # A typical object with a write-only password, nested objects and
+  # properties that only the API sets.
+  /widgets:
+    post:
+      operationId: createWidget
+      parameters:
+        - {name: X-Trace, in: header, schema: {type: string}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/WidgetInput'}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Widget'}}}}
+        "409": {description: "Quota exceeded: 100% of the limit is used, %d left"}
+  /widgets/{widgetId}:
+    parameters:
+      - {name: widgetId, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getWidget
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Widget'}}}}
+    put:
+      operationId: updateWidget
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/WidgetInput'}}}
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Widget'}}}}
+    delete:
+      operationId: deleteWidget
+      parameters:
+        - {name: force, in: query, schema: {type: boolean}}
+      responses:
+        "204": {description: gone}
+  # An integer identifier.
+  /gadgets:
+    post:
+      operationId: createGadget
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/Gadget'}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Gadget'}}}}
+  /gadgets/{gadgetId}:
+    parameters:
+      - {name: gadgetId, in: path, required: true, schema: {type: integer}}
+    get:
+      operationId: getGadget
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Gadget'}}}}
+    delete:
+      operationId: deleteGadget
+      responses:
+        "204": {description: gone}
+  # An object that is addressed by values from the configuration.
+  /zones/{zone}/hosts:
+    parameters:
+      - {name: zone, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: listHosts
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Host'}}}}}
+    post:
+      operationId: createHost
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/Host'}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Host'}}}}
+  /zones/{zone}/hosts/{name}:
+    parameters:
+      - {name: zone, in: path, required: true, schema: {type: string}}
+      - {name: name, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getHost
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Host'}}}}
+    put:
+      operationId: updateHost
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/Host'}}}
+      responses:
+        2XX: {description: ok}
+    delete:
+      operationId: deleteHost
+      responses:
+        default: {description: gone}
+  # Write-only properties: at the top level, nested where Terraform allows
+  # them, nested where it does not, and one that only the create accepts.
+  /accounts:
+    post:
+      operationId: createAccount
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/AccountInput'}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Account'}}}}
+  /accounts/{accountId}:
+    parameters:
+      - {name: accountId, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getAccount
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Account'}}}}
+    put:
+      operationId: updateAccount
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/AccountUpdate'}}}
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Account'}}}}
+    delete:
+      operationId: deleteAccount
+      responses:
+        "204": {description: gone}
+  # The read returns a list without an envelope.
+  /rules:
+    get:
+      operationId: listRules
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Rule'}}}}}
+    post:
+      operationId: createRule
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/Rule'}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Rule'}}}}
+  /rules/{ruleId}:
+    parameters:
+      - {name: ruleId, in: path, required: true, schema: {type: string}}
+    delete:
+      operationId: deleteRule
+      responses:
+        "204": {description: gone}
+  # An enum in the path that nothing supplies, an optional parameter that is
+  # also a property, and free-form values inside an object.
+  /{apiVersion}/things:
+    parameters:
+      - {name: apiVersion, in: path, required: true, schema: {type: string, enum: [v4, v4beta]}}
+    get:
+      operationId: listThings
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Thing'}}}}}
+    post:
+      operationId: createThing
+      parameters:
+        - {name: region, in: query, schema: {type: string}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/Thing'}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Thing'}}}}
+  /{apiVersion}/things/{thingId}:
+    parameters:
+      - {name: apiVersion, in: path, required: true, schema: {type: string, enum: [v4, v4beta]}}
+      - {name: thingId, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getThing
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Thing'}}}}
+    delete:
+      operationId: deleteThing
+      responses:
+        "204": {description: gone}
+  # Two required files in one request.
+  /papers:
+    post:
+      operationId: createPaper
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [title, front, back]
+              properties:
+                title: {type: string}
+                front: {type: string, format: binary}
+                back: {type: string, format: binary}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Paper'}}}}
+  /papers/{paperId}:
+    parameters:
+      - {name: paperId, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getPaper
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Paper'}}}}
+    delete:
+      operationId: deletePaper
+      responses:
+        "204": {description: gone}
+  # Inputs other than plain values and JSON bodies of writes.
+  /notes:
+    post:
+      operationId: createNote
+      parameters:
+        - {name: api-version, in: query, required: true, schema: {type: integer}}
+        - {name: session, in: cookie, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/NoteInput'}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Note'}}}}
+  /notes/{noteId}:
+    parameters:
+      - {name: noteId, in: path, required: true, style: matrix, schema: {type: string}}
+    get:
+      operationId: getNote
+      parameters:
+        - {name: api-version, in: query, required: true, schema: {type: string}}
+        - {name: session, in: cookie, required: true, schema: {type: string}}
+        - {name: filter, in: query, style: deepObject, explode: true, schema: {type: object, properties: {a: {type: string}, b: {type: integer}}}}
+        - {name: options, in: query, schema: {type: object, additionalProperties: {type: string}}}
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Note'}}}}
+    delete:
+      operationId: deleteNote
+      parameters:
+        - {name: api-version, in: query, required: true, schema: {type: string}}
+        - {name: session, in: cookie, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string}
+                title: {type: string}
+      responses:
+        "204": {description: gone}
+  # A request body that cannot be sent.
+  /blobs:
+    post:
+      operationId: createBlob
+      requestBody:
+        required: true
+        content: {text/csv: {schema: {type: string}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Paper'}}}}
+  /blobs/{blobId}:
+    parameters:
+      - {name: blobId, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: getBlob
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Paper'}}}}
+    delete:
+      operationId: deleteBlob
+      responses:
+        "204": {description: gone}
+components:
+  schemas:
+    NoteInput:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        title: {type: string}
+        text: {type: string}
+    Note:
+      type: object
+      required: [id, title]
+      properties:
+        id: {type: string, readOnly: true}
+        title: {type: string}
+        text: {type: string}
+    Rule:
+      type: object
+      required: [name]
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}
+    Thing:
+      type: object
+      required: [name]
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}
+        region: {type: string}
+        limits:
+          type: object
+          properties:
+            max: {type: integer}
+            extra: {type: object}
+    Paper:
+      type: object
+      properties:
+        id: {type: string, readOnly: true}
+        title: {type: string}
+    Host:
+      type: object
+      required: [name, zone]
+      properties:
+        name: {type: string}
+        zone: {type: string}
+        image: {type: string}
+        address: {type: string, readOnly: true}
+    AccountInput:
+      type: object
+      required: [name, password]
+      properties:
+        name: {type: string}
+        password: {type: string, writeOnly: true}
+        recoveryCode: {type: string, writeOnly: true}
+        login:
+          type: object
+          writeOnly: true
+          required: [user]
+          properties:
+            user: {type: string}
+            pins: {type: array, items: {type: integer}}
+        contacts:
+          type: array
+          items:
+            type: object
+            required: [email]
+            properties:
+              email: {type: string}
+              passCode: {type: string, writeOnly: true}
+        profile:
+          type: object
+          properties:
+            city: {type: string}
+            secretAnswer: {type: string, writeOnly: true}
+    AccountUpdate:
+      type: object
+      properties:
+        name: {type: string}
+        password: {type: string, writeOnly: true}
+        login:
+          type: object
+          writeOnly: true
+          properties:
+            user: {type: string}
+            pins: {type: array, items: {type: integer}}
+        contacts:
+          type: array
+          items:
+            type: object
+            properties:
+              email: {type: string}
+              passCode: {type: string, writeOnly: true}
+        profile:
+          type: object
+          properties:
+            city: {type: string}
+            secretAnswer: {type: string, writeOnly: true}
+    Account:
+      type: object
+      required: [id, name]
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}
+        profile:
+          type: object
+          properties:
+            city: {type: string}
+            secretAnswer: {type: string, writeOnly: true}
+    WidgetInput:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string}
+        description: {type: string}
+        count: {type: integer}
+        enabled: {type: boolean}
+        tags: {type: array, items: {type: string}}
+        password: {type: string}
+        token: {type: string}
+        revision: {type: integer}
+        settings:
+          type: object
+          properties:
+            mode: {type: string}
+            maxRetries: {type: integer}
+            apiSecret: {type: string}
+            computedVal: {type: string, readOnly: true}
+        rules:
+          type: array
+          items:
+            type: object
+            required: [name]
+            properties:
+              name: {type: string}
+              priority: {type: integer}
+              secretKey: {type: string}
+    Widget:
+      type: object
+      required: [id, name]
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}
+        description: {type: string}
+        count: {type: integer}
+        enabled: {type: boolean}
+        tags: {type: array, items: {type: string}}
+        token: {type: string}
+        revision: {type: integer}
+        createdAt: {type: string, readOnly: true}
+        settings:
+          type: object
+          properties:
+            mode: {type: string}
+            maxRetries: {type: integer}
+            apiSecret: {type: string}
+            computedVal: {type: string, readOnly: true}
+        rules:
+          type: array
+          items:
+            type: object
+            required: [name, id]
+            properties:
+              id: {type: integer, readOnly: true}
+              name: {type: string}
+              priority: {type: integer}
+              secretKey: {type: string}
+    Gadget:
+      type: object
+      required: [name]
+      properties:
+        id: {type: integer, readOnly: true}
+        name: {type: string}
+        size: {type: integer}
+        options:
+          type: object
+          properties:
+            color: {type: string}
+            weight: {type: integer}

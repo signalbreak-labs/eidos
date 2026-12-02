@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -12,18 +15,19 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/signalbreak-labs/eidos/pkg/api"
 	"github.com/signalbreak-labs/eidos/pkg/config"
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/generator"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
+	"github.com/signalbreak-labs/eidos/pkg/pipeline"
 	"github.com/signalbreak-labs/eidos/pkg/specsource"
 )
 
 type generateFlags struct {
 	// Spec is the path to the OpenAPI specification file, or an http(s) URL
-	// that is fetched with the PROJECT_DESIGN §23 hardening (https-only by default,
-	// SSRF guard, size/timeout caps, optional env-var-only auth). For
+	// that is fetched with the safeguards of pkg/specsource (https only by
+	// default, SSRF guard, size and time limits, credentials only from
+	// environment variables). For
 	// reproducible generation, pin a remote spec: commit the downloaded copy or
 	// use a versioned spec URL — the remote document is not pinned across runs.
 	spec string
@@ -87,6 +91,7 @@ func newGenerateCmd() *cobra.Command {
 		Short: "Generate a Terraform provider from an OpenAPI specification",
 		Long: `Runs the Eidos generation pipeline to turn an OpenAPI spec into a
 Terraform provider. Use --dry-run to preview what would be generated.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return recoverCommand(cmd, func() error { return runGenerate(cmd, flags) })
 		},
@@ -98,15 +103,15 @@ Terraform provider. Use --dry-run to preview what would be generated.`,
 	cmd.Flags().BoolVar(&flags.dryRun, "dry-run", false, "Run the full pipeline without writing files; print a summary")
 	cmd.Flags().StringVar(&flags.dryRunOutput, "dry-run-output", "", "Path to write the dry-run summary (JSON or text)")
 	cmd.Flags().BoolVar(&flags.generateConfig, "generate-config", false, "Write a starter generator.yaml into the output directory")
-	cmd.Flags().BoolVar(&flags.force, "force", false, "Overwrite an existing generator.yaml when used with --generate-config, or overwrite generated provider files in write mode")
+	cmd.Flags().BoolVar(&flags.force, "force", false, "Overwrite an existing generator.yaml when used with --generate-config, generated provider files in write mode, or any existing file with --dry-run-output. Write mode also deletes unmodified files of the previous run that are no longer generated")
 	cmd.Flags().StringVar(&flags.providerName, "provider-name", "", "Provider name for the starter config when used with --generate-config (defaults to the spec title)")
-	cmd.Flags().BoolVar(&flags.generateTerraformTests, "generate-terraform-tests", false, "Generate native Terraform .tftest.hcl files")
+	cmd.Flags().BoolVar(&flags.generateTerraformTests, "generate-terraform-tests", false, "Generate native Terraform .tftest.hcl files. Mirrors generate_terraform_tests.")
 	cmd.Flags().BoolVar(&flags.noUsePutAsCreate, "no-use-put-as-create", false,
 		"With --generate-config, emit use_put_as_create: false (kill-switch). By default the starter config records use_put_as_create: true, so an instance-path PUT with no collection POST is used as the Create (upsert).")
 	cmd.Flags().BoolVar(&flags.skipBuild, "skip-build", false,
 		"Skip the build/CI/release files (GNUmakefile, .goreleaser.yml, .github/workflows/release.yml, terraform-registry-manifest.json). Mirrors generation.skip_build.")
 	cmd.Flags().BoolVar(&flags.onlyBuild, "only-build", false,
-		"Generate only the build/CI/release files (GNUmakefile, .goreleaser.yml, .github/workflows/release.yml, terraform-registry-manifest.json) and nothing else. --dynamic-release additionally adds .github/workflows/regenerate-and-release.yml. Mutually exclusive with --skip-build.")
+		"Generate only the build/CI/release files (GNUmakefile, .goreleaser.yml, .github/workflows/release.yml, terraform-registry-manifest.json) and nothing else. --dynamic-release additionally adds .github/workflows/regenerate-and-release.yml and .gitignore. Mutually exclusive with --skip-build; overrides generation.skip_build.")
 	cmd.Flags().BoolVar(&flags.dynamicRelease, "dynamic-release", false,
 		"Also generate .github/workflows/regenerate-and-release.yml: a workflow that regenerates the provider from its spec and publishes a release using the eidos CI image. Mirrors generation.dynamic_release.enabled.")
 	flags.remote.register(cmd)
@@ -120,7 +125,7 @@ Terraform provider. Use --dry-run to preview what would be generated.`,
 // printConfigWarnings surfaces non-fatal config validation warnings (both
 // schema and operation set on an override, env-var collisions). cfg.Warnings
 // carries yaml:"-" so a generator.yaml round-trip cannot hold them; without
-// this they would be written by config.Validate and immediately lost (M-16).
+// this they would be written by config.Validate and immediately lost.
 func printConfigWarnings(cmd *cobra.Command, cfg *config.Config) {
 	if cfg == nil {
 		return
@@ -138,7 +143,7 @@ func printConfigWarnings(cmd *cobra.Command, cfg *config.Config) {
 // non-zero exit (Cobra prints the error) plus a logged stack trace instead of
 // crashing the process mid-run. The generator already converts its own panics
 // into render errors (renderFileSafely); this is the outer safety net for any
-// other panic in the command path (N-65).
+// other panic in the command path.
 func recoverCommand(cmd *cobra.Command, run func() error) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -156,26 +161,40 @@ func runGenerate(cmd *cobra.Command, flags *generateFlags) error {
 	if flags.onlyBuild && flags.skipBuild {
 		return fmt.Errorf("--only-build and --skip-build are mutually exclusive")
 	}
+	if !flags.generateConfig {
+		for _, name := range []string{"provider-name", "no-use-put-as-create"} {
+			if cmd.Flags().Changed(name) {
+				return fmt.Errorf("--%s only applies to the starter config and requires --generate-config; use provider.name or use_put_as_create in generator.yaml for generation", name)
+			}
+		}
+	}
 
 	// The config is loaded before the spec so a remote --spec fetch can honor
 	// the generator.yaml spec.auth section (CLI flags override it).
-	cfg, err := loadGeneratorConfig(flags.config)
+	cfg, err := loadGeneratorConfig(cmd.Context(), flags.config)
 	if err != nil {
 		return err
 	}
 	printConfigWarnings(cmd, cfg)
 
-	specBytes, contentType, specPath, specDisplay, err := resolveGenerateSpec(cmd.Context(), flags, cfg)
+	spec, err := resolveGenerateSpec(cmd, flags, cfg)
 	if err != nil {
 		return err
 	}
 
 	// In non-dry-run --generate-config mode, handleGenerateConfig builds its
 	// own IR from the spec. Building the provider IR here too would parse the
-	// spec twice (M-1), so defer the main build until after the starter-config
-	// path has had a chance to short-circuit.
-	if flags.generateConfig && !flags.dryRun {
-		done, err := handleGenerateConfig(cmd, flags, specBytes, specDisplay)
+	// spec twice, so defer the main build until after the starter-config path
+	// has had a chance to short-circuit.
+	if flags.generateConfig {
+		if cfg != nil {
+			printDiagnostic(cmd.ErrOrStderr(), diagnostics.Diagnostic{
+				Severity: diagnostics.Warning,
+				Summary:  "--config does not affect the starter config",
+				Detail:   "The starter config is derived from the spec alone; only the spec section of the --config file is used, to find the spec.",
+			})
+		}
+		done, err := handleGenerateConfig(cmd, flags, spec)
 		if err != nil {
 			return err
 		}
@@ -186,13 +205,13 @@ func runGenerate(cmd *cobra.Command, flags *generateFlags) error {
 
 	// --output is required for full (non-dry-run) generation. Validate it before
 	// running the expensive IR pipeline so a missing flag fails fast instead of
-	// after all the parse/transform/generate work (L-2). The dry-run and
+	// after all the parse/transform/generate work. The dry-run and
 	// --generate-config short-circuit paths above do not need --output.
 	if !flags.dryRun && flags.output == "" {
 		return fmt.Errorf("--output is required for full provider generation")
 	}
 
-	provider, _, genDiags, err := api.BuildProviderIRWithName(specBytes, specDisplay, contentType, cfg)
+	provider, version, genDiags, err := pipeline.BuildProviderIRContext(cmd.Context(), spec.source(), cfg)
 	if err != nil {
 		return failBuildProviderIR(cmd, genDiags, err)
 	}
@@ -204,18 +223,13 @@ func runGenerate(cmd *cobra.Command, flags *generateFlags) error {
 		return failBuildProviderIR(cmd, genDiags, fmt.Errorf("spec cannot be generated: the provider IR contains error diagnostics (see above)"))
 	}
 
-	if cfg != nil {
-		filter := generator.ProviderFilterFromConfig(cfg.Generation)
-		// Surface malformed include/exclude patterns (e.g. an unmatched "[")
-		// before filtering so a typo does not silently drop an entire construct
-		// family (M-57).
-		if err := filter.Validate(); err != nil {
-			return err
-		}
-		provider = generator.FilterProviderIR(provider, filter)
+	provider, filterDiags, err := generator.FilterFromConfig(provider, cfg)
+	if err != nil {
+		return err
 	}
+	genDiags = append(genDiags, filterDiags...)
 
-	// G39: surface Terraform platform size-limit diagnostics (warning as the
+	// Surface Terraform platform size-limit diagnostics (warning as the
 	// estimated serialized schema approaches the 64 MiB GetProviderSchema cap)
 	// alongside the pipeline diagnostics. Description truncation — the lever for
 	// a provider over the cap — is applied before the check so a configured
@@ -228,35 +242,22 @@ func runGenerate(cmd *cobra.Command, flags *generateFlags) error {
 		return failBuildProviderIR(cmd, genDiags, fmt.Errorf("spec cannot be generated: the provider IR contains error diagnostics (see above)"))
 	}
 
-	if flags.generateConfig && flags.dryRun {
-		done, err := handleGenerateConfig(cmd, flags, specBytes, specDisplay)
-		if err != nil {
-			return err
-		}
-		if done {
-			return nil
-		}
-	}
-
 	mode := generator.ModeWrite
 	if flags.dryRun {
 		mode = generator.ModeRecord
 	}
 
 	collectOpts := collectOptionsFor(cfg, flags)
-	// The emitted generator.yaml preserves the input config's input-only
-	// sections (spec:, generation:, provider metadata, client/naming/security/
-	// limits, operation filters, feature toggles) so regenerating from the
-	// output directory is a lossless round-trip (§3.5). cfg is nil when the
-	// run was started from a bare --spec.
-	collectOpts.BaseConfig = cfg
-
+	if err := recordSpec(&collectOpts, spec, flags.output, formatFromVersion(version)); err != nil {
+		return err
+	}
+	genDiags = append(genDiags, generator.DynamicReleaseDiagnostics(cfg, collectOpts)...)
 	// The generator re-emits a canonical generator.yaml from the IR (round-trip
 	// reproducibility). When --output is the same directory as the input --config,
 	// that emitted file would clobber the user's hand-written source-of-truth
 	// config. Detect the collision and skip the emitted config, warning so the
-	// user knows the canonical config was withheld rather than silently dropped
-	// (M-74). The non-collision case still writes the canonical config into the
+	// user knows the canonical config was withheld rather than silently dropped.
+	// The non-collision case still writes the canonical config into the
 	// output directory.
 	if collides, err := configOutputCollidesWithInput(flags.config, flags.output); err != nil {
 		return err
@@ -269,30 +270,27 @@ func runGenerate(cmd *cobra.Command, flags *generateFlags) error {
 			flags.config)
 	}
 
+	// Last chance to stop: the write itself is quick and all-or-nothing.
+	if err := cmd.Context().Err(); err != nil {
+		return err
+	}
 	files, err := generator.Run(provider, generator.Options{
 		Mode:           mode,
 		OutputDir:      flags.output,
 		CollectOptions: collectOpts,
 		Force:          flags.force,
 		Limits:         limitsFromConfig(cfg),
+		Report:         func(d diagnostics.Diagnostic) { genDiags = append(genDiags, d) },
 	})
 	if err != nil {
-		return fmt.Errorf("generation failed: %w", err)
+		// The pipeline diagnostics often explain the failure (or are the only
+		// warnings the user will see for this spec), so print them here too.
+		return failBuildProviderIR(cmd, genDiags, fmt.Errorf("generation failed: %w", err))
 	}
 
-	return writeGenerateSummary(cmd, flags, specPath, provider, files, genDiags)
+	return writeGenerateSummary(cmd, flags, spec.ref, provider, files, genDiags)
 }
 
-// collectOptionsFor builds the generator CollectOptions for a run from the
-// default-on set, the generator.yaml generation.skip_* toggles, and the CLI
-// build flags. The generation.skip_tests/skip_docs/skip_build keys existed
-// before but were never applied (the CLI hardcoded the default-on options);
-// wiring them here makes the documented toggles functional. --skip-build is
-// the CLI equivalent of skip_build and wins when both are set. --only-build
-// short-circuits to exactly the four build/CI/release files, overriding every
-// other selection; the full parse→transform pipeline still runs because the
-// scaffolding is templated from BuildConfig, which is derived from the provider
-// name.
 // limitsFromConfig returns the generator.yaml limits: section, or nil when no
 // config is in play (the generator then applies its built-in Terraform
 // platform defaults).
@@ -303,60 +301,26 @@ func limitsFromConfig(cfg *config.Config) *config.LimitsConfig {
 	return cfg.Limits
 }
 
+// collectOptionsFor returns the options for a run: those of the config, with
+// the CLI flags applied on top. --only-build short-circuits to exactly the
+// build/CI/release files, overriding every other selection; the full
+// parse→transform pipeline still runs because the scaffolding is templated from
+// BuildConfig, which is derived from the provider name.
 func collectOptionsFor(cfg *config.Config, flags *generateFlags) generator.CollectOptions {
-	opts := generator.DefaultCollectOptions()
-	opts.IncludeTerraformTests = flags.generateTerraformTests
-	if cfg != nil {
-		if cfg.Generation.SkipTests {
-			opts.IncludeTests = false
-		}
-		if cfg.Generation.SkipDocs {
-			opts.IncludeDocs = false
-		}
-		if cfg.Generation.SkipBuild {
-			opts.IncludeBuild = false
-		}
+	opts := generator.CollectOptionsFromConfig(cfg)
+	if flags.generateTerraformTests {
+		opts.IncludeTerraformTests = true
 	}
 	if flags.skipBuild {
 		opts.IncludeBuild = false
 	}
-	// Dynamic release is opt-in via --dynamic-release or
-	// generation.dynamic_release.enabled. It applies to both full and
-	// --only-build runs: the regenerate-and-release workflow is part of the
-	// build/CI scaffolding set, so --only-build --dynamic-release emits it
-	// alongside the four static scaffolding files instead of silently dropping
-	// the flag (M-78). The image and spec_path come from the config block; the
-	// emitter applies its own defaults when they are empty.
-	if flags.dynamicRelease || (cfg != nil && cfg.Generation.DynamicRelease != nil && cfg.Generation.DynamicRelease.Enabled) {
+	if flags.dynamicRelease {
 		opts.IncludeDynamicRelease = true
-		if cfg != nil && cfg.Generation.DynamicRelease != nil {
-			opts.DynamicReleaseImage = cfg.Generation.DynamicRelease.Image
-			opts.DynamicReleaseSpecPath = cfg.Generation.DynamicRelease.SpecPath
-		}
-	}
-	// When dynamic_release.spec_path is unset, fall back to the top-level
-	// spec.path so a remote spec URL configured there drives the regeneration
-	// workflow instead of the hardcoded "spec.yaml" default (which would not
-	// exist in the repo and would make the manual workflow fail at runtime).
-	// The emitter still applies its own default only when both are empty (M-79).
-	if opts.IncludeDynamicRelease && strings.TrimSpace(opts.DynamicReleaseSpecPath) == "" && cfg != nil {
-		opts.DynamicReleaseSpecPath = cfg.Spec.Path
-	}
-	// sign_release is the opt-out for default-on GPG signing. Thread the *bool
-	// through so an explicit false disables signing; nil (no config) keeps the
-	// BuildConfigFromIR default of signed releases.
-	if cfg != nil {
-		opts.SignRelease = cfg.SignRelease
-		opts.GoModule = cfg.GoModule
-		// provider.namespace — or the repository owner it resolves from —
-		// overrides the provider-name default so the README advertises the
-		// real registry address (§3.9).
-		opts.RegistryNamespace = cfg.Provider.RegistryNamespace()
 	}
 	if flags.onlyBuild {
 		// OnlyBuild emits exactly the build/CI/release scaffolding and nothing
 		// else, but still honors an opted-in dynamic release workflow and an
-		// explicit sign_release opt-out (N-39).
+		// explicit sign_release opt-out.
 		return generator.CollectOptions{
 			OnlyBuild:              true,
 			IncludeDynamicRelease:  opts.IncludeDynamicRelease,
@@ -369,16 +333,39 @@ func collectOptionsFor(cfg *config.Config, flags *generateFlags) generator.Colle
 	return opts
 }
 
+// recordSpec makes the generated generator.yaml and the dynamic-release workflow
+// name the spec, if the config does not and it is also there for whoever uses
+// them: it is below the output directory, or a URL. A path to another place
+// would only work on this machine, and differ between machines.
+func recordSpec(opts *generator.CollectOptions, spec specInput, outputDir, format string) error {
+	path, err := spec.pathBelow(outputDir)
+	if err != nil || path == "" {
+		return err
+	}
+	if opts.BaseConfig == nil || opts.BaseConfig.Spec.Path == "" {
+		var base config.Config
+		if opts.BaseConfig != nil {
+			base = *opts.BaseConfig
+		}
+		base.Spec.Path, base.Spec.Format = path, format
+		opts.BaseConfig = &base
+		if strings.TrimSpace(opts.DynamicReleaseSpecPath) == "" {
+			opts.DynamicReleaseSpecPath = path
+		}
+	}
+	return nil
+}
+
 // configOutputCollidesWithInput reports whether the generator-emitted
 // generator.yaml (written to <outputDir>/generator.yaml) would overwrite the
 // user's input --config file. The emitted config is a round-trip canonical
 // re-serialization of the IR; when it lands on the input path it clobbers the
-// user's hand-written source-of-truth config (M-74).
+// user's hand-written source-of-truth config.
 //
 // Returns false when either path is empty (no input config, or no write target
 // such as a dry-run without --output), so those paths keep emitting/listing the
-// canonical config. Paths are compared by their cleaned absolute form so
-// relative paths, ".", and trailing-slash variants all resolve consistently.
+// canonical config. The files are compared by identity, not just by path, so
+// symlinked directories and case-insensitive filesystems are recognized.
 func configOutputCollidesWithInput(configPath, outputDir string) (bool, error) {
 	if configPath == "" || outputDir == "" {
 		return false, nil
@@ -391,33 +378,33 @@ func configOutputCollidesWithInput(configPath, outputDir string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("failed to resolve output directory %q: %w", outputDir, err)
 	}
-	emitted := filepath.Clean(filepath.Join(absOutput, "generator.yaml"))
-	return filepath.Clean(absConfig) == emitted, nil
+	emitted := filepath.Join(absOutput, "generator.yaml")
+	if absConfig == emitted {
+		return true, nil
+	}
+	emittedInfo, emittedErr := os.Stat(emitted)
+	configInfo, configErr := os.Stat(absConfig)
+	if emittedErr != nil || configErr != nil {
+		// A file that does not exist cannot be the other one.
+		return false, nil
+	}
+	return os.SameFile(emittedInfo, configInfo), nil
 }
 
 // resolveGenerateSpec resolves the spec source for a generation run. --spec is
 // optional when --config supplies a generator.yaml with a spec.path; the CLI
 // flag takes precedence (consistent with spec.auth, which CLI flags also
 // override). Fail loud when neither is set rather than silently producing
-// nothing. The display path is the absolute local path for a file spec, or the
-// URL itself for a remote spec (filepath.Abs would mangle a URL).
-func resolveGenerateSpec(ctx context.Context, flags *generateFlags, cfg *config.Config) ([]byte, string, string, string, error) {
-	specPath := flags.spec
-	if specPath == "" && cfg != nil {
-		specPath = strings.TrimSpace(cfg.Spec.Path)
+// nothing.
+func resolveGenerateSpec(cmd *cobra.Command, flags *generateFlags, cfg *config.Config) (specInput, error) {
+	ref := flags.spec
+	if ref == "" && cfg != nil {
+		ref = resolveConfigSpecPath(flags.config, strings.TrimSpace(cfg.Spec.Path))
 	}
-	if specPath == "" {
-		return nil, "", "", "", fmt.Errorf("--spec is required (or set spec.path in the generator.yaml passed via --config)")
+	if ref == "" {
+		return specInput{}, fmt.Errorf("--spec is required (or set spec.path in the generator.yaml passed via --config)")
 	}
-	specBytes, contentType, err := loadSpecBytes(ctx, specPath, flags.remote.options(cfg))
-	if err != nil {
-		return nil, "", "", "", err
-	}
-	specDisplay := specPath
-	if localPath, ok := specsource.LocalPath(specPath); ok {
-		specDisplay = localPath
-	}
-	return specBytes, contentType, specPath, specDisplay, nil
+	return loadSpecInput(cmd.Context(), ref, flags.remote.options(cfg), cmd.ErrOrStderr())
 }
 
 func validateDryRunOutput(path string, dryRun bool) error {
@@ -433,14 +420,13 @@ func validateDryRunOutput(path string, dryRun bool) error {
 	return nil
 }
 
-func loadGeneratorConfig(configPath string) (*config.Config, error) {
+func loadGeneratorConfig(ctx context.Context, configPath string) (*config.Config, error) {
 	if configPath == "" {
 		return nil, nil
 	}
-	//nolint:gosec // config file path is user-supplied and intentionally read.
-	cfgBytes, err := os.ReadFile(configPath)
+	cfgBytes, err := specsource.LoadConfig(ctx, configPath, specsource.Options{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to read config %q: %w", configPath, err)
+		return nil, err
 	}
 	cfg, err := config.LoadBytes(cfgBytes)
 	if err != nil {
@@ -453,28 +439,21 @@ func loadGeneratorConfig(configPath string) (*config.Config, error) {
 // done=true when the command should stop after writing (non-dry-run), and
 // done=false when generation should continue with the provider dry-run summary
 // (dry-run mode).
-func handleGenerateConfig(cmd *cobra.Command, flags *generateFlags, specBytes []byte, specDisplay string) (bool, error) {
+func handleGenerateConfig(cmd *cobra.Command, flags *generateFlags, spec specInput) (bool, error) {
 	outputPath, err := starterConfigPath(flags.output)
 	if err != nil {
 		return false, err
 	}
-	providerName := strings.TrimSpace(flags.providerName)
 	if flags.dryRun {
-		return false, writeDryRunStarterConfigHint(cmd.OutOrStdout(), outputPath, specDisplay)
+		return false, writeDryRunStarterConfigHint(cmd.OutOrStdout(), outputPath)
 	}
-	// PUT-as-create is default-on; --no-use-put-as-create records the kill-switch
-	// in the emitted starter config.
-	usePutAsCreate := !flags.noUsePutAsCreate
-	convertDiags, err := writeStarterConfigFromSpec(specBytes, specDisplay, outputPath, providerName, flags.force, usePutAsCreate)
-	// Print diagnostics before the error check so a refused write (error-severity
-	// diagnostics, N-57) still surfaces the reasons.
-	for _, d := range convertDiags {
-		printDiagnostic(cmd.ErrOrStderr(), d)
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, writeStarterConfigHint(cmd.OutOrStdout(), outputPath, specDisplay)
+	err = writeStarterConfig(cmd, spec, starterConfigOptions{
+		outputPath:    outputPath,
+		providerName:  flags.providerName,
+		force:         flags.force,
+		noPutAsCreate: flags.noUsePutAsCreate,
+	})
+	return err == nil, err
 }
 
 // failBuildProviderIR prints the pipeline diagnostics and wraps err so the
@@ -488,12 +467,8 @@ func failBuildProviderIR(cmd *cobra.Command, genDiags diagnostics.Diagnostics, e
 }
 
 func printDiagnostic(w io.Writer, d diagnostics.Diagnostic) {
-	msg := d.Summary
-	if d.Detail != "" {
-		msg += ": " + d.Detail
-	}
 	//nolint:errcheck // diagnostic printing; I/O errors are best-effort
-	fmt.Fprintf(w, "%s: %s\n", d.Severity.String(), msg)
+	fmt.Fprintln(w, d.String())
 }
 
 func starterConfigPath(outputDir string) (string, error) {
@@ -525,12 +500,8 @@ func writeStarterConfigHint(w io.Writer, outputPath, absSpec string) error {
 
 // writeDryRunStarterConfigHint prints the preview message when --generate-config
 // is used with --dry-run, without writing the config to disk.
-func writeDryRunStarterConfigHint(w io.Writer, outputPath, absSpec string) error {
-	var msg bytes.Buffer
-	fmt.Fprintf(&msg, "Would write starter generator config to %s\n", outputPath)
-	fmt.Fprintf(&msg, "Next: edit %s, then run 'eidos generate --config %s' (spec.path is read from the config; pass --spec %q to override)\n", outputPath, outputPath, absSpec)
-	fmt.Fprint(&msg, "Specify --output <dir> to choose a target directory for the generated provider.\n")
-	_, err := w.Write(msg.Bytes())
+func writeDryRunStarterConfigHint(w io.Writer, outputPath string) error {
+	_, err := fmt.Fprintf(w, "Would write starter generator config to %s\nRun the command again without --dry-run to write it.\n", outputPath)
 	return err
 }
 
@@ -555,18 +526,59 @@ func writeGenerateSummary(cmd *cobra.Command, flags *generateFlags, specPath str
 	}
 
 	if flags.dryRunOutput != "" {
-		dir := filepath.Dir(flags.dryRunOutput)
-		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o750); err != nil {
-				return fmt.Errorf("failed to create dry-run output directory: %w", err)
-			}
-		}
-		if err := os.WriteFile(flags.dryRunOutput, output, 0o600); err != nil {
-			return fmt.Errorf("failed to write dry-run output: %w", err)
-		}
-		return nil
+		return writeDryRunOutput(flags.dryRunOutput, output, flags.force)
 	}
 
 	_, err = cmd.OutOrStdout().Write(output)
 	return err
+}
+
+// writeDryRunOutput writes the summary to path, which is relative to the
+// working directory. The write goes through os.Root, so a symlink cannot lead
+// it out of that directory. An existing file is only replaced if it is an
+// earlier summary, unless force is set.
+func writeDryRunOutput(path string, summary []byte, force bool) (err error) {
+	cwd, err := os.OpenRoot(".")
+	if err != nil {
+		return fmt.Errorf("failed to write dry-run output: %w", err)
+	}
+	defer func() { _ = cwd.Close() }() //nolint:errcheck // directory handle; nothing to flush
+
+	if !force {
+		existing, err := cwd.ReadFile(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("failed to write dry-run output: %w", err)
+		}
+		if err == nil && !isDryRunSummary(existing) {
+			return fmt.Errorf("refusing to overwrite %s, which is not a dry-run summary; pass --force to overwrite", path)
+		}
+	}
+	if dir := filepath.Dir(path); dir != "." {
+		if err := cwd.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("failed to create dry-run output directory: %w", err)
+		}
+	}
+	if err := cwd.WriteFile(path, summary, 0o600); err != nil {
+		return fmt.Errorf("failed to write dry-run output: %w", err)
+	}
+	return nil
+}
+
+// isDryRunSummary reports whether data is empty or looks like an earlier
+// summary in either format.
+func isDryRunSummary(data []byte) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte(generator.DryRunSummaryTitle)) {
+		return true
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return false
+	}
+	for _, key := range []string{"counts", "files", "diagnostics"} {
+		if _, ok := fields[key]; !ok {
+			return false
+		}
+	}
+	return true
 }

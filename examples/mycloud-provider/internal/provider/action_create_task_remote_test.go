@@ -4,12 +4,15 @@ import (
 	"context"
 	"testing"
 )
-import "github.com/hashicorp/terraform-plugin-framework/action"
+import (
+	"github.com/hashicorp/terraform-plugin-framework/action"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
 
 // TestCreateTaskAction_Invoke_Happy exercises CreateTaskAction.invokeRemote against an httptest mock: happy path returns the success status with no errors; the response body is not decoded.
 func TestCreateTaskAction_Invoke_Happy(t *testing.T) {
-	r := &CreateTaskAction{client: newMockClientStatus(t, 201, "{}")}
-	m := CreateTaskActionModel{}
+	r := &CreateTaskAction{client: newMockClient(t, respondTo(t, wantRequest{method: "POST", path: "/organizations/example-id/projects/example-id/tasks", body: "{\"body\":\"value of body\",\"html_url\":\"value of html_url\",\"id\":1,\"number\":1,\"organization\":\"value of body_organization\",\"project\":\"value of body_project\",\"state\":\"value of state\",\"task_number\":1,\"title\":\"value of title\"}"}, 200, "{}"))}
+	m := CreateTaskActionModel{Body: types.StringValue("value of body"), BodyOrganization: types.StringValue("value of body_organization"), BodyProject: types.StringValue("value of body_project"), HtmlUrl: types.StringValue("value of html_url"), Id: types.Int64Value(1), Number: types.Int64Value(1), Organization: types.StringValue("example-id"), Project: types.StringValue("example-id"), State: types.StringValue("value of state"), TaskNumber: types.Int64Value(1), Title: types.StringValue("value of title")}
 	resp := &action.InvokeResponse{}
 	r.invokeRemote(context.Background(), &m, resp)
 	requireNoErrors(t, resp.Diagnostics)

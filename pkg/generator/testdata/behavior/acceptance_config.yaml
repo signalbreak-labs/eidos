@@ -1,0 +1,9 @@
+provider: {name: lifecycle, version: 1.0.0}
+resource_overrides:
+  - operation: createShip
+    generate_resource: true
+    resource_name: ship
+    create_operation: createShip
+    read_operation: getShip
+    delete_operation: scrapShip
+    id_attribute: symbol

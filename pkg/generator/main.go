@@ -8,9 +8,8 @@ import (
 )
 
 // MainGoFile returns the generated main.go file for a Terraform provider built
-// from the supplied BuildConfig. The generated entry point serves protocol v6
-// via providerserver.Serve by default, and falls back to tf5server.Serve when
-// the --protocol-version flag is set to 5.
+// from the supplied BuildConfig. The generated entry point serves protocol v6,
+// the only version that supports the nested attributes of generated schemas.
 func MainGoFile(cfg BuildConfig) File {
 	return GoCodeAST("main.go", generateMainGoFile(cfg))
 }
@@ -27,7 +26,6 @@ func generateMainGoFile(cfg BuildConfig) *ast.File {
 	f.AddImport("fmt", "")
 	f.AddImport("log", "")
 	f.AddImport("github.com/hashicorp/terraform-plugin-framework/providerserver", "")
-	f.AddImport("github.com/hashicorp/terraform-plugin-go/tfprotov5/tf5server", "")
 	f.AddImport(providerImport, "provider")
 
 	f.AddComment("main is the executable entry point for the generated Terraform provider.")
@@ -41,14 +39,6 @@ func generateMainGoFile(cfg BuildConfig) *ast.File {
 			astgen.Lit("debug"),
 			astgen.BoolLit(false),
 			astgen.Lit("Set to true to run the provider with support for debuggers like delve"),
-		)),
-		astgen.VarDecl("protocolVersion", "int", nil),
-		astgen.ExprStmt(astgen.Call(
-			astgen.Selector(astgen.Ident("flag"), "IntVar"),
-			astgen.Unary(token.AND, astgen.Ident("protocolVersion")),
-			astgen.Lit("protocol-version"),
-			astgen.IntLit(6),
-			astgen.Lit("Terraform plugin protocol version to serve (5 or 6)"),
 		)),
 		astgen.VarDecl("printVersion", "bool", nil),
 		astgen.ExprStmt(astgen.Call(
@@ -71,36 +61,6 @@ func generateMainGoFile(cfg BuildConfig) *ast.File {
 			astgen.Return(),
 		),
 		astgen.AssignSingle(astgen.Ident("address"), astgen.Lit(address)),
-		astgen.If(
-			astgen.Equal(astgen.Ident("protocolVersion"), astgen.IntLit(5)),
-			astgen.AssignSingle(
-				astgen.Ident("err"),
-				astgen.Call(
-					astgen.Selector(astgen.Ident("tf5server"), "Serve"),
-					astgen.Ident("address"),
-					astgen.Call(
-						astgen.Selector(astgen.Ident("providerserver"), "NewProtocol5"),
-						astgen.Call(astgen.Selector(astgen.Ident("provider"), "New")),
-					),
-				),
-			),
-			astgen.If(
-				astgen.NotEqual(astgen.Ident("err"), astgen.Nil()),
-				astgen.ExprStmt(astgen.Call(
-					astgen.Selector(astgen.Ident("log"), "Fatal"),
-					astgen.Ident("err"),
-				)),
-			),
-			astgen.Return(),
-		),
-		astgen.If(
-			astgen.NotEqual(astgen.Ident("protocolVersion"), astgen.IntLit(6)),
-			astgen.ExprStmt(astgen.Call(
-				astgen.Selector(astgen.Ident("log"), "Printf"),
-				astgen.Lit("warning: unsupported --protocol-version %d; defaulting to protocol version 6"),
-				astgen.Ident("protocolVersion"),
-			)),
-		),
 		astgen.AssignSingle(
 			astgen.Ident("opts"),
 			astgen.CompositeLit(
@@ -114,7 +74,7 @@ func generateMainGoFile(cfg BuildConfig) *ast.File {
 			astgen.Call(
 				astgen.Selector(astgen.Ident("providerserver"), "Serve"),
 				astgen.Call(astgen.Selector(astgen.Ident("context"), "Background")),
-				astgen.Selector(astgen.Ident("provider"), "New"),
+				astgen.Call(astgen.Selector(astgen.Ident("provider"), "New"), astgen.Ident("version")),
 				astgen.Ident("opts"),
 			),
 		),

@@ -1,0 +1,3 @@
+data "mycloud-pets_list_pets" "example" {
+  limit = 0
+}

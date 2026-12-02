@@ -2,19 +2,13 @@ package generator_test
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
 	"go/format"
-	"hash/fnv"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 
-	"github.com/signalbreak-labs/eidos/pkg/api"
-	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/generator"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
@@ -67,7 +61,7 @@ var scaffoldMarkers = []string{
 // implemented") stubs, and the old "not yet wired" / "not implemented" wording
 // that the previous markers listed but the generator no longer emits. The
 // previous assertion checked these and passed vacuously because none matched
-// the actual emitted text (M-59); this list keeps the negative check but
+// the actual emitted text; this list keeps the negative check but
 // gates it on patterns that genuinely should not return.
 var forbiddenMarkers = []string{
 	"TODO: call the API",
@@ -84,146 +78,96 @@ func stubMarkerContains(body, marker string) bool {
 	return strings.Contains(strings.ToLower(body), strings.ToLower(marker))
 }
 
-// goldenEntry is the subset of generator.FileEntry that we snapshot. The
-// recorder sorts entries by path, so the resulting JSON is deterministic.
+// goldenEntry is one generated file in a snapshot. The recorder sorts entries by
+// path, so the resulting JSON is deterministic.
 //
-// BodyHash is an FNV-1a 64-bit hash of the rendered file body. Recording it
-// makes body regressions and body nondeterminism visible in the snapshot
-// itself: a generated file whose content silently changes — without a change
-// to its path or reason — now fails TestGoldenFiles, and a generation run that
-// is nondeterministic across two invocations produces a different hash that the
-// determinism check in CI (regenerate + git diff) catches immediately (N-29).
+// SHA256 is the hash of the rendered file body, so every change of it, and every
+// body that differs between two runs, changes the snapshot. SameAs names the
+// spec whose file has the same content apart from names; see goldenDir.
 type goldenEntry struct {
-	Path     string `json:"path"`
-	Reason   string `json:"reason"`
-	BodyHash string `json:"body_hash,omitempty"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+	SHA256 string `json:"sha256"`
+	SameAs string `json:"same_as,omitempty"`
 }
 
 // goldenSnapshot is the checked-in snapshot for one reference spec: the planned
 // file list (with body hashes) plus the fail-loud warning summaries the spec
-// produces. Snapshotting warnings closes the M-12 gap: before, TestGoldenFiles
+// produces. Snapshotting warnings closes the gap: before, TestGoldenFiles
 // failed only on error-severity diagnostics, so a regression that added a
 // spurious Warning — or dropped an expected one (e.g. the uniqueItems→List
-// downgrade, A1) — passed the corpus silently. Warnings are ordered by the
+// downgrade) — passed the corpus silently. Warnings are ordered by the
 // pipeline's deterministic emission order, so the snapshot is stable.
 type goldenSnapshot struct {
 	Files    []goldenEntry `json:"files"`
 	Warnings []string      `json:"warnings,omitempty"`
 }
 
-// bodyHash returns an FNV-1a 64-bit hash of b, formatted as 16 lowercase hex
-// digits. It is collision-resistant enough to detect any body regression or
-// run-to-run nondeterminism in the golden corpus.
-func bodyHash(b []byte) string {
-	h := fnv.New64a()
-	_, _ = h.Write(b)
-	return fmt.Sprintf("%016x", h.Sum64())
-}
-
 // TestGoldenFiles runs the parse/normalize/transform/generator pipeline for
-// every reference spec and compares the planned file list to the checked-in
-// golden snapshot. It also renders the generated source bodies and asserts
-// that none contain TODO stubs or unconditional not-implemented errors.
-// Set EIDOS_UPDATE_GOLDEN=1 to refresh snapshots.
+// every reference spec and compares the generated files to the checked-in
+// golden snapshot. It also asserts that none of the generated source bodies
+// contain TODO stubs or unconditional not-implemented errors.
+// Set EIDOS_UPDATE_GOLDEN=1 to refresh snapshots, for all specs at once.
 func TestGoldenFiles(t *testing.T) {
 	update := os.Getenv("EIDOS_UPDATE_GOLDEN") != ""
+	root, err := os.OpenRoot(goldenDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 
 	for _, tc := range goldenCases {
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := os.ReadFile(tc.spec)
+			outputs, err := goldenOutputs()
 			if err != nil {
-				t.Fatalf("read spec %s: %v", tc.spec, err)
+				t.Fatal(err)
 			}
-
-			resp := api.ValidateContextWithName(context.Background(), data, tc.spec, "")
-			if !resp.Valid {
-				var summaries []string
-				for _, d := range resp.Diagnostics {
-					summaries = append(summaries, fmt.Sprintf("[%s] %s: %s", d.Severity, d.Summary, d.Detail))
-				}
-				t.Fatalf("spec %s produced diagnostics:\n%s", tc.spec, summaries)
-			}
-			if resp.IRPreview == nil {
-				t.Fatalf("spec %s produced no IR preview", tc.spec)
-			}
-
-			// Collect the fail-loud warning summaries for the snapshot (M-12).
-			// Warnings are non-blocking, so resp.Valid stays true; snapshotting
-			// them makes a spurious or dropped warning a corpus failure instead
-			// of a silent pass.
-			var warnings []string
-			for _, d := range resp.Diagnostics {
-				if d.Severity == diagnostics.Warning.String() {
-					warnings = append(warnings, d.Summary)
-				}
-			}
-
-			entries, err := generator.Run(resp.IRPreview, generator.Options{
-				Mode:           generator.ModeRecord,
-				CollectOptions: generator.DefaultCollectOptions(),
-			})
-			if err != nil {
-				t.Fatalf("generator.Run for %s: %v", tc.spec, err)
-			}
-
-			// Attach a body hash to every planned entry so a body regression or a
-			// run-to-run nondeterministic body is visible in the snapshot (N-29).
-			// The hash map is rendered from the same FilesForProviderIR source of
-			// truth as write mode, so the hashed bodies are exactly what write
-			// mode would emit.
-			hashes := renderAllFileHashes(t, resp.IRPreview)
-			// Record/write lockstep over the real corpus (L-10): the snapshot is
+			out := outputs[tc.name]
+			// Record/write lockstep over the real corpus: the snapshot is
 			// keyed off record-mode entries, so a file write mode emits but record
 			// mode omits would be invisible to it — exactly the drift direction
-			// M-4's Windows path-separator bug would cause. Assert set-equality
+			// the Windows path-separator bug would cause. Assert set-equality
 			// here so any divergence is a corpus failure, not a silent skip.
-			assertRecordWriteLockstep(t, entries, hashes)
-			files := make([]goldenEntry, 0, len(entries))
-			for _, e := range entries {
-				files = append(files, goldenEntry{Path: e.Path, Reason: e.Reason, BodyHash: hashes[e.Path]})
-			}
-			got := goldenSnapshot{Files: files, Warnings: warnings}
+			assertRecordWriteLockstep(t, out.entries, out.bodies)
 
-			rendered := renderSourceFiles(t, resp.IRPreview)
+			rendered := renderSourceFiles(t, out.provider)
 			assertHonestScaffolds(t, rendered)
 			assertCorpusWiring(t, tc.name, rendered)
 			// Cheap, always-on syntax guard (also under -short): every generated
 			// .go body must at least parse and reformat. This catches
 			// syntactically broken Go in short mode, where the full compile
-			// corpus (TestGoldenFiles_Compile) is skipped (N-29).
+			// corpus (TestGoldenFiles_Compile) is skipped.
 			assertGoSyntax(t, rendered)
 			// The emitted *_test.go files (coverage, client, provider, mapper,
 			// acceptance) are part of the generated module and must parse too.
 			// go build ./... does not compile test files, so without this guard a
-			// syntactically broken test file would pass every in-repo check (M-13).
-			assertGoSyntax(t, renderTestFiles(t, resp.IRPreview))
-
-			goldenPath := filepath.Join("..", "..", "testfixtures", "golden", tc.name+".golden.json")
+			// syntactically broken test file would pass every in-repo check.
+			assertGoSyntax(t, renderTestFiles(t, out.provider))
 
 			if update {
-				if err := writeGolden(goldenPath, got); err != nil {
-					t.Fatalf("write golden %s: %v", goldenPath, err)
+				if err := updateGolden(root, tc.name, out); err != nil {
+					t.Fatalf("update the snapshot: %v", err)
 				}
-				t.Logf("updated golden file %s", goldenPath)
 				return
 			}
-
-			want, err := readGolden(goldenPath)
+			diffs, err := compareGolden(root, tc.name, out)
 			if err != nil {
-				t.Fatalf("read golden %s: %v", goldenPath, err)
+				t.Fatalf("read the snapshot: %v", err)
 			}
-
-			if !goldenEqual(got, want) {
-				gotJSON := formatJSON(got)
-				wantJSON := formatJSON(want)
-				t.Fatalf("golden mismatch for %s\n\ngot:\n%s\n\nwant:\n%s\n\nrun EIDOS_UPDATE_GOLDEN=1 go test ./pkg/generator to refresh snapshots", tc.name, gotJSON, wantJSON)
+			if len(diffs) > 0 {
+				t.Errorf("the generated files differ from the snapshot:\n%s\n\nrun EIDOS_UPDATE_GOLDEN=1 go test -run TestGoldenFiles ./pkg/generator to refresh the snapshots, and review the changes",
+					strings.Join(diffs, "\n"))
 			}
 		})
 	}
 }
 
 // corpusWiringTargets asserts minimum wired-construct counts for the reference
-// specs that PROJECT_DESIGN §23 identified as the corpus-wiring gap: before the
+// specs: before the
 // specs were enriched, the mycloud reference spec (merging the two former
 // external-shape reference specs) produced zero wired constructs, so the
 // compile corpus never exercised wired bodies at scale. A regression that
@@ -316,7 +260,7 @@ func renderSourceFiles(t *testing.T, provider *ir.ProviderIR) []sourceFile {
 // supplied provider IR. TestFiles is the same source of truth write mode uses,
 // so the rendered bodies are exactly what write mode would emit. These files
 // are excluded from the honest-scaffold and wiring checks (they are not
-// constructs), but they must still parse and compile (M-13).
+// constructs), but they must still parse and compile.
 func renderTestFiles(t *testing.T, provider *ir.ProviderIR) []sourceFile {
 	t.Helper()
 
@@ -333,37 +277,14 @@ func renderTestFiles(t *testing.T, provider *ir.ProviderIR) []sourceFile {
 	return out
 }
 
-// renderAllFileHashes renders the complete generated file set for the provider
-// — the same FilesForProviderIR source of truth that write mode emits — and
-// returns a map from output path to an FNV-1a body hash (N-29). Any render
-// failure is a test failure: the golden test asserts every planned file can
-// actually be rendered, which the record-mode {path, reason} list alone cannot.
-func renderAllFileHashes(t *testing.T, provider *ir.ProviderIR) map[string]string {
-	t.Helper()
-	cfg := buildConfigFor(provider)
-	files, err := generator.FilesForProviderIR(provider, cfg, generator.DefaultCollectOptions())
-	if err != nil {
-		t.Fatalf("FilesForProviderIR: %v", err)
-	}
-	hashes := make(map[string]string, len(files))
-	for _, f := range files {
-		var buf bytes.Buffer
-		if err := f.Render(&buf); err != nil {
-			t.Fatalf("render %s for body hash: %v", f.Path, err)
-		}
-		hashes[f.Path] = bodyHash(buf.Bytes())
-	}
-	return hashes
-}
-
 // assertRecordWriteLockstep asserts the record-mode file list and the
 // write-mode file set are identical for the same provider and options. A
 // divergence means dry-run either lies (records a file write mode never emits)
-// or is incomplete (omits a file write mode emits) — the drift direction M-4's
+// or is incomplete (omits a file write mode emits) — the drift direction a
 // Windows path-separator bug would cause. The golden snapshot is keyed off
 // record-mode entries, so without this assertion a writer-only file would be
-// invisible to the corpus (L-10).
-func assertRecordWriteLockstep(t testing.TB, entries []generator.FileEntry, writeHashes map[string]string) {
+// invisible to the corpus.
+func assertRecordWriteLockstep(t testing.TB, entries []generator.FileEntry, writeFiles map[string]string) {
 	t.Helper()
 	recordSet := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
@@ -371,11 +292,11 @@ func assertRecordWriteLockstep(t testing.TB, entries []generator.FileEntry, writ
 	}
 	var extraInRecord, missingFromRecord []string
 	for p := range recordSet {
-		if _, ok := writeHashes[p]; !ok {
+		if _, ok := writeFiles[p]; !ok {
 			extraInRecord = append(extraInRecord, p)
 		}
 	}
-	for p := range writeHashes {
+	for p := range writeFiles {
 		if _, ok := recordSet[p]; !ok {
 			missingFromRecord = append(missingFromRecord, p)
 		}
@@ -390,7 +311,7 @@ func assertRecordWriteLockstep(t testing.TB, entries []generator.FileEntry, writ
 
 // goSyntaxError reports whether a single generated .go body fails to parse and
 // reformat. format.Source parses the file and would error on malformed syntax;
-// name resolution is intentionally out of scope (N-29). Non-.go paths are not
+// name resolution is intentionally out of scope. Non-.go paths are not
 // Go and never fail.
 func goSyntaxError(path, body string) error {
 	if !strings.HasSuffix(path, ".go") {
@@ -403,7 +324,7 @@ func goSyntaxError(path, body string) error {
 // assertGoSyntax parses and reformats every generated .go body so syntactically
 // broken Go is caught in every test run, including -short mode where the full
 // compile corpus is skipped. format.Source parses the file and would error on
-// malformed syntax; name resolution is intentionally out of scope (N-29).
+// malformed syntax; name resolution is intentionally out of scope.
 func assertGoSyntax(t *testing.T, files []sourceFile) {
 	t.Helper()
 	for _, f := range files {
@@ -453,7 +374,7 @@ func sourceFilesFor(provider *ir.ProviderIR, clientImport string) []generator.Fi
 	files = append(files, generator.DataSourceFiles(pir.DataSources, clientImport)...)
 	files = append(files, generator.ActionFiles(pir.Actions, clientImport)...)
 	files = append(files, generator.EphemeralFiles(pir.EphemeralResources, clientImport)...)
-	files = append(files, generator.ListResourceFiles(pir.ListResources, clientImport)...)
+	files = append(files, generator.ListResourceFiles(pir.ListResources, provider.Resources, clientImport)...)
 	files = append(files, generator.FunctionFiles(pir.Functions)...)
 	files = append(files, generator.ClientFiles(pir)...)
 	files = append(files, generator.ValidatorsFile(pir))
@@ -487,7 +408,7 @@ func isConstructFile(path string) bool {
 // r.client.NewRequest(ctx, ...), d.client.Read(...), l.client.List(...), etc.
 // It keys wired-vs-scaffolded detection on the call idiom rather than a bare
 // method-name substring, addressing both brittleness directions of the old
-// `client.NewRequest` match (N-34):
+// `client.NewRequest` match:
 //
 //   - a comment that merely mentions "NewRequest" does not match, because a
 //     real call requires the `.client.<Method>(` shape with the opening paren;
@@ -529,7 +450,7 @@ func isWiredConstruct(path, body string) bool {
 // scaffold-marker requirement because their bodies are real implementations; an
 // unwired construct must still carry the marker. The previous assertNoTODOStubs
 // checked stale markers that never matched the emitted text and so passed
-// vacuously (M-59); this assertion is non-vacuous because every construct file
+// vacuously; this assertion is non-vacuous because every construct file
 // is required to match.
 func assertHonestScaffolds(t *testing.T, files []sourceFile) {
 	t.Helper()
@@ -566,103 +487,55 @@ func assertHonestScaffolds(t *testing.T, files []sourceFile) {
 	}
 }
 
-func writeGolden(path string, snap goldenSnapshot) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o600)
-}
-
-func readGolden(path string) (goldenSnapshot, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return goldenSnapshot{}, err
-	}
-	var snap goldenSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
-		return goldenSnapshot{}, err
-	}
-	return snap, nil
-}
-
-func formatJSON(v any) string {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return fmt.Sprintf("<marshal error: %v>", err)
-	}
-	return string(data)
-}
-
-func goldenEqual(a, b goldenSnapshot) bool {
-	if len(a.Files) != len(b.Files) || len(a.Warnings) != len(b.Warnings) {
-		return false
-	}
-	for i := range a.Files {
-		if a.Files[i].Path != b.Files[i].Path || a.Files[i].Reason != b.Files[i].Reason || a.Files[i].BodyHash != b.Files[i].BodyHash {
-			return false
-		}
-	}
-	for i := range a.Warnings {
-		if a.Warnings[i] != b.Warnings[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// TestGoldenEqual_WarningsAsserted verifies the M-12 fix: goldenEqual compares
-// the snapshot's warning list, so a regression that adds a spurious Warning or
+// TestGoldenEqual_WarningsAsserted checks that snapshotDifferences
+// compares the snapshot's warning list, so a regression that adds a spurious Warning or
 // drops an expected one (e.g. the uniqueItems→List downgrade) fails the corpus
 // instead of passing silently. Before the fix the golden snapshot carried no
-// warnings and goldenEqual ignored them entirely.
+// warnings.
 func TestGoldenEqual_WarningsAsserted(t *testing.T) {
 	base := goldenSnapshot{
 		Files: []goldenEntry{
-			{Path: "internal/provider/resource_pet.go", Reason: "resource mycloud_pet", BodyHash: "abc"},
+			{Path: "internal/provider/resource_pet.go", Reason: "resource mycloud_pet", SHA256: "abc"},
 		},
 		Warnings: []string{"uniqueItems on a list resource is not supported by the list/schema API; falling back to List"},
 	}
 
 	// Identical snapshots compare equal.
-	if !goldenEqual(base, base) {
-		t.Error("goldenEqual(identical) = false, want true")
+	if len(snapshotDifferences(base, base)) > 0 {
+		t.Error("identical snapshots differ")
 	}
 
 	// A spurious extra warning must fail.
 	extra := base
 	extra.Warnings = append(append([]string{}, base.Warnings...), "spurious warning")
-	if goldenEqual(base, extra) {
-		t.Error("goldenEqual with an extra warning = true, want false (spurious warning must fail the corpus)")
+	if len(snapshotDifferences(base, extra)) == 0 {
+		t.Error("snapshots are equal with an extra warning (spurious warning must fail the corpus)")
 	}
 
 	// A dropped expected warning must fail.
 	dropped := base
 	dropped.Warnings = nil
-	if goldenEqual(base, dropped) {
-		t.Error("goldenEqual with a dropped warning = true, want false (dropped warning must fail the corpus)")
+	if len(snapshotDifferences(base, dropped)) == 0 {
+		t.Error("snapshots are equal with a dropped warning (dropped warning must fail the corpus)")
 	}
 
 	// A changed warning must fail.
 	changed := base
 	changed.Warnings = []string{"a different warning"}
-	if goldenEqual(base, changed) {
-		t.Error("goldenEqual with a changed warning = true, want false")
+	if len(snapshotDifferences(base, changed)) == 0 {
+		t.Error("snapshots are equal with a changed warning")
 	}
 
 	// A file-list change must still fail.
 	fileChanged := base
 	fileChanged.Files = append([]goldenEntry{}, base.Files...)
-	fileChanged.Files[0].BodyHash = "def"
-	if goldenEqual(base, fileChanged) {
-		t.Error("goldenEqual with a changed body hash = true, want false")
+	fileChanged.Files[0].SHA256 = "def"
+	if len(snapshotDifferences(base, fileChanged)) == 0 {
+		t.Error("snapshots are equal with a changed body hash")
 	}
 }
 
-// TestRenderTestFiles_SyntaxChecked is the M-13 regression guard: the emitted
+// TestRenderTestFiles_SyntaxChecked is the regression guard: the emitted
 // *_test.go files (coverage, client, provider, mapper, acceptance) must be
 // rendered and syntax-checked by the golden test, not silently skipped. Before
 // the fix, assertGoSyntax ran only over renderSourceFiles, whose file set
@@ -709,7 +582,7 @@ func TestRenderTestFiles_SyntaxChecked(t *testing.T) {
 
 	files := renderTestFiles(t, &pir)
 	if len(files) == 0 {
-		t.Fatal("renderTestFiles returned no files; the M-13 syntax guard would be vacuous")
+		t.Fatal("renderTestFiles returned no files; the syntax guard would be vacuous")
 	}
 	for _, f := range files {
 		if !strings.HasSuffix(f.Path, "_test.go") {
@@ -723,39 +596,39 @@ func TestRenderTestFiles_SyntaxChecked(t *testing.T) {
 
 // TestAssertGoSyntax_CatchesBrokenTestFile proves the syntax guard is not
 // vacuous: a malformed generated test body must fail goSyntaxError. This is
-// the failure mode M-13 describes — a broken *_test.go that go build ./... never
+// the failure mode this prevents: a broken *_test.go that go build ./... never
 // compiles — and it must be caught by the always-on syntax check.
 func TestAssertGoSyntax_CatchesBrokenTestFile(t *testing.T) {
 	if err := goSyntaxError("internal/provider/resource_pet_remote_test.go", "package provider\n\nfunc TestBroken( {"); err == nil {
-		t.Error("goSyntaxError accepted a malformed test file; the M-13 guard is vacuous")
+		t.Error("goSyntaxError accepted a malformed test file; the guard is vacuous")
 	}
 	if err := goSyntaxError("internal/provider/resource_pet_remote_test.go", "package provider\n\nfunc TestBroken() {}"); err != nil {
 		t.Errorf("goSyntaxError rejected a valid test file: %v", err)
 	}
 }
 
-// TestAssertRecordWriteLockstep proves the L-10 lockstep guard is not vacuous:
+// TestAssertRecordWriteLockstep proves the lockstep guard is not vacuous:
 // it must fail when record mode records a file write mode omits, when write
 // mode emits a file record mode omits (the writer-only-file drift direction
-// M-4's Windows path-separator bug would cause), and pass when the sets match.
+// the Windows path-separator bug would cause), and pass when the sets match.
 func TestAssertRecordWriteLockstep(t *testing.T) {
 	entries := []generator.FileEntry{
 		{Path: "internal/provider/resource_pet.go"},
 		{Path: "internal/provider/resource_dog.go"},
 	}
-	writeHashes := map[string]string{
+	writeFiles := map[string]string{
 		"internal/provider/resource_pet.go": "hash-pet",
 		"internal/provider/resource_dog.go": "hash-dog",
 	}
 
 	t.Run("matching sets pass", func(t *testing.T) {
-		assertRecordWriteLockstep(t, entries, writeHashes)
+		assertRecordWriteLockstep(t, entries, writeFiles)
 	})
 
 	t.Run("record-only file fails", func(t *testing.T) {
 		extra := append([]generator.FileEntry(nil), entries...)
 		extra = append(extra, generator.FileEntry{Path: "internal/provider/resource_cat.go"})
-		assertRecordWriteLockstepFails(t, extra, writeHashes, "recorded but not written")
+		assertRecordWriteLockstepFails(t, extra, writeFiles, "recorded but not written")
 	})
 
 	t.Run("write-only file fails", func(t *testing.T) {
@@ -772,12 +645,12 @@ func TestAssertRecordWriteLockstep(t *testing.T) {
 // expected divergence direction. The guard calls t.Errorf, so a passing guard
 // would fail the test; we instead capture the failure via a sub-test that
 // expects the error text.
-func assertRecordWriteLockstepFails(t *testing.T, entries []generator.FileEntry, writeHashes map[string]string, wantSubstr string) {
+func assertRecordWriteLockstepFails(t *testing.T, entries []generator.FileEntry, writeFiles map[string]string, wantSubstr string) {
 	t.Helper()
 	// Run the guard inside a fresh sub-test so its t.Errorf is recorded, then
 	// assert the recorded failure mentions the expected direction.
 	sub := &captureT{T: t}
-	assertRecordWriteLockstep(sub, entries, writeHashes)
+	assertRecordWriteLockstep(sub, entries, writeFiles)
 	if !sub.failed {
 		t.Fatalf("assertRecordWriteLockstep did not fail for %s", wantSubstr)
 	}

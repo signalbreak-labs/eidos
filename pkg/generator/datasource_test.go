@@ -31,7 +31,7 @@ func TestDataSourceFile_Render(t *testing.T) {
 		"type PetsDataSourceModel struct",
 		// The model field lines are matched with collapsed whitespace so they do
 		// not depend on gofmt's column alignment, which would break spuriously if
-		// a field-name length changes in the fixture (L-54).
+		// a field-name length changes in the fixture.
 		"Id types.String `tfsdk:\"id\"`",
 		"Name types.String `tfsdk:\"name\"`",
 		"Tags types.List `tfsdk:\"tags\"`",
@@ -52,7 +52,7 @@ func TestDataSourceFile_Render(t *testing.T) {
 	}
 	// collapseSpaces renders got with runs of whitespace reduced to single
 	// spaces so the alignment-sensitive model field assertions are robust to
-	// gofmt column changes (L-54).
+	// gofmt column changes.
 	collapsed := collapseSpaces(got)
 	for _, want := range wantSubstrings {
 		if !strings.Contains(collapsed, want) {
@@ -239,7 +239,7 @@ func TestDataSourceTypeName(t *testing.T) {
 // TestDataSourceStructName verifies generated data source struct naming. The
 // empty name is hostile IR: GoTypeName sanitizes it to "X" so the emitted
 // identifier stays a valid Go identifier rather than the bare "DataSource"
-// suffix (M-10).
+// suffix.
 func TestDataSourceStructName(t *testing.T) {
 	cases := []struct {
 		name string
@@ -483,7 +483,7 @@ func TestDataSourceFile_AdvancedAttributes(t *testing.T) {
 	}
 }
 
-// TestDataSourceFile_DataSourceLevelDeprecation verifies M-10: a data source
+// TestDataSourceFile_DataSourceLevelDeprecation checks that a data source
 // whose source operation is deprecated carries a DeprecationMessage on the data
 // source schema itself, so practitioners see it in plan output.
 func TestDataSourceFile_DataSourceLevelDeprecation(t *testing.T) {
@@ -684,7 +684,7 @@ func TestDataSourceFile_NestingSetAndSingleNestedBlock(t *testing.T) {
 // schema causes datasourceAttributeExpr to panic.
 func TestDataSourceAttributeExpr_Panic(t *testing.T) {
 	// An unrepresentable top-level attribute now renders as a DynamicAttribute
-	// instead of panicking (G2).
+	// instead of panicking.
 	attr := ir.AttributeIR{Name: "bad", Schema: ir.SchemaIR{}}
 	expr := datasourceAttributeExpr(attr)
 	if expr == nil {

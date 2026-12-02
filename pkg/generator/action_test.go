@@ -95,7 +95,7 @@ func TestActionFile_Render_NoOptionalMethods(t *testing.T) {
 			t.Errorf("generated action file unexpectedly contains %q\ncontent:\n%s", want, got)
 		}
 	}
-	// §6 latent unused-import fix: an action with an empty config schema has
+	// An action with an empty config schema has
 	// no model fields and no blocks, so it never references the types package
 	// and must not import it or the generated provider would not compile.
 	if strings.Contains(got, `"github.com/hashicorp/terraform-plugin-framework/types"`) {
@@ -103,7 +103,7 @@ func TestActionFile_Render_NoOptionalMethods(t *testing.T) {
 	}
 }
 
-// TestActionNeedsTypesImport verifies the §6 types-import gate for actions:
+// TestActionNeedsTypesImport verifies the types-import gate for actions:
 // the model references types via modelFieldType for every config attribute, so
 // any config attribute needs types; a block references types only via
 // primitiveAttrType when a nested collection attribute has a primitive element
@@ -122,9 +122,8 @@ func TestActionNeedsTypesImport(t *testing.T) {
 	}) {
 		t.Fatalf("action with a config attribute must need types import (model field)")
 	}
-	// A block with only primitive nested attributes: no types (blocks are not
-	// model fields and primitive attributes do not call primitiveAttrType).
-	if actionNeedsTypesImport(ir.ActionIR{
+	// A block: its model field references types.
+	if !actionNeedsTypesImport(ir.ActionIR{
 		ConfigSchema: ir.ObjectSchemaIR{
 			Blocks: []ir.BlockIR{{
 				Name:        "filter",
@@ -135,7 +134,7 @@ func TestActionNeedsTypesImport(t *testing.T) {
 			}},
 		},
 	}) {
-		t.Fatalf("action with a primitive-only block must not need types import")
+		t.Fatalf("action with a block must need types import (model field)")
 	}
 	// A block with a nested primitive collection: types via primitiveAttrType.
 	if !actionNeedsTypesImport(ir.ActionIR{
@@ -520,7 +519,7 @@ import (
 )
 
 func TestActionSchemaValidation(t *testing.T) {
-	p := New()
+	p := New("test")()
 	pa, ok := p.(tfframeworkprovider.ProviderWithActions)
 	if !ok {
 		t.Fatalf("provider does not implement ProviderWithActions")
@@ -700,7 +699,7 @@ func TestFrameworkActionAttributeExpr(t *testing.T) {
 		},
 		{
 			// An empty schema (no Type, Collection, Attributes, or Blocks) now
-			// renders as a DynamicAttribute instead of panicking (G2).
+			// renders as a DynamicAttribute instead of panicking.
 			name: "unsupported shape",
 			attr: ir.AttributeIR{Name: "bad", Schema: ir.SchemaIR{}},
 			want: "schema.DynamicAttribute",
@@ -764,7 +763,7 @@ func TestActionBlockExpr_NestingModes(t *testing.T) {
 
 // TestActionBlockExpr_BlockSizeValidators verifies that action List/Set blocks
 // with MinItems/MaxItems constraints emit the same cardinality validators as
-// resource/datasource/ephemeral blocks (N-24). Before the fix, actionBlockExpr
+// resource/datasource/ephemeral blocks. Before the fix, actionBlockExpr
 // silently dropped MinItems/MaxItems, so a future transformer change that
 // populated blocks would have produced schema that diverged from the other
 // entity types.
@@ -812,7 +811,7 @@ func TestActionBlockExpr_BlockSizeValidators(t *testing.T) {
 // TestActionFile_BlockSizeValidatorImports verifies that an action whose List/Set
 // blocks carry MinItems/MaxItems imports schema/validator and the matching
 // listvalidator/setvalidator package, while a block-free action (or one with
-// unconstrained blocks) does not (N-24).
+// unconstrained blocks) does not.
 func TestActionFile_BlockSizeValidatorImports(t *testing.T) {
 	minItems := int64(1)
 	t.Run("constrained blocks import validators", func(t *testing.T) {

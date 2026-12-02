@@ -46,7 +46,7 @@ func TestFile_Render(t *testing.T) {
 	}
 }
 
-// TestAST_DanglingPendingCommentPanics locks in the N-33 contract: a comment
+// TestAST_DanglingPendingCommentPanics checks that a comment
 // queued with AddComment but never attached to a declaration (the file ends, or
 // only non-commentable decls follow) must panic at AST() instead of being
 // silently dropped from the emitted file. The panic surfaces as a render error
@@ -133,10 +133,10 @@ func TestFile_Render_Alias(t *testing.T) {
 	}
 }
 
-// TestIsStdlibImport locks in the N-36 classification: a path is stdlib only
+// TestIsStdlibImport locks in the classification: a path is stdlib only
 // when its first segment is a known standard-library root. A dot-less internal
 // module path such as "providers/foo" must be classified as third-party, not
-// stdlib — the old "no dot anywhere ⇒ stdlib" rule misfiled it (L-59).
+// stdlib — the old "no dot anywhere ⇒ stdlib" rule misfiled it.
 func TestIsStdlibImport(t *testing.T) {
 	stdlib := []string{
 		"fmt", "net/http", "encoding/json", "os", "context", "strings",
@@ -150,7 +150,7 @@ func TestIsStdlibImport(t *testing.T) {
 
 	thirdParty := []string{
 		"github.com/example/foo",
-		"providers/foo", // dot-less internal module path: third-party (N-36)
+		"providers/foo", // dot-less internal module path: third-party
 		"k8s.io/api/core/v1",
 		"gopkg.in/yaml.v3",
 		"example.com",
@@ -294,7 +294,6 @@ func TestExpressions(t *testing.T) {
 			AssignSingle(Ident("q"), UnaryPtr(Ident("x"))),
 			AssignSingle(Ident("r"), StarExpr(Ident("x"))),
 			AssignSingle(Ident("s"), IndexExpr(Ident("arr"), IntLit(0))),
-			AssignSingle(Ident("t"), SliceExpr(Ident("arr"), nil, nil)),
 			AssignSingle(Ident("u"), TypeAssertExpr(Ident("x"), Ident("string"))),
 			AssignSingle(Ident("v"), Call(Ident("f"), Ellipsis(Ident("args")))),
 			AssignSingle(Ident("w"), FloatLit(3.14)),
@@ -312,7 +311,6 @@ func TestExpressions(t *testing.T) {
 		"q := &x",
 		"r := *x",
 		"s := arr[0]",
-		"t := arr[:]",
 		"u := x.(string)",
 		"v := f(args...)",
 		"w := 3.14",
@@ -325,7 +323,7 @@ func TestExpressions(t *testing.T) {
 
 // TestFloatLit_NonFinite verifies that non-finite floats render as valid Go
 // expressions (math.NaN / math.Inf) rather than the invalid identifiers that
-// fmt.Sprintf("%#v") would produce (M-8).
+// fmt.Sprintf("%#v") would produce.
 func TestFloatLit_NonFinite(t *testing.T) {
 	cases := []struct {
 		name string
@@ -375,9 +373,6 @@ func TestCompositeAndCollections(t *testing.T) {
 			AssignSingle(Ident("s"), CompositeLit(SliceType(Ident("int")),
 				IntLit(1), IntLit(2),
 			)),
-			AssignSingle(Ident("a"), CompositeLit(ArrayType(IntLit(2), Ident("int")),
-				IntLit(1), IntLit(2),
-			)),
 		),
 	))
 
@@ -390,49 +385,6 @@ func TestCompositeAndCollections(t *testing.T) {
 	for _, want := range []string{
 		"m := map[string]int{a: 1, \"b\": 2}",
 		"s := []int{1, 2}",
-		"a := [2]int{1, 2}",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("rendered source missing %q\n%s", want, got)
-		}
-	}
-}
-
-func TestControlFlow(t *testing.T) {
-	f := NewFile("main")
-	f.AddDecl(FuncDeclFull(
-		"ctrl",
-		Params(),
-		Params(),
-		Block(
-			ForStmt(
-				AssignSingle(Ident("i"), IntLit(0)),
-				Binary(Ident("i"), token.LSS, IntLit(10)),
-				Inc(Ident("i")),
-				Block(
-					If(Binary(Ident("i"), token.EQL, IntLit(5)), Break()),
-					If(Binary(Ident("i"), token.EQL, IntLit(3)), Continue()),
-				),
-			),
-			RangeStmt(nil, nil, token.ILLEGAL, Ident("xs"), Block()),
-			RangeStmt(Ident("i"), nil, token.DEFINE, Ident("ys"), Block()),
-			RangeStmt(Ident("k"), Ident("v"), token.DEFINE, Ident("zs"), Block()),
-		),
-	))
-
-	b, err := f.Render()
-	if err != nil {
-		t.Fatalf("Render: %v", err)
-	}
-	got := string(b)
-	assertParses(t, got)
-	for _, want := range []string{
-		"for i := 0; i < 10; i++",
-		"break",
-		"continue",
-		"for range xs",
-		"for i := range ys",
-		"for k, v := range zs",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("rendered source missing %q\n%s", want, got)
@@ -478,40 +430,6 @@ func TestSwitchAndCase(t *testing.T) {
 	}
 }
 
-func TestIfElse(t *testing.T) {
-	f := NewFile("main")
-	f.AddDecl(FuncDeclFull(
-		"branch",
-		Params(Field("x", Ident("int"), "")),
-		Params(),
-		Block(
-			IfElse(
-				Binary(Ident("x"), token.GTR, IntLit(0)),
-				Block(ExprStmt(Call(Ident("positive")))),
-				Block(ExprStmt(Call(Ident("nonPositive")))),
-			),
-			IfElseIf(
-				Binary(Ident("x"), token.LSS, IntLit(0)),
-				Block(ExprStmt(Call(Ident("negative")))),
-				If(Ident("zero"), ExprStmt(Call(Ident("zero")))),
-			),
-		),
-	))
-
-	b, err := f.Render()
-	if err != nil {
-		t.Fatalf("Render: %v", err)
-	}
-	got := string(b)
-	assertParses(t, got)
-	if !strings.Contains(got, "if x > 0 {") {
-		t.Errorf("missing if\n%s", got)
-	}
-	if !strings.Contains(got, "} else {") {
-		t.Errorf("missing else\n%s", got)
-	}
-}
-
 func TestFuncLitAndInterface(t *testing.T) {
 	f := NewFile("main")
 	f.AddDecl(FuncDeclFull(
@@ -537,36 +455,6 @@ func TestFuncLitAndInterface(t *testing.T) {
 		"fn := func() int {",
 		"return 1",
 		"empty := any",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("rendered source missing %q\n%s", want, got)
-		}
-	}
-}
-
-func TestDeferAndLabeledAndDeclStmt(t *testing.T) {
-	f := NewFile("main")
-	f.AddDecl(FuncDeclFull(
-		"misc",
-		Params(),
-		Params(),
-		Block(
-			Defer(Call(Ident("cleanup"))),
-			LabeledStmt("loop", ForStmt(nil, BoolLit(true), nil, Block(Break()))),
-			DeclStmt(VarDeclGen(VarSpec("x", Ident("int"), IntLit(1)))),
-		),
-	))
-
-	b, err := f.Render()
-	if err != nil {
-		t.Fatalf("Render: %v", err)
-	}
-	got := string(b)
-	assertParses(t, got)
-	for _, want := range []string{
-		"defer cleanup()",
-		"loop:",
-		"var x int = 1",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("rendered source missing %q\n%s", want, got)
@@ -607,5 +495,43 @@ func assertParses(t *testing.T, src string) {
 	t.Helper()
 	if _, err := parser.ParseFile(token.NewFileSet(), "test.go", src, parser.AllErrors); err != nil {
 		t.Errorf("rendered source does not parse: %v\n%s", err, src)
+	}
+}
+
+func TestMultilineCompositeLit(t *testing.T) {
+	mapType := MapType(Ident("string"), Ident("string"))
+	f := NewFile("demo")
+	f.AddComment("rules has one entry per line.")
+	f.AddDecl(VarDeclGen(VarSpec("rules", nil, MultilineCompositeLit(MapType(Ident("string"), mapType),
+		KeyValueExpr(Lit("a"), MultilineCompositeLit(nil,
+			KeyValueExpr(Lit("x"), Ident("one")),
+			KeyValueExpr(Lit("longer"), Ident("two")),
+		)),
+		KeyValueExpr(Lit("b"), MultilineCompositeLit(nil)),
+	))))
+	f.AddDecl(FuncDecl("after", Block(Return())))
+	want := `package demo
+
+// rules has one entry per line.
+var rules = map[string]map[string]string{
+	"a": {
+		"x":      one,
+		"longer": two,
+	},
+	"b": {},
+}
+
+func after() {
+	return
+}
+`
+	for i := range 2 {
+		got, err := f.Render()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("render %d:\n%s\nwant:\n%s", i, got, want)
+		}
 	}
 }

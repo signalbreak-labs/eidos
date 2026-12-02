@@ -1,0 +1,39 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+)
+import validator "github.com/hashicorp/terraform-plugin-framework/schema/validator"
+
+// unionVariantValidator validates that exactly one alternative of a oneOf/anyOf value is set.
+type unionVariantValidator struct {
+}
+
+// UnionVariantValidator returns a validator requiring exactly one alternative of a oneOf/anyOf value to be set.
+func UnionVariantValidator() validator.Object {
+	return unionVariantValidator{}
+}
+func (v unionVariantValidator) Description(_ context.Context) string {
+	return "exactly one alternative must be set"
+}
+func (v unionVariantValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+func (v unionVariantValidator) ValidateObject(_ context.Context, req validator.ObjectRequest, resp *validator.ObjectResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	set := 0
+	for _, value := range req.ConfigValue.Attributes() {
+		if value.IsUnknown() {
+			return
+		}
+		if !value.IsNull() {
+			set++
+		}
+	}
+	if set != 1 {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid Union Value", fmt.Sprintf("Exactly one alternative must be set; %d are set.", set))
+	}
+}

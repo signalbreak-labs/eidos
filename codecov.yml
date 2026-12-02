@@ -3,9 +3,9 @@
 # Coverage is produced by the build-and-test job in .github/workflows/ci.yml:
 #   go test -v -race -coverprofile=coverage.out ./...
 # and uploaded via codecov/codecov-action using the CODECOV_TOKEN secret.
-# Measured aggregate coverage is ~80% (local `go test -coverprofile`); the
-# targets below sit just under that so the first uploads report cleanly while
-# still gating regressions.
+# Measured aggregate coverage is ~90.5% (local `go test -coverprofile`); the
+# targets below sit just under that so regressions fail the check. Raise them
+# as coverage rises.
 
 coverage:
   range: 60...90          # below 60 red, 60-90 yellow, above 90 green (badge)
@@ -14,9 +14,9 @@ coverage:
   status:
     project:
       default:
-        # Overall-coverage gate. 78% with a 1% threshold: a PR fails only if
-        # total coverage drops more than a point below 78%.
-        target: 78%
+        # Overall-coverage gate. 90% with a 1% threshold: a PR fails only if
+        # total coverage drops more than a point below 90%.
+        target: 90%
         threshold: 1%
         if_ci_failed: error    # coverage check fails if CI itself failed
     patch:

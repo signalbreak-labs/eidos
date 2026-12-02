@@ -223,7 +223,7 @@ func TestApplyOverrides_IDAttributeAndImportFormat(t *testing.T) {
 		Resources: []ir.ResourceIR{{
 			Name:     "pet",
 			TypeName: "pet",
-			Schema:   ir.ObjectSchemaIR{},
+			Schema:   ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{{Name: "org", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}}, {Name: "pet_id", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeInt}}}},
 			CRUDMapping: ir.CRUDMappingIR{
 				Read: ir.OperationMappingIR{Method: "GET", PathTemplate: "/pets/{petId}"},
 			},
@@ -234,7 +234,7 @@ func TestApplyOverrides_IDAttributeAndImportFormat(t *testing.T) {
 		ResourceOverrides: []config.ResourceOverride{{
 			Schema:       "pet",
 			IDAttribute:  "petId",
-			ImportFormat: "%s:%s",
+			ImportFormat: "{org}:{petId}",
 		}},
 	}
 
@@ -243,11 +243,11 @@ func TestApplyOverrides_IDAttributeAndImportFormat(t *testing.T) {
 	}
 
 	r := provider.Resources[0]
-	if r.IDAttribute != "petId" {
-		t.Errorf("IDAttribute = %q, want %q", r.IDAttribute, "petId")
+	if r.IDAttribute != "pet_id" {
+		t.Errorf("IDAttribute = %q, want %q", r.IDAttribute, "pet_id")
 	}
-	if r.ImportIDFormat != "%s:%s" {
-		t.Errorf("ImportIDFormat = %q, want %q", r.ImportIDFormat, "%s:%s")
+	if r.ImportIDFormat != "{org}:{pet_id}" {
+		t.Errorf("ImportIDFormat = %q, want %q", r.ImportIDFormat, "{org}:{pet_id}")
 	}
 	if !r.Importable {
 		t.Errorf("Importable = false, want true")
@@ -497,7 +497,7 @@ func TestApplyOverrides_ImportFormatWithoutRead(t *testing.T) {
 		Resources: []ir.ResourceIR{{
 			Name:        "pet",
 			TypeName:    "pet",
-			Schema:      ir.ObjectSchemaIR{},
+			Schema:      ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{{Name: "id", Schema: ir.SchemaIR{Type: ir.TypeString}}}},
 			CRUDMapping: ir.CRUDMappingIR{},
 		}},
 	}
@@ -505,7 +505,7 @@ func TestApplyOverrides_ImportFormatWithoutRead(t *testing.T) {
 		Provider: config.ProviderConfig{Name: "test", Version: "0.0.1"},
 		ResourceOverrides: []config.ResourceOverride{{
 			Schema:       "pet",
-			ImportFormat: "%s:%s",
+			ImportFormat: "{id}",
 		}},
 	}
 
@@ -514,8 +514,8 @@ func TestApplyOverrides_ImportFormatWithoutRead(t *testing.T) {
 	}
 
 	r := provider.Resources[0]
-	if r.ImportIDFormat != "%s:%s" {
-		t.Errorf("ImportIDFormat = %q, want %q", r.ImportIDFormat, "%s:%s")
+	if r.ImportIDFormat != "{id}" {
+		t.Errorf("ImportIDFormat = %q, want %q", r.ImportIDFormat, "{id}")
 	}
 	if r.Importable {
 		t.Errorf("Importable = true, want false (no Read operation)")
@@ -818,7 +818,7 @@ func TestApplyOverrides_WriteOnlyPreservesExistingRequired(t *testing.T) {
 	}
 }
 
-// TestApplyOverrides_WriteOnlyClearsComputed locks in the M-46 fix: a Computed
+// TestApplyOverrides_WriteOnlyClearsComputed checks that a Computed
 // attribute that is forced write-only via an override must have Computed cleared,
 // because the framework forbids WriteOnly together with Computed.
 func TestApplyOverrides_WriteOnlyClearsComputed(t *testing.T) {
@@ -856,7 +856,7 @@ func TestApplyOverrides_WriteOnlyClearsComputed(t *testing.T) {
 	}
 }
 
-// TestApplyWriteOnlyAttributesClearsComputed locks in the M-46 fix for the
+// TestApplyWriteOnlyAttributesClearsComputed locks in the fix for the
 // inference path: an attribute inferred as both Computed and write-only must
 // have Computed cleared, not emitted as Computed+WriteOnly.
 func TestApplyWriteOnlyAttributesClearsComputed(t *testing.T) {
@@ -1031,7 +1031,7 @@ func TestApplyOverrides_ComputedAttributesClearsRequired(t *testing.T) {
 	}
 }
 
-// TestApplyOverrides_ComputedAttributesNested locks in the N-20 fix: a
+// TestApplyOverrides_ComputedAttributesNested checks that a
 // computed_attributes (or sensitive) override targeting an attribute
 // nested under an object attribute, inside a list element, or under a union
 // variant is applied instead of matching nothing silently. The nested walk
@@ -1149,7 +1149,7 @@ func TestApplyOverrides_ComputedAttributesNested(t *testing.T) {
 // the named attributes are removed from the schema at any nesting depth, the
 // exclusion is recorded on the IR for config round-trip, and an exact-name match
 // wins over the underscore-insensitive fuzzy match so an entry for "user_name"
-// does not also claim a distinct "username" attribute (G39 semantics).
+// does not also claim a distinct "username" attribute.
 func TestApplyOverrides_ExcludeAttributes(t *testing.T) {
 	provider := &ir.ProviderIR{
 		Resources: []ir.ResourceIR{{
@@ -1211,8 +1211,7 @@ func TestApplyOverrides_ExcludeAttributes(t *testing.T) {
 
 // TestApplyOverrides_ExcludeAttributesNested locks in nested exclusion: an
 // exclude_attributes entry targeting an attribute nested under an object
-// attribute removes it, mirroring the computed/sensitive/force_new nested walk
-// (N-20).
+// attribute removes it, mirroring the computed/sensitive/force_new nested walk.
 func TestApplyOverrides_ExcludeAttributesNested(t *testing.T) {
 	provider := &ir.ProviderIR{
 		Resources: []ir.ResourceIR{{
@@ -1700,8 +1699,8 @@ func TestApplyOverrides_ListResourceOverride(t *testing.T) {
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	if provider.ListResources[0].PaginationStyle != "offset" {
-		t.Errorf("list resource PaginationStyle = %q, want %q", provider.ListResources[0].PaginationStyle, "offset")
+	if overriddenPaginationStyle(provider.ListResources[0]) != "offset" {
+		t.Errorf("list resource PaginationStyle = %q, want %q", overriddenPaginationStyle(provider.ListResources[0]), "offset")
 	}
 }
 
@@ -1801,7 +1800,7 @@ func TestApplyOverrides_ListResourceConfigSchemaUpdatesExisting(t *testing.T) {
 }
 
 // TestApplyOverrides_ListResourceConfigSchemaDescriptionOnlyPreservesOptional
-// locks in the M-7 fix: a config_schema entry that sets only `description` (no
+// checks that a config_schema entry that sets only `description` (no
 // `optional:` key) must not flip an existing spec-optional filter to Required.
 // Before the fix `required := !override.Optional` on a bare bool treated the
 // omitted key as `optional: false` and unconditionally overwrote
@@ -1840,10 +1839,10 @@ func TestApplyOverrides_ListResourceConfigSchemaDescriptionOnlyPreservesOptional
 		t.Fatalf("attribute count = %d, want 1", len(attrs))
 	}
 	if attrs[0].Required {
-		t.Errorf("description-only override flipped existing optional filter to Required (M-7)")
+		t.Errorf("description-only override flipped existing optional filter to Required")
 	}
 	if !attrs[0].Optional {
-		t.Errorf("existing attribute Optional = false, want true (M-7)")
+		t.Errorf("existing attribute Optional = false, want true")
 	}
 	if attrs[0].Description != "Filter by status" {
 		t.Errorf("existing attribute Description = %q, want %q", attrs[0].Description, "Filter by status")
@@ -1851,7 +1850,7 @@ func TestApplyOverrides_ListResourceConfigSchemaDescriptionOnlyPreservesOptional
 }
 
 // TestApplyOverrides_ListResourceConfigSchemaExplicitOptionalFalse locks in the
-// M-7 counterpart: an explicit `optional: false` still flips the existing
+// Counterpart: an explicit `optional: false` still flips the existing
 // attribute to Required — the pointer distinguishes "omitted" from "false".
 func TestApplyOverrides_ListResourceConfigSchemaExplicitOptionalFalse(t *testing.T) {
 	provider := &ir.ProviderIR{
@@ -1915,14 +1914,14 @@ func TestApplyOverrides_ListResourceByOperation(t *testing.T) {
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	if provider.ListResources[0].PaginationStyle != "cursor" {
-		t.Errorf("matched list resource PaginationStyle = %q, want cursor", provider.ListResources[0].PaginationStyle)
+	if overriddenPaginationStyle(provider.ListResources[0]) != "cursor" {
+		t.Errorf("matched list resource PaginationStyle = %q, want cursor", overriddenPaginationStyle(provider.ListResources[0]))
 	}
 	if len(provider.ListResources[0].ConfigSchema.Attributes) != 1 {
 		t.Errorf("matched list resource config attribute count = %d, want 1", len(provider.ListResources[0].ConfigSchema.Attributes))
 	}
-	if provider.ListResources[1].PaginationStyle != "" {
-		t.Errorf("unmatched list resource PaginationStyle = %q, want empty", provider.ListResources[1].PaginationStyle)
+	if overriddenPaginationStyle(provider.ListResources[1]) != "" {
+		t.Errorf("unmatched list resource PaginationStyle = %q, want empty", overriddenPaginationStyle(provider.ListResources[1]))
 	}
 	if len(provider.ListResources[1].ConfigSchema.Attributes) != 0 {
 		t.Errorf("unmatched list resource config attribute count = %d, want 0", len(provider.ListResources[1].ConfigSchema.Attributes))
@@ -1950,8 +1949,8 @@ func TestApplyOverrides_ListResourceOperationNameFallback(t *testing.T) {
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	if provider.ListResources[0].PaginationStyle != "offset" {
-		t.Errorf("list resource PaginationStyle = %q, want offset", provider.ListResources[0].PaginationStyle)
+	if overriddenPaginationStyle(provider.ListResources[0]) != "offset" {
+		t.Errorf("list resource PaginationStyle = %q, want offset", overriddenPaginationStyle(provider.ListResources[0]))
 	}
 }
 
@@ -1977,11 +1976,11 @@ func TestApplyOverrides_ListResourceOperationPrecedence(t *testing.T) {
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	if provider.ListResources[0].PaginationStyle != "link_header" {
-		t.Errorf("pets PaginationStyle = %q, want link_header", provider.ListResources[0].PaginationStyle)
+	if overriddenPaginationStyle(provider.ListResources[0]) != "link_header" {
+		t.Errorf("pets PaginationStyle = %q, want link_header", overriddenPaginationStyle(provider.ListResources[0]))
 	}
-	if provider.ListResources[1].PaginationStyle != "" {
-		t.Errorf("dogs PaginationStyle = %q, want empty", provider.ListResources[1].PaginationStyle)
+	if overriddenPaginationStyle(provider.ListResources[1]) != "" {
+		t.Errorf("dogs PaginationStyle = %q, want empty", overriddenPaginationStyle(provider.ListResources[1]))
 	}
 }
 
@@ -2007,8 +2006,8 @@ func TestApplyOverrides_ListResourceOverrideByFullNameWhenResourceMatches(t *tes
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	if provider.ListResources[0].PaginationStyle != "offset" {
-		t.Errorf("list resource PaginationStyle = %q, want %q", provider.ListResources[0].PaginationStyle, "offset")
+	if overriddenPaginationStyle(provider.ListResources[0]) != "offset" {
+		t.Errorf("list resource PaginationStyle = %q, want %q", overriddenPaginationStyle(provider.ListResources[0]), "offset")
 	}
 }
 
@@ -2034,8 +2033,8 @@ func TestApplyOverrides_ListResourceOverrideByFullNameOnly(t *testing.T) {
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	if provider.ListResources[0].PaginationStyle != "offset" {
-		t.Errorf("list resource PaginationStyle = %q, want %q", provider.ListResources[0].PaginationStyle, "offset")
+	if overriddenPaginationStyle(provider.ListResources[0]) != "offset" {
+		t.Errorf("list resource PaginationStyle = %q, want %q", overriddenPaginationStyle(provider.ListResources[0]), "offset")
 	}
 }
 
@@ -2061,8 +2060,8 @@ func TestApplyOverrides_ListResourceByOperationFullNameFallback(t *testing.T) {
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	if provider.ListResources[0].PaginationStyle != "cursor" {
-		t.Errorf("list resource PaginationStyle = %q, want %q", provider.ListResources[0].PaginationStyle, "cursor")
+	if overriddenPaginationStyle(provider.ListResources[0]) != "cursor" {
+		t.Errorf("list resource PaginationStyle = %q, want %q", overriddenPaginationStyle(provider.ListResources[0]), "cursor")
 	}
 }
 
@@ -2272,12 +2271,8 @@ func TestApplyOverrides_NamingPrefixSuffix(t *testing.T) {
 	}
 }
 
-func TestApplyOverrides_PolymorphismVariantNames(t *testing.T) {
+func TestApplyOverrides_PolymorphismDataSourceNames(t *testing.T) {
 	provider := &ir.ProviderIR{
-		Resources: []ir.ResourceIR{
-			{Name: "Cat", TypeName: "cat"},
-			{Name: "Dog", TypeName: "dog"},
-		},
 		DataSources: []ir.DataSourceIR{
 			{Name: "Cat", TypeName: "cat"},
 		},
@@ -2300,26 +2295,17 @@ func TestApplyOverrides_PolymorphismVariantNames(t *testing.T) {
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	if provider.Resources[0].Name != "feline" {
-		t.Errorf("Cat resource Name = %q, want %q", provider.Resources[0].Name, "feline")
-	}
-	if provider.Resources[1].Name != "canine" {
-		t.Errorf("Dog resource Name = %q, want %q", provider.Resources[1].Name, "canine")
-	}
 	if provider.DataSources[0].Name != "felines" {
 		t.Errorf("Cat datasource Name = %q, want %q", provider.DataSources[0].Name, "felines")
 	}
-	// L-102: FullName must stay consistent with Name after variant rename.
-	if provider.Resources[0].FullName != "Feline" {
-		t.Errorf("Cat resource FullName = %q, want %q", provider.Resources[0].FullName, "Feline")
-	}
+	// FullName must stay consistent with Name after variant rename.
 	if provider.DataSources[0].FullName != "Felines" {
 		t.Errorf("Cat datasource FullName = %q, want %q", provider.DataSources[0].FullName, "Felines")
 	}
 }
 
 // TestApplyOverrides_PolymorphismVariantNamesNoSplitResources locks in the
-// L-102 fix: when split_resources is NOT the selected strategy, variant name
+// fix: when split_resources is NOT the selected strategy, variant name
 // overrides must not rename entities that merely share a name with a variant
 // schema.
 func TestApplyOverrides_PolymorphismVariantNamesNoSplitResources(t *testing.T) {
@@ -2395,7 +2381,7 @@ func TestApplyOverrides_PolymorphismStrategyOverride(t *testing.T) {
 	}
 }
 
-func TestToPolymorphismConfig(t *testing.T) {
+func TestNewPolymorphismConfig(t *testing.T) {
 	cfg := &config.PolymorphismConfig{
 		Strategy: "split_resources",
 		OneOf: []config.OneOfOverride{{
@@ -2406,7 +2392,7 @@ func TestToPolymorphismConfig(t *testing.T) {
 		}},
 	}
 
-	poly := toPolymorphismConfig(cfg)
+	poly := NewPolymorphismConfig(cfg)
 	if poly.Strategy != "split_resources" {
 		t.Errorf("Strategy = %q, want %q", poly.Strategy, "split_resources")
 	}
@@ -2582,18 +2568,23 @@ func TestApplyOverrides_ActionFullNameOverwrite(t *testing.T) {
 	}
 }
 
-func TestApplyOverrides_NamingPrefixBlocksSchemaMatch(t *testing.T) {
+func TestApplyOverrides_NamingPrefixKeepsSchemaMatch(t *testing.T) {
 	provider := &ir.ProviderIR{
 		Resources: []ir.ResourceIR{{
 			Name:     "pet",
-			TypeName: "pet",
-			FullName: "Pet",
+			TypeName: "acme_pet",
+			FullName: "acme_pet",
+		}, {
+			Name:     "toy",
+			TypeName: "acme_toy",
+			FullName: "acme_toy",
 		}},
 	}
 	cfg := &config.Config{
-		Provider: config.ProviderConfig{Name: "test", Version: "0.0.1"},
+		Provider: config.ProviderConfig{Name: "acme", Version: "0.0.1"},
 		Naming: &config.NamingConfig{
-			ResourcePrefix: "mycloud_",
+			ResourcePrefix: "x_",
+			ResourceSuffix: "_v2",
 		},
 		ResourceOverrides: []config.ResourceOverride{{
 			Schema:       "Pet",
@@ -2605,15 +2596,11 @@ func TestApplyOverrides_NamingPrefixBlocksSchemaMatch(t *testing.T) {
 		t.Fatalf("ApplyOverrides() = %v, want nil", err)
 	}
 
-	r := provider.Resources[0]
-	if r.Name != "mycloud_pet" {
-		t.Errorf("resource Name = %q, want %q", r.Name, "mycloud_pet")
+	if r := provider.Resources[0]; r.Name != "custom_pet" || r.TypeName != "acme_custom_pet" {
+		t.Errorf("renamed resource = %s (%s), want custom_pet (acme_custom_pet)", r.Name, r.TypeName)
 	}
-	if r.TypeName != "mycloud_pet" {
-		t.Errorf("resource TypeName = %q, want %q", r.TypeName, "mycloud_pet")
-	}
-	if r.FullName != "mycloud_Pet" {
-		t.Errorf("resource FullName = %q, want %q", r.FullName, "mycloud_Pet")
+	if r := provider.Resources[1]; r.Name != "x_toy_v2" || r.TypeName != "acme_x_toy_v2" || r.FullName != r.TypeName {
+		t.Errorf("resource = %s (%s, %s), want x_toy_v2 (acme_x_toy_v2)", r.Name, r.TypeName, r.FullName)
 	}
 }
 
@@ -2657,7 +2644,7 @@ func TestSetAttributeFlag_UnknownFlagReturnsError(t *testing.T) {
 		Attributes: []ir.AttributeIR{{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}}},
 	}
 
-	err := setAttributeFlag(obj, []string{"name"}, "required")
+	err := setAttributeFlagAtPath(obj, []string{"name"}, "required", nil, nil)
 	if err == nil {
 		t.Fatalf("expected error for unknown flag, got nil")
 	}
@@ -2668,138 +2655,6 @@ func TestSetAttributeFlag_UnknownFlagReturnsError(t *testing.T) {
 	if !strings.Contains(msg, "name") {
 		t.Errorf("error message %q does not contain attribute name 'name'", msg)
 	}
-}
-
-// polymorphicPetResource returns a managed resource whose schema is a
-// top-level discriminated oneOf (Pet = oneOf[Cat, Dog]), as synthesized by
-// ManagedResourceSchema: a single Computed wrapper attribute carrying the
-// union.
-func polymorphicPetResource() ir.ResourceIR {
-	return ir.ResourceIR{
-		Name:     "pet",
-		TypeName: "mycloud_pet",
-		FullName: "mycloud_pet",
-		Schema: ir.ObjectSchemaIR{
-			Attributes: []ir.AttributeIR{
-				{
-					Name:     "pet",
-					Computed: true,
-					Schema: ir.SchemaIR{
-						Name:     "Pet",
-						Computed: true,
-						Union: &ir.UnionType{
-							Kind: ir.OneOf,
-							Variants: []ir.SchemaIR{
-								// Variant attributes are snake_cased by the schema
-								// conversion, as in the live pipeline; the raw
-								// discriminator PropertyName stays camelCase.
-								{Name: "Cat", Attributes: []ir.AttributeIR{
-									{Name: "pet_type", Schema: ir.SchemaIR{Type: ir.TypeString}},
-									{Name: "lives_remaining", Schema: ir.SchemaIR{Type: ir.TypeInt}},
-								}},
-								{Name: "Dog", Attributes: []ir.AttributeIR{
-									{Name: "pet_type", Schema: ir.SchemaIR{Type: ir.TypeString}},
-									{Name: "bark_volume", Schema: ir.SchemaIR{Type: ir.TypeInt}},
-								}},
-							},
-							Discriminator: &ir.DiscriminatorIR{PropertyName: "petType"},
-						},
-					},
-				},
-			},
-		},
-		CRUDMapping: ir.CRUDMappingIR{
-			Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/pets"},
-			Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: "/pets/{id}"},
-			Delete: ir.OperationMappingIR{Method: "DELETE", PathTemplate: "/pets/{id}"},
-		},
-		SourceOperation: "getPet",
-	}
-}
-
-// TestApplyPolymorphismOverrides_SplitResources_Synthesizes asserts the D3
-// wiring: a top-level polymorphic resource is replaced by one resource per
-// variant when the split_resources strategy is selected — each variant keeps
-// the original CRUD mapping and provider-name affixes, and the discriminator
-// attribute is removed from the variant schemas. The first case exercises the
-// explicit global strategy, the second the named-object-variants heuristic
-// (no strategy configured).
-func TestApplyPolymorphismOverrides_SplitResources_Synthesizes(t *testing.T) {
-	run := func(t *testing.T, cfg *config.Config) *ir.ProviderIR {
-		t.Helper()
-		provider := &ir.ProviderIR{Resources: []ir.ResourceIR{polymorphicPetResource()}}
-		if err := ApplyOverrides(provider, cfg); err != nil {
-			t.Fatalf("ApplyOverrides() error = %v", err)
-		}
-		return provider
-	}
-	assertSplit := func(t *testing.T, provider *ir.ProviderIR) {
-		t.Helper()
-		if len(provider.Resources) != 2 {
-			t.Fatalf("resources = %d, want 2 (one per variant)", len(provider.Resources))
-		}
-		got := map[string]ir.ResourceIR{}
-		for _, r := range provider.Resources {
-			got[r.Name] = r
-		}
-		for _, want := range []string{"cat", "dog"} {
-			r, ok := got[want]
-			if !ok {
-				t.Fatalf("variant resource %q missing, got %v", want, got)
-			}
-			if r.TypeName != "mycloud_"+want {
-				t.Errorf("variant %q TypeName = %q, want mycloud_%s", want, r.TypeName, want)
-			}
-			if r.CRUDMapping.Read.PathTemplate != "/pets/{id}" {
-				t.Errorf("variant %q lost the original CRUD mapping: %+v", want, r.CRUDMapping)
-			}
-			if r.SourceOperation != "getPet" {
-				t.Errorf("variant %q SourceOperation = %q, want getPet", want, r.SourceOperation)
-			}
-			for _, a := range r.Schema.Attributes {
-				if a.Name == "petType" || a.Name == "pet_type" {
-					t.Errorf("variant %q schema must drop the discriminator attribute, got %+v", want, r.Schema.Attributes)
-				}
-			}
-		}
-	}
-
-	t.Run("explicit global strategy", func(t *testing.T) {
-		assertSplit(t, run(t, &config.Config{Polymorphism: &config.PolymorphismConfig{
-			Strategy: "split_resources",
-		}}))
-	})
-	t.Run("heuristic default (named object variants)", func(t *testing.T) {
-		assertSplit(t, run(t, &config.Config{Polymorphism: &config.PolymorphismConfig{}}))
-	})
-
-	t.Run("dynamic_union keeps the polymorphic resource", func(t *testing.T) {
-		provider := run(t, &config.Config{Polymorphism: &config.PolymorphismConfig{
-			Strategy: "dynamic_union",
-		}})
-		if len(provider.Resources) != 1 || provider.Resources[0].Name != "pet" {
-			t.Fatalf("dynamic_union must keep the original resource, got %+v", provider.Resources)
-		}
-	})
-
-	t.Run("non-polymorphic resources untouched", func(t *testing.T) {
-		provider := &ir.ProviderIR{Resources: []ir.ResourceIR{{
-			Name:     "store",
-			TypeName: "mycloud_store",
-			Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
-				{Name: "id", Computed: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
-				{Name: "name", Schema: ir.SchemaIR{Type: ir.TypeString}},
-			}},
-		}}}
-		if err := ApplyOverrides(provider, &config.Config{Polymorphism: &config.PolymorphismConfig{
-			Strategy: "split_resources",
-		}}); err != nil {
-			t.Fatalf("ApplyOverrides() error = %v", err)
-		}
-		if len(provider.Resources) != 1 || provider.Resources[0].Name != "store" {
-			t.Fatalf("non-polymorphic resource must be kept unchanged, got %+v", provider.Resources)
-		}
-	})
 }
 
 // TestOverrideDescriptionDoesNotEraseSpecText pins the guard that keeps a
@@ -2814,7 +2669,7 @@ func TestOverrideDescriptionDoesNotEraseSpecText(t *testing.T) {
 		obj := &ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
 			{Name: "name", Description: specText, Schema: ir.SchemaIR{Type: ir.TypeString}},
 		}}
-		addWriteOnlyAttributes(obj, []config.WriteOnlyAttribute{{Name: "name", Sensitive: true}})
+		addWriteOnlyAttributes(obj, []config.WriteOnlyAttribute{{Name: "name", Sensitive: true}}, "pet", nil)
 		attr, ok := findAttr(obj.Attributes, "name")
 		if !ok {
 			t.Fatal("name attribute not found")
@@ -2831,7 +2686,7 @@ func TestOverrideDescriptionDoesNotEraseSpecText(t *testing.T) {
 		obj := &ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
 			{Name: "name", Description: specText, Schema: ir.SchemaIR{Type: ir.TypeString}},
 		}}
-		addWriteOnlyAttributes(obj, []config.WriteOnlyAttribute{{Name: "name", Description: "Override wins."}})
+		addWriteOnlyAttributes(obj, []config.WriteOnlyAttribute{{Name: "name", Description: "Override wins."}}, "pet", nil)
 		attr, _ := findAttr(obj.Attributes, "name")
 		if attr.Description != "Override wins." {
 			t.Errorf("description = %q, want the override text", attr.Description)
@@ -2864,7 +2719,7 @@ func TestOverrideDescriptionDoesNotEraseSpecText(t *testing.T) {
 	})
 }
 
-// TestApplyOverrides_ComputedRefusedForRequiredRequestInput locks in the G39
+// TestApplyOverrides_ComputedRefusedForRequiredRequestInput locks in the
 // guard: a computed_attributes entry naming an attribute the generated CRUD
 // body sends with a required value (e.g. a required query parameter like
 // clusterId, or a required create-body field) is refused for that attribute —
@@ -2938,7 +2793,7 @@ func TestApplyOverrides_ComputedRefusedForRequiredRequestInput(t *testing.T) {
 	}
 }
 
-// TestApplyOverrides_ExactNameWinsOverFuzzyMatch locks in the G39 fix: when a
+// TestApplyOverrides_ExactNameWinsOverFuzzyMatch checks that when a
 // schema carries two distinct attributes that normalize identically
 // (user_name and username), an override entry for one must not also claim the
 // other. The v3_user case: a computed_attributes entry for the synthetic
@@ -3289,4 +3144,13 @@ func TestApplyOverrides_DatasourceDescription(t *testing.T) {
 	if got := p.DataSources[0].Description; got != "Needs groups:read." {
 		t.Errorf("Description = %q, want the override", got)
 	}
+}
+
+// overriddenPaginationStyle returns the pagination style generator.yaml sets for
+// lr alone.
+func overriddenPaginationStyle(lr ir.ListResourceIR) string {
+	if lr.PaginationOverride == nil {
+		return ""
+	}
+	return lr.PaginationOverride.Style
 }

@@ -1,10 +1,16 @@
 package generator
 
 import (
+	"cmp"
+	"encoding/json"
+	"fmt"
 	"math"
+	"math/big"
 	"regexp"
+	"slices"
 	"strconv"
 
+	"github.com/signalbreak-labs/eidos/pkg/generator/internal/schema"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
@@ -18,169 +24,451 @@ import (
 // config's ship_type = "example" was rejected by the generated
 // stringvalidator.OneOf(["SHIP_PROBE", …]) — surfaced as a CI failure in the
 // generated spacetraders provider. Every value here is derived
-// deterministically (const, then first enum member, then the
-// constraint-adjusted default), so generation stays byte-identical across runs.
+// deterministically (const, then the enum members, then the default or the
+// values next to it) and is checked the way its validators will check it, so
+// generation stays byte-identical across runs.
 
 // schemaExampleLiteral returns the HCL literal used as a placeholder for a
 // primitive schema in generated configuration text, honoring the constraints
-// the validator emitters derive from it: const/enum (OneOf/Equals),
-// minimum/maximum and exclusive bounds (AtLeast/AtMost/Between),
-// minLength/maxLength (LengthAtLeast/LengthAtMost/LengthBetween), and pattern
-// (RegexMatches) where one of the deterministic pattern candidates matches. An
-// unconstrained schema gets the same placeholder primitiveExampleValue returns,
-// so specs without constraints generate byte-identical output to before. A
-// pattern whose candidates all fail to match keeps the default placeholder —
-// synthesizing an arbitrary regex match is out of scope (docs register of
-// accepted limitations).
+// the validator emitters derive from it: const, enum and not (OneOf/NoneOf),
+// all bounds, multipleOf, the length and the pattern. An unconstrained schema
+// gets the same placeholder as primitiveExampleValue. So does one whose
+// constraints no value is found for, such as contradictory ones.
 func schemaExampleLiteral(s ir.SchemaIR) string {
-	switch s.Type {
-	case ir.TypeString:
-		return strconv.Quote(stringConstraintExample(s, "example"))
-	case ir.TypeInt:
-		if v, ok := intConstraintExample(s, 0); ok {
-			return strconv.FormatInt(v, 10)
-		}
-	case ir.TypeFloat:
-		if v, ok := floatConstraintExample(s, 1.0); ok {
-			return formatFloatLiteral(v)
-		}
-	case ir.TypeBool:
-		return strconv.FormatBool(boolConstraintExample(s, true))
+	if values := exampleValues(s, 1); len(values) > 0 {
+		return exampleLiteral(values[0])
 	}
 	return primitiveExampleValue(s.Type)
+}
+
+// exampleLiteral returns the HCL literal of a value that exampleValues returns.
+func exampleLiteral(value any) string {
+	switch v := value.(type) {
+	case string:
+		return hclString(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case float64:
+		return formatFloatLiteral(v)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+// exampleValues returns up to n different values that the validators of a
+// primitive schema accept, the best example first. They are strings, int64s,
+// float64s or bools, depending on the type.
+func exampleValues(s ir.SchemaIR, n int) []any {
+	switch s.Type {
+	case ir.TypeString:
+		return anySlice(stringExamples(s, "example", n))
+	case ir.TypeInt:
+		return anySlice(intExamples(s, 0, n))
+	case ir.TypeFloat:
+		return anySlice(floatExamples(s, 1, n))
+	case ir.TypeBool:
+		return anySlice(boolExamples(s, n))
+	}
+	return nil
+}
+
+func anySlice[T any](values []T) []any {
+	out := make([]any, len(values))
+	for i, value := range values {
+		out[i] = value
+	}
+	return out
+}
+
+// exampleVariants returns n copies of s for the elements of a list or set. The
+// elements of a set have to differ, so each copy only allows another value. For
+// objects, that is the value of one attribute. There are fewer copies if that
+// is not possible.
+func exampleVariants(s ir.SchemaIR, n int, distinct bool) []ir.SchemaIR {
+	if n < 2 || !distinct {
+		return slices.Repeat([]ir.SchemaIR{s}, n)
+	}
+	pinned := func(s ir.SchemaIR, values []any) []ir.SchemaIR {
+		out := make([]ir.SchemaIR, len(values))
+		for i, value := range values {
+			out[i] = s
+			out[i].Const = &value
+		}
+		return out
+	}
+	if schema.IsPrimitiveSchema(s) {
+		return pinned(s, exampleValues(s, n))
+	}
+	body := schema.ExampleBody(s).Attributes
+	best := []ir.SchemaIR{s}
+	for _, required := range []bool{true, false} {
+		for i, attr := range body {
+			if attr.Required != required || !includeInExample(attr) || !schema.IsPrimitiveSchema(attr.Schema) || len(best) == n {
+				continue
+			}
+			if values := exampleValues(attr.Schema, n); len(values) > len(best) {
+				best = nil
+				for _, variant := range pinned(attr.Schema, values) {
+					element := s
+					element.Attributes = slices.Clone(s.Attributes)
+					element.Attributes[i].Schema = variant
+					best = append(best, element)
+				}
+			}
+		}
+	}
+	return best
 }
 
 // stringPlaceholderDictionary lists realistic placeholder values in increasing
 // length. When a schema's minLength exceeds the generic "example" placeholder,
 // the shortest entry satisfying the length window is used instead of growing
 // "example" by cycling it, which produced typo-like values such as
-// password = "examplee" for minLength: 8 (§3.8).
+// password = "examplee" for minLength: 8.
 var stringPlaceholderDictionary = []string{
 	"example-value",
 	"example-placeholder",
 	"example-placeholder-value",
 }
 
-// stringConstraintExample returns a raw string value satisfying the schema's
-// string constraints. Const wins (it is the most specific statement the spec
-// can make); otherwise the first string enum member — stringvalidator.OneOf
-// lists exactly the string enum members in spec order (enumOneOfArgs), so a
-// string member always validates. Otherwise the default placeholder is grown
-// or truncated into the length window, and swapped for a pattern candidate when
-// the pattern rejects it.
-func stringConstraintExample(s ir.SchemaIR, def string) string {
+// stringExamples returns up to n different strings that the validators of s
+// accept, starting with the example of the specification, or else def, if it is
+// one of them. Const and enum leave no other
+// values. Otherwise, the candidates are the example of the specification,
+// realistic placeholders, the deterministic pattern candidates, and strings
+// built from the pattern.
+func stringExamples(s ir.SchemaIR, def string, n int) []string {
+	var out []string
+	add := func(v string) {
+		if len(out) < n && !slices.Contains(out, v) && stringAllowed(s, v) {
+			out = append(out, v)
+		}
+	}
 	if s.Const != nil {
-		if str, ok := (*s.Const).(string); ok {
-			return str
+		if v, ok := (*s.Const).(string); ok && n > 0 {
+			return []string{v}
 		}
 	}
 	if members := stringEnumMembers(s); len(members) > 0 {
-		return members[0]
+		for _, v := range exampleFirst(s, members) {
+			add(v)
+		}
+		if len(out) == 0 && n > 0 {
+			return members[:1] // the constraints contradict each other
+		}
+		return out
 	}
-	v := def
+	if v, ok := s.Example.(string); ok && v != "" && len(v) <= maxExampleLength {
+		add(v)
+	}
 	if s.MinLength != nil && *s.MinLength > len([]rune(def)) {
-		for _, candidate := range stringPlaceholderDictionary {
-			if stringLengthSatisfied(candidate, s.MinLength, s.MaxLength) {
-				v = candidate
-				break
+		for _, v := range stringPlaceholderDictionary {
+			add(v)
+		}
+	}
+	add(adjustStringLength(def, s.MinLength, s.MaxLength))
+	if s.Pattern != "" {
+		for _, v := range patternCandidates {
+			add(v)
+		}
+		for _, v := range patternExamples(s, n) {
+			add(v)
+		}
+	}
+	for i := 2; i <= n+1 && len(out) < n; i++ {
+		v := []rune(adjustStringLength(fmt.Sprintf("%s-%d", def, i), s.MinLength, nil))
+		if s.MaxLength != nil && len(v) > *s.MaxLength {
+			v = v[len(v)-max(*s.MaxLength, 0):] // the number is at the end
+		}
+		add(string(v))
+	}
+	return out
+}
+
+// maxExampleLength is the length up to which examples of a specification are
+// used as placeholders. Longer ones, such as whole documents, only hide the
+// rest of a configuration.
+const maxExampleLength = 200
+
+// exampleFirst returns members with the example of s first, if it is one.
+func exampleFirst(s ir.SchemaIR, members []string) []string {
+	if example, ok := s.Example.(string); ok && slices.Contains(members, example) {
+		return append([]string{example}, members...)
+	}
+	return members
+}
+
+// stringAllowed reports whether the validators of s accept v.
+func stringAllowed(s ir.SchemaIR, v string) bool {
+	if s.Not != nil && (slices.Contains(stringEnumMembers(*s.Not), v) || s.Not.Const != nil && *s.Not.Const == any(v)) {
+		return false
+	}
+	return stringLengthSatisfied(v, s.MinLength, s.MaxLength) && (s.Pattern == "" || patternMatches(s.Pattern, v))
+}
+
+// intExamples returns up to n different integers that the validators of s
+// accept: those that const or enum leave, or else the multiples that are next to
+// def and inside the bounds.
+func intExamples(s ir.SchemaIR, def int64, n int) []int64 {
+	var out []int64
+	limits := s.IntegerRange()
+	add := func(v int64) {
+		inRange := limits.Empty || (limits.Min == nil || v >= *limits.Min) && (limits.Max == nil || v <= *limits.Max)
+		step := s.IntegerMultipleOf()
+		if len(out) < n && inRange && (step <= 1 || v%step == 0) && !isForbidden(s, v) && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	if s.Const != nil {
+		if v, ok := ir.IntegralValue(*s.Const); ok && n > 0 {
+			return []int64{v}
+		}
+		return nil
+	}
+	if members := integralEnumMembers(s); len(members) > 0 {
+		example, ok := ir.IntegralValue(s.Example)
+		if ok && slices.Contains(members, example) {
+			add(example)
+		}
+		for _, v := range members {
+			add(v)
+		}
+		if len(out) == 0 && n > 0 {
+			return members[:1] // the constraints contradict each other
+		}
+		return out
+	}
+	if v, ok := ir.IntegralValue(s.Example); ok {
+		add(v)
+	}
+	for _, v := range intCandidates(s, limits, def, n) {
+		add(v)
+	}
+	return out
+}
+
+// intCandidates returns the multiples of multipleOf next to def or, if that is
+// outside the limits, to the nearest limit: first upwards, then downwards.
+func intCandidates(s ir.SchemaIR, limits ir.IntegerRange, def int64, n int) []int64 {
+	start := def
+	if !limits.Empty && limits.Min != nil {
+		start = max(start, *limits.Min)
+	}
+	if !limits.Empty && limits.Max != nil {
+		start = min(start, *limits.Max)
+	}
+	step := big.NewInt(max(s.IntegerMultipleOf(), 1))
+	first := big.NewInt(snapUpToMultiple(start, step.Int64()))
+	var out []int64
+	for _, direction := range []int64{1, -1} {
+		// Forbidden values are skipped, so there can be more steps than values.
+		for i := range int64(n + 1 + forbiddenCount(s)) {
+			v := new(big.Int).Mul(step, big.NewInt(direction*i))
+			v.Add(v, first)
+			if v.IsInt64() {
+				out = append(out, v.Int64())
 			}
 		}
 	}
-	v = adjustStringLength(v, s.MinLength, s.MaxLength)
-	if s.Pattern != "" && !patternMatches(s.Pattern, v) {
-		if alt := patternExampleCandidate(s, ""); alt != "" {
-			return alt
-		}
-	}
-	return v
+	return out
 }
 
-// intConstraintExample returns an int placeholder satisfying the schema's
-// numeric constraints. Const and the first integral enum member win
-// (int64validator.OneOf lists exactly the integral members); otherwise the
-// default is clamped into the resolved [lo, hi] range and snapped up to a
-// multiple of the multipleOf divisor. ok=false when no value can be derived
-// (a non-integral const on an integer schema); the caller falls back to the
-// unconstrained placeholder.
-func intConstraintExample(s ir.SchemaIR, def int64) (int64, bool) {
-	if s.Const != nil {
-		return integralValue(*s.Const)
+func forbiddenCount(s ir.SchemaIR) int {
+	if s.Not == nil {
+		return 0
 	}
-	for _, v := range s.EnumValues {
-		if n, ok := integralValue(v); ok {
-			return n, true
-		}
-	}
-	lo, hi, hasLo, hasHi := intBounds(s)
-	val := def
-	if hasLo && val < lo {
-		val = lo
-	}
-	if hasHi && val > hi {
-		val = hi
-	}
-	if s.MultipleOf != nil {
-		if m, ok := integralValue(*s.MultipleOf); ok && m > 0 {
-			val = snapUpToMultiple(val, m)
-		}
-	}
-	return val, true
+	return len(s.Not.EnumValues) + len(constValues(*s.Not))
 }
 
-// floatConstraintExample returns a float placeholder satisfying the schema's
-// numeric constraints: const or the first float enum member
-// (float64validator.OneOf), otherwise the default clamped into the bound
-// window. A strict (exclusive) bound that the default violates is nudged past
-// by one whole unit; a window too tight for the nudge reports ok=false and the
-// caller falls back to the unconstrained placeholder rather than emitting a
-// value the validators are guaranteed to reject. Float multipleOf produces no
-// validator (the transformer only maps whole-number divisors on integer
-// schemas, warning otherwise), so it is not handled here.
-func floatConstraintExample(s ir.SchemaIR, def float64) (float64, bool) {
-	if s.Const != nil {
-		if f, ok := jsonNumber(*s.Const); ok {
-			return f, true
-		}
-		return 0, false
+// isForbidden reports whether the "not" of s lists the integer n.
+func isForbidden(s ir.SchemaIR, n int64) bool {
+	return s.Not != nil && slices.ContainsFunc(append(slices.Clone(s.Not.EnumValues), constValues(*s.Not)...), func(v any) bool {
+		forbidden, ok := ir.IntegralValue(v)
+		return ok && forbidden == n
+	})
+}
+
+func constValues(s ir.SchemaIR) []any {
+	if s.Const == nil {
+		return nil
 	}
+	return []any{*s.Const}
+}
+
+// floatExamples returns up to n different numbers that the validators of s
+// accept: those that const or enum leave, or else numbers next to def and inside
+// the bounds. Like the validators, it compares the decimal numbers that were
+// written, because 0.1 times 3 is not 0.3 in floating-point arithmetic.
+func floatExamples(s ir.SchemaIR, def float64, n int) []float64 {
+	var out []float64
+	add := func(v *big.Rat) {
+		f, _ := v.Float64()
+		if !math.IsInf(f, 0) && len(out) < n && !slices.Contains(out, f) && floatAllowed(s, f) {
+			out = append(out, f)
+		}
+	}
+	if s.Const != nil {
+		if f, ok := ir.FloatValue(*s.Const); ok && n > 0 {
+			return []float64{f}
+		}
+		return nil
+	}
+	example, hasExample := ir.FloatValue(s.Example)
 	if members := floatEnumMembers(s); len(members) > 0 {
-		return members[0], true
+		if hasExample && slices.Contains(members, example) {
+			add(decimal(example))
+		}
+		for _, f := range members {
+			add(decimal(f))
+		}
+		if len(out) == 0 && n > 0 {
+			return members[:1] // the constraints contradict each other
+		}
+		return out
 	}
-	val := def
-	if s.Minimum != nil && val < *s.Minimum {
-		val = *s.Minimum
+
+	if hasExample && !math.IsInf(example, 0) && !math.IsNaN(example) {
+		add(decimal(example))
 	}
-	if s.ExclusiveMinimum != nil && val <= *s.ExclusiveMinimum {
-		val = *s.ExclusiveMinimum + 1
+	step := new(big.Rat)
+	if factor, ok := ir.FiniteFloat(s.MultipleOf); ok && factor > 0 {
+		step = decimal(factor)
 	}
-	if s.Maximum != nil && val > *s.Maximum {
-		val = *s.Maximum
+	for _, v := range floatCandidates(s, def, n) {
+		for _, multiple := range nearMultiples(v, step) {
+			add(multiple)
+		}
 	}
-	if s.ExclusiveMaximum != nil && val >= *s.ExclusiveMaximum {
-		val = *s.ExclusiveMaximum - 1
+	if len(out) > 0 {
+		// Further away, one step at a time.
+		if step.Sign() == 0 {
+			step.SetInt64(1)
+		}
+		first := decimal(out[0])
+		for range n {
+			first = new(big.Rat).Add(first, step)
+			add(first)
+		}
 	}
-	if s.Minimum != nil && val < *s.Minimum {
-		return 0, false
-	}
-	if s.Maximum != nil && val > *s.Maximum {
-		return 0, false
-	}
-	return val, true
+	return out
 }
 
-// boolConstraintExample returns a bool placeholder satisfying the schema's
-// constraints: const, then the first bool enum member (boolvalidator.Equals
-// pins single-member bool enums), otherwise the default.
-func boolConstraintExample(s ir.SchemaIR, def bool) bool {
+// floatCandidates returns numbers to choose examples from: def, the bounds, the
+// numbers next to them and numbers between them.
+func floatCandidates(s ir.SchemaIR, def float64, n int) []*big.Rat {
+	one := big.NewRat(1, 1)
+	candidates := []*big.Rat{decimal(def)}
+	lower, hasLower := bound(1, s.Minimum, s.ExclusiveMinimum)
+	upper, hasUpper := bound(-1, s.Maximum, s.ExclusiveMaximum)
+	if hasLower {
+		candidates = append(candidates, lower, new(big.Rat).Add(lower, one))
+	}
+	if hasUpper {
+		candidates = append(candidates, upper, new(big.Rat).Sub(upper, one))
+	}
+	if hasLower && hasUpper {
+		// Split what is between the bounds evenly.
+		width := new(big.Rat).Sub(upper, lower)
+		for parts := 2; parts <= n+1; parts++ {
+			for i := 1; i < parts; i++ {
+				part := new(big.Rat).Mul(width, big.NewRat(int64(i), int64(parts)))
+				candidates = append(candidates, part.Add(part, lower))
+			}
+		}
+	}
+	return candidates
+}
+
+// nearMultiples returns the multiples of step next to v, starting with v itself
+// if it is one and then upwards. If step is 0, every number is a multiple.
+func nearMultiples(v, step *big.Rat) []*big.Rat {
+	if step.Sign() == 0 {
+		return []*big.Rat{v}
+	}
+	quotient := new(big.Rat).Quo(v, step)
+	floor := new(big.Int).Div(quotient.Num(), quotient.Denom()) // rounds down, as the divisor is positive
+	offsets := []int64{1, 0, -1}
+	if quotient.IsInt() {
+		offsets = []int64{0, 1, -1}
+	}
+	multiples := make([]*big.Rat, len(offsets))
+	for i, offset := range offsets {
+		k := new(big.Int).Add(floor, big.NewInt(offset))
+		multiples[i] = new(big.Rat).Mul(new(big.Rat).SetInt(k), step)
+	}
+	return multiples
+}
+
+// bound returns the tightest of the limits, which are lower ones if sign is 1,
+// and upper ones if it is -1.
+func bound(sign int, limits ...*json.Number) (*big.Rat, bool) {
+	var tightest *big.Rat
+	for _, limit := range limits {
+		if f, ok := ir.FiniteFloat(limit); ok {
+			if v := decimal(f); tightest == nil || v.Cmp(tightest) == sign {
+				tightest = v
+			}
+		}
+	}
+	return tightest, tightest != nil
+}
+
+// decimal returns the shortest decimal number that f is the nearest float64 of.
+func decimal(f float64) *big.Rat {
+	r, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
+	if !ok {
+		return new(big.Rat)
+	}
+	return r
+}
+
+// floatAllowed reports whether the validators of s accept f.
+func floatAllowed(s ir.SchemaIR, f float64) bool {
+	for _, limit := range []struct {
+		n       *json.Number
+		sign    int // of f minus the limit
+		orEqual bool
+	}{{s.Minimum, 1, true}, {s.ExclusiveMinimum, 1, false}, {s.Maximum, -1, true}, {s.ExclusiveMaximum, -1, false}} {
+		if n, ok := ir.FiniteFloat(limit.n); ok {
+			if c := cmp.Compare(f, n); c != limit.sign && (c != 0 || !limit.orEqual) {
+				return false
+			}
+		}
+	}
+	if factor, ok := ir.FiniteFloat(s.MultipleOf); ok && factor > 0 && !new(big.Rat).Quo(decimal(f), decimal(factor)).IsInt() {
+		return false
+	}
+	if s.Not == nil {
+		return true
+	}
+	return !slices.ContainsFunc(append(slices.Clone(s.Not.EnumValues), constValues(*s.Not)...), func(v any) bool {
+		forbidden, ok := ir.FloatValue(v)
+		return ok && forbidden == f
+	})
+}
+
+// boolExamples returns up to n different values that const, enum and not leave.
+func boolExamples(s ir.SchemaIR, n int) []bool {
+	allowed := boolEnumMembers(s)
 	if s.Const != nil {
 		if b, ok := (*s.Const).(bool); ok {
-			return b
+			allowed = []bool{b}
 		}
 	}
-	if members := boolEnumMembers(s); len(members) > 0 {
-		return members[0]
+	if len(allowed) == 0 {
+		allowed = []bool{true, false}
 	}
-	return def
+	if example, ok := s.Example.(bool); ok && slices.Contains(allowed, example) {
+		allowed = append([]bool{example}, allowed...)
+	}
+	var out []bool
+	for _, b := range allowed {
+		forbidden := s.Not != nil && slices.Contains(append(slices.Clone(s.Not.EnumValues), constValues(*s.Not)...), any(b))
+		if len(out) < n && !forbidden && !slices.Contains(out, b) {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // acceptanceParamPair returns the raw (unquoted) create and updated values for
@@ -205,118 +493,65 @@ func acceptanceParamPair(s ir.SchemaIR) (create, updated string, ok bool) {
 	return "", "", false
 }
 
-// stringParamPair varies a string attribute between two constraint-valid
-// values: the first two string enum members when an enum constrains it, or the
-// create placeholder plus "updated" (length-adjusted, pattern-checked)
-// otherwise. A pattern that admits no distinct second candidate rejects the
-// attribute rather than emitting an update step that fails at plan time.
+// stringParamPair varies a string attribute between the create placeholder and
+// "updated", or between the first two examples when the validators reject that.
 func stringParamPair(s ir.SchemaIR) (string, string, bool) {
-	if s.Const != nil {
+	values := stringExamples(s, "example", 2)
+	if len(values) == 0 {
 		return "", "", false
 	}
-	if members := stringEnumMembers(s); len(members) > 0 {
-		if len(members) < 2 {
-			return "", "", false
-		}
-		return members[0], members[1], true
-	}
-	create := stringConstraintExample(s, "example")
-	updated := adjustStringLength("updated", s.MinLength, s.MaxLength)
-	if s.Pattern != "" {
-		if !patternMatches(s.Pattern, create) {
-			alt := patternExampleCandidate(s, "")
-			if alt == "" {
-				return "", "", false
-			}
-			create = alt
-		}
-		if !patternMatches(s.Pattern, updated) || updated == create {
-			alt := patternExampleCandidate(s, create)
-			if alt == "" {
-				return "", "", false
-			}
-			updated = alt
+	if len(allowedStrings(s)) == 0 {
+		updated := adjustStringLength("updated", s.MinLength, s.MaxLength)
+		if updated != values[0] && stringAllowed(s, updated) {
+			return values[0], updated, true
 		}
 	}
-	if updated == create {
+	if len(values) < 2 {
 		return "", "", false
 	}
-	return create, updated, true
+	return values[0], values[1], true
 }
 
-// intParamPair varies an integer attribute between two in-range values. The
-// create value keeps the historical "1" default when the bounds allow it; the
-// updated value is the adjacent integer inside the range. Enum-constrained
-// attributes use the first two integral members. A multipleOf divisor is not
-// snapped for two distinct values — the degenerate-spec risk is not worth it,
-// so such an attribute simply stops being the mutation target.
+// allowedStrings returns the strings that const and enum leave, if any.
+func allowedStrings(s ir.SchemaIR) []string {
+	if s.Const != nil {
+		if v, ok := (*s.Const).(string); ok {
+			return []string{v}
+		}
+	}
+	return stringEnumMembers(s)
+}
+
+// intParamPair varies an integer attribute between the first two examples,
+// preferably 1 and 2.
 func intParamPair(s ir.SchemaIR) (string, string, bool) {
-	if s.Const != nil {
+	values := intExamples(s, 1, 2)
+	if len(values) < 2 {
 		return "", "", false
 	}
-	if members := integralEnumMembers(s); len(members) > 0 {
-		if len(members) < 2 {
-			return "", "", false
-		}
-		return strconv.FormatInt(members[0], 10), strconv.FormatInt(members[1], 10), true
-	}
-	if s.MultipleOf != nil {
-		return "", "", false
-	}
-	lo, hi, hasLo, hasHi := intBounds(s)
-	create := int64(1)
-	if hasLo && create < lo {
-		create = lo
-	}
-	if hasHi && create > hi {
-		create = hi
-	}
-	updated := create + 1
-	if hasHi && updated > hi {
-		updated = create - 1
-	}
-	if updated == create || (hasLo && updated < lo) {
-		return "", "", false
-	}
-	return strconv.FormatInt(create, 10), strconv.FormatInt(updated, 10), true
+	return strconv.FormatInt(values[0], 10), strconv.FormatInt(values[1], 10), true
 }
 
-// floatParamPair varies a float attribute between "1.0" and "2.0" clamped into
-// the bound window. A window that collapses both to the same value (e.g.
-// [0, 1]) reports ok=false rather than emitting an update step that does not
-// change anything.
+// floatParamPair varies a float attribute between the example and 2.0, or the
+// second example when the validators reject that.
 func floatParamPair(s ir.SchemaIR) (string, string, bool) {
-	if s.Const != nil {
+	values := floatExamples(s, 1, 2)
+	if len(values) < 2 {
 		return "", "", false
 	}
-	if members := floatEnumMembers(s); len(members) > 0 {
-		if len(members) < 2 {
-			return "", "", false
-		}
-		return formatFloatLiteral(members[0]), formatFloatLiteral(members[1]), true
+	if s.Const == nil && len(floatEnumMembers(s)) == 0 && values[0] != 2 && floatAllowed(s, 2) {
+		values[1] = 2
 	}
-	create, okCreate := floatConstraintExample(s, 1.0)
-	updated, okUpdated := floatConstraintExample(s, 2.0)
-	if !okCreate || !okUpdated || create == updated {
-		return "", "", false
-	}
-	return formatFloatLiteral(create), formatFloatLiteral(updated), true
+	return formatFloatLiteral(values[0]), formatFloatLiteral(values[1]), true
 }
 
-// boolParamPair varies a bool attribute between true and false. A single-member
-// bool enum is pinned by boolvalidator.Equals and cannot vary; a two-member
-// enum emits no validator and admits both values.
+// boolParamPair varies a bool attribute between the values that are left.
 func boolParamPair(s ir.SchemaIR) (string, string, bool) {
-	if s.Const != nil {
+	values := boolExamples(s, 2)
+	if len(values) < 2 {
 		return "", "", false
 	}
-	if members := boolEnumMembers(s); len(members) > 0 {
-		if len(members) < 2 {
-			return "", "", false
-		}
-		return strconv.FormatBool(members[0]), strconv.FormatBool(members[1]), true
-	}
-	return "true", "false", true
+	return strconv.FormatBool(values[0]), strconv.FormatBool(values[1]), true
 }
 
 // patternCandidates are the deterministic strings tried (in order) when a
@@ -338,26 +573,6 @@ var patternCandidates = []string{
 	"abc-1", "ABC-1", "a1", "A1", "0", "1", "123", "1234",
 	"*", "123456", "12345678901234", "a1b2c3", "a1b2c3d4", "a1b2c3d4e",
 	"a1b2c3d4e5f6a7b8c9d0e1f2", "123.45", "123.45.0xabcd",
-}
-
-// patternExampleCandidate returns the first pattern candidate that matches the
-// schema's pattern and length constraints, or "" when none does. exclude (the
-// value already used for the create step) is skipped so update steps can find a
-// distinct value.
-func patternExampleCandidate(s ir.SchemaIR, exclude string) string {
-	for _, cand := range patternCandidates {
-		if cand == exclude {
-			continue
-		}
-		if !patternMatches(s.Pattern, cand) {
-			continue
-		}
-		if !stringLengthSatisfied(cand, s.MinLength, s.MaxLength) {
-			continue
-		}
-		return cand
-	}
-	return ""
 }
 
 // patternMatches reports whether v satisfies the ECMA regex pattern, treating
@@ -406,30 +621,6 @@ func stringLengthSatisfied(v string, minLen, maxLen *int) bool {
 	return true
 }
 
-// intBounds resolves the schema's numeric constraints into the closed integral
-// range [lo, hi] an int64 attribute may take. Inclusive bounds round inward;
-// exclusive bounds (JSON Schema 2020-12 strict > / <) exclude the endpoint.
-// When both an inclusive and an exclusive bound of the same side are declared
-// (a degenerate spec), the inclusive one wins, mirroring the standard
-// validator emitter which reads only the inclusive fields.
-func intBounds(s ir.SchemaIR) (lo, hi int64, hasLo, hasHi bool) {
-	if s.Minimum != nil {
-		lo = int64(math.Ceil(*s.Minimum))
-		hasLo = true
-	} else if s.ExclusiveMinimum != nil {
-		lo = int64(math.Floor(*s.ExclusiveMinimum)) + 1
-		hasLo = true
-	}
-	if s.Maximum != nil {
-		hi = int64(math.Floor(*s.Maximum))
-		hasHi = true
-	} else if s.ExclusiveMaximum != nil {
-		hi = int64(math.Ceil(*s.ExclusiveMaximum)) - 1
-		hasHi = true
-	}
-	return lo, hi, hasLo, hasHi
-}
-
 // snapUpToMultiple returns the smallest multiple of m that is greater than or
 // equal to v, for a positive divisor m, matching how an
 // Int64MultipleOfValidator rejects any non-multiple regardless of sign. Go's
@@ -457,36 +648,6 @@ func formatFloatLiteral(v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
-// jsonNumber coerces a constraint value to float64. The parsers decode JSON/
-// YAML numbers as float64, but a constraint set programmatically (tests,
-// generator.yaml overrides) may carry any Go integer type, so those are
-// accepted too; anything else reports false.
-func jsonNumber(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
-	case float32:
-		return float64(n), true
-	case int:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	}
-	return 0, false
-}
-
-// integralValue coerces a constraint value to an int64, reporting false for
-// non-numeric values, non-whole numbers, and values outside the int64 range
-// (int64validator.OneOf skips those members too, so the placeholder never
-// picks a value the validator cannot represent).
-func integralValue(v any) (int64, bool) {
-	f, ok := jsonNumber(v)
-	if !ok || f != math.Trunc(f) || math.Abs(f) >= 9.2e18 {
-		return 0, false
-	}
-	return int64(f), true
-}
-
 // stringEnumMembers returns the schema's enum members that are strings, in
 // spec order — the exact member set stringvalidator.OneOf validates against.
 func stringEnumMembers(s ir.SchemaIR) []string {
@@ -504,7 +665,7 @@ func stringEnumMembers(s ir.SchemaIR) []string {
 func integralEnumMembers(s ir.SchemaIR) []int64 {
 	out := make([]int64, 0, len(s.EnumValues))
 	for _, v := range s.EnumValues {
-		if n, ok := integralValue(v); ok {
+		if n, ok := ir.IntegralValue(v); ok {
 			out = append(out, n)
 		}
 	}
@@ -516,7 +677,7 @@ func integralEnumMembers(s ir.SchemaIR) []int64 {
 func floatEnumMembers(s ir.SchemaIR) []float64 {
 	out := make([]float64, 0, len(s.EnumValues))
 	for _, v := range s.EnumValues {
-		if f, ok := jsonNumber(v); ok {
+		if f, ok := ir.FloatValue(v); ok {
 			out = append(out, f)
 		}
 	}

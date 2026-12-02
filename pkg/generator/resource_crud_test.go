@@ -2,8 +2,6 @@ package generator
 
 import (
 	"bytes"
-	"go/format"
-	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +14,7 @@ import (
 
 // mappingDepthResourceIR returns a wired resource whose Read operation carries
 // a declared success code, per-code error mappings, a query parameter, and a
-// header parameter — exercising the §2 request/response mapping depth wiring.
+// header parameter — exercising the request/response mapping depth wiring.
 // The query and header parameters map to same-normalized schema attributes
 // (limit → limit, X-Trace-Id → x_trace_id) so the wired body can supply them.
 func mappingDepthResourceIR() ir.ResourceIR {
@@ -128,18 +126,18 @@ func TestPlanOperation_RequiredQueryParamDisablesWiring(t *testing.T) {
 	}
 }
 
-// TestPlanResourceWiring_QueryParamsNoPathNoStrings asserts the M-13 fix:
+// TestPlanResourceWiring_QueryParamsNoPathNoStrings asserts the fix:
 // query/header/cookie parameters render through url.Values / http.Header /
 // strconv — never strings.ReplaceAll, which only path substitution uses. A
 // wired resource whose operations carry parameters but no path placeholders
 // must not set needsStrings (or the generated provider imports strings unused
 // and fails to compile). The resource uses a non-string identifier so the only
 // potential strings usage would come from the query params: a string ID alone
-// sets needsStrings via the M-8 Location-header fallback (strings.TrimRight /
+// sets needsStrings via the Location-header fallback (strings.TrimRight /
 // strings.LastIndex), which is orthogonal to this assertion.
 func TestPlanResourceWiring_QueryParamsNoPathNoStrings(t *testing.T) {
 	r := sampleResourceIR()
-	// Override the string id with an int id so the M-8 Location fallback does
+	// Override the string id with an int id so the Location fallback does
 	// not contribute a strings dependency.
 	for i := range r.Schema.Attributes {
 		if r.Schema.Attributes[i].Name == "id" {
@@ -170,7 +168,7 @@ func TestPlanResourceWiring_QueryParamsNoPathNoStrings(t *testing.T) {
 }
 
 // cookieParamResourceIR returns a wired resource whose Read operation carries a
-// cookie parameter mapped to a same-named schema attribute, exercising the §2
+// cookie parameter mapped to a same-named schema attribute, exercising the
 // cookie wiring (Cookie header via httpReq.AddCookie).
 func cookieParamResourceIR() ir.ResourceIR {
 	r := sampleResourceIR()
@@ -190,7 +188,7 @@ func cookieParamResourceIR() ir.ResourceIR {
 
 // TestWiredBody_CookieParam_Render asserts the wired Read body sends a cookie
 // parameter via httpReq.AddCookie, serializing it onto the Cookie header from
-// state (REMAINING_GAPS §2).
+// state.
 func TestWiredBody_CookieParam_Render(t *testing.T) {
 	r := cookieParamResourceIR()
 
@@ -231,8 +229,8 @@ func gatedQueryParamResourceIR() ir.ResourceIR {
 }
 
 // TestWiredBody_OptionalQueryParamsAreGated asserts that an optional query
-// parameter is emitted inside an "if !state.<field>.IsNull() { ... }" guard so
-// an unset optional parameter is omitted from the request, while a required
+// parameter is only sent when its field is neither null nor unknown, so an
+// unset optional parameter is omitted from the request, while a required
 // query parameter is emitted unguarded (it is always set at apply time).
 func TestWiredBody_OptionalQueryParamsAreGated(t *testing.T) {
 	r := gatedQueryParamResourceIR()
@@ -244,9 +242,9 @@ func TestWiredBody_OptionalQueryParamsAreGated(t *testing.T) {
 	}
 	got := buf.String()
 
-	// Optional parameter is guarded against a null model field.
-	if !strings.Contains(got, "if !state.Filter.IsNull() {") {
-		t.Errorf("optional query param should be gated on !state.Filter.IsNull(), missing in body:\n%s", got)
+	// Optional parameter is guarded against a model field without a value.
+	if !strings.Contains(got, "if !state.Filter.IsNull() && !state.Filter.IsUnknown() {") {
+		t.Errorf("optional query param should be gated on its field having a value, missing in body:\n%s", got)
 	}
 	if !strings.Contains(got, `query.Set("filter", state.Filter.ValueString())`) {
 		t.Errorf("optional query param emission missing in body:\n%s", got)
@@ -280,7 +278,7 @@ func TestPlanOperation_RequiredCookieParamDisablesWiring(t *testing.T) {
 // TestPlanOperation_FormDataParamsDisableWiring verifies that an operation
 // carrying formData parameters is not wired: the generated request body only
 // encodes JSON, so a form-encoded operation stays honestly scaffolded rather
-// than emitting a body with the wrong encoding (REMAINING_GAPS §2).
+// than emitting a body with the wrong encoding.
 func TestPlanOperation_FormDataParamsDisableWiring(t *testing.T) {
 	r := sampleResourceIR()
 	r.CRUDMapping.Read = ir.OperationMappingIR{
@@ -295,7 +293,7 @@ func TestPlanOperation_FormDataParamsDisableWiring(t *testing.T) {
 	}
 }
 
-// TestPlanOperation_CompositeIDNoIDFallback locks in the §3/#12 fix: a composite
+// TestPlanOperation_CompositeIDNoIDFallback checks that a composite
 // (multi-placeholder) path must resolve each placeholder to a same-named schema
 // attribute. The resource-id fallback is suppressed for composite paths, so a
 // resource whose response exposes only an "id" attribute (and not the distinct
@@ -364,7 +362,7 @@ func TestPlanOperation_StaticSegmentPlusIDFallback(t *testing.T) {
 // TestWiredCreateBody_LocationIDFallback asserts the wired Create body falls
 // back to the Location header when the response body leaves the string
 // identifier unset, and surfaces a clear error when neither is present. The
-// fallback extracts the trailing path segment from the Location value (M-8):
+// fallback extracts the trailing path segment from the Location value:
 // per RFC 7231 the header is an absolute URL or absolute path, not a bare ID.
 func TestWiredCreateBody_LocationIDFallback(t *testing.T) {
 	r := sampleResourceIR() // id is a string Computed attribute
@@ -377,15 +375,10 @@ func TestWiredCreateBody_LocationIDFallback(t *testing.T) {
 	got := buf.String()
 
 	for _, want := range []string{
-		`if plan.Id.IsNull() || plan.Id.IsUnknown() {`,
-		`loc := httpResp.Header.Get("Location")`,
-		`if loc != "" {`,
-		`loc = strings.TrimRight(loc, "/")`,
-		`i := strings.LastIndex(loc, "/")`,
-		`if i >= 0 {`,
-		`loc = loc[i+1:]`,
-		`plan.Id = types.StringValue(loc)`,
-		`The create response did not contain an identifier and no Location header was returned`,
+		`if missingValue(plan.Id) {`,
+		`if id := locationID(httpResp.Header.Get("Location")); id != "" {`,
+		`plan.Id = types.StringValue(id)`,
+		`The create response has neither a value nor a usable Location header for the attribute \"id\"`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated create body missing %q\n--- body ---\n%s", want, got)
@@ -393,7 +386,7 @@ func TestWiredCreateBody_LocationIDFallback(t *testing.T) {
 	}
 }
 
-// TestWiredCreateBody_LocationIDExtraction_CompilesAndRuns is the M-8
+// TestWiredCreateBody_LocationIDExtraction_CompilesAndRuns is the
 // value-semantics check: it generates a wired resource module, writes a test
 // that runs the generated createRemote against a mock HTTP server returning a
 // Location header, and asserts the plan ID is the trailing path segment — not
@@ -527,7 +520,7 @@ func TestNestedIdentityLifecycle(t *testing.T) {
 
 	c := client.New(client.WithBaseURL(srv.URL))
 	r := &DashboardResource{client: c}
-	state := &DashboardResourceModel{Workspace: types.StringValue("acme")}
+	state := &DashboardResourceModel{Workspace: types.StringValue("acme"), Uid: types.StringUnknown()}
 	createResp := &resource.CreateResponse{}
 	r.createRemote(context.Background(), state, createResp)
 	if createResp.Diagnostics.HasError() {
@@ -581,7 +574,7 @@ func TestNestedIdentityLifecycle(t *testing.T) {
 
 // TestResolvePathSubstitution_UIDShapedPlaceholder asserts a UID-shaped path
 // placeholder ({folder_uid}) is filled with the resource's uid attribute, not
-// the numeric id fallback (G19).
+// the numeric id fallback.
 func TestResolvePathSubstitution_UIDShapedPlaceholder(t *testing.T) {
 	r := ir.ResourceIR{
 		Name: "folder",
@@ -669,19 +662,27 @@ func TestResolvePathSubstitution_StaticVersionSegment(t *testing.T) {
 	}
 }
 
-// TestWiredUpdateBody_PreservesStateIntoPlan verifies G20: a wired Update body
-// calls preserveStateIntoPlan(&plan, &state) so computed state values (e.g. an
-// optimistic-concurrency version) are carried into the request body.
-func TestWiredUpdateBody_PreservesStateIntoPlan(t *testing.T) {
+// TestWiredUpdateBody_SendsStateForUnknown verifies that a wired Update builds
+// its request from a copy of the plan in which the state fills what is unknown
+// (e.g. an optimistic-concurrency version), so that the plan still says what
+// the response decides.
+func TestWiredUpdateBody_SendsStateForUnknown(t *testing.T) {
 	r := sampleResourceIR()
+	r.CRUDMapping.Update.BodySchema = &ir.SchemaIR{}
 	file := ResourceFile(r, testClientImport)
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
 	got := buf.String()
-	if !strings.Contains(got, "preserveStateIntoPlan(&plan, &state)") {
-		t.Errorf("wired Update body must call preserveStateIntoPlan(&plan, &state)\n--- body ---\n%s", got)
+	for _, want := range []string{
+		"input := *plan\n\tif err := fillModel(&input, state); err != nil {",
+		"body, err := modelToJSONMap(&input)",
+		"settleModel(plan, state, data)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("wired Update body missing %q\n--- body ---\n%s", want, got)
+		}
 	}
 }
 
@@ -702,15 +703,8 @@ func TestWiredCreateBody_ResponseInnerPath(t *testing.T) {
 	}
 	got := buf.String()
 
-	for _, want := range []string{
-		`inner, ok := data["ship"]`,
-		`im, ok := inner.(map[string]any)`,
-		`data = im`,
-		`applyJSONToModel(&plan, data)`,
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated create body missing %q\n--- body ---\n%s", want, got)
-		}
+	if want := `selectObject(unwrapBody(value, "data", "ship"), false, "")`; !strings.Contains(got, want) {
+		t.Errorf("generated create body missing %q\n--- body ---\n%s", want, got)
 	}
 }
 
@@ -728,38 +722,8 @@ func TestWiredCreateBody_NoInnerPathByDefault(t *testing.T) {
 	}
 	got := buf.String()
 
-	if strings.Contains(got, `inner, ok := data[`) {
-		t.Errorf("create body must not emit inner navigation when ResponseInnerPath is empty\n--- body ---\n%s", got)
-	}
-}
-
-// TestWiredCreateBody_ArrayEnvelopeUnwrap asserts the wired Create body unwraps
-// a "get one" list wrapper — an envelope whose value is a single-element array
-// (e.g. Gigamon {"Policies": [{...}]}) — down to the first element before
-// applying the body to the model. The transformer unwraps a single-array
-// response wrapper to the item schema for managed resources
-// (ManagedResourceSchema), so the decoder must apply the same shape or the
-// model fields resolve against the array instead of the item and the
-// identifier lookup fails (issue #35).
-func TestWiredCreateBody_ArrayEnvelopeUnwrap(t *testing.T) {
-	r := sampleResourceIR()
-	r.CRUDMapping.Create.ResponseEnvelope = "Policies"
-
-	file := ResourceFile(r, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	for _, want := range []string{
-		`if v, ok := data["Policies"]; ok {`,
-		`else if arr, ok := v.([]any); ok && len(arr) > 0 {`,
-		`m, ok := arr[0].(map[string]any)`,
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated create body missing %q\n--- body ---\n%s", want, got)
-		}
+	if !strings.Contains(got, `unwrapBody(value, "data")`) {
+		t.Errorf("create body must only unwrap the envelope when ResponseInnerPath is empty\n--- body ---\n%s", got)
 	}
 }
 
@@ -848,7 +812,7 @@ func TestWiredReadBody_IdentitySetOnRemovedPath(t *testing.T) {
 	}
 	got := buf.String()
 
-	readRemote := strings.Index(got, "if r.readRemote(")
+	readRemote := strings.Index(got, "removed := r.readRemote(")
 	identitySet := strings.Index(got, `resp.Identity.SetAttribute(ctx, path.Root("ship_symbol"), state.Symbol)`)
 	remove := strings.Index(got, "resp.State.RemoveResource(ctx)")
 	if readRemote < 0 || identitySet < 0 || remove < 0 {
@@ -1180,7 +1144,7 @@ func TestWiredCreateBody_PutAsCreateComposite(t *testing.T) {
 }
 
 // timeoutsResourceIR returns a fully wired resource with per-operation timeouts
-// configured, exercising the M-14 timeouts block, model field, and CRUD wiring.
+// configured, exercising the timeouts block, model field, and CRUD wiring.
 func timeoutsResourceIR() ir.ResourceIR {
 	r := sampleResourceIR()
 	create := 20 * time.Minute
@@ -1199,7 +1163,7 @@ func timeoutsResourceIR() ir.ResourceIR {
 // TestResourceTimeouts_Render asserts the generated resource file carries the
 // timeouts schema block of Int64 seconds attributes, the generated timeouts
 // model struct, the time import, and per-operation context timeout wiring in
-// each wired CRUD method (M-14).
+// each wired CRUD method.
 func TestResourceTimeouts_Render(t *testing.T) {
 	r := timeoutsResourceIR()
 
@@ -1259,7 +1223,7 @@ func TestResourceTimeouts_Render(t *testing.T) {
 
 // TestResourceNoTimeouts_OmitsBlock asserts a resource without configured
 // timeouts emits no timeouts block, model field, or wiring, so the common case
-// is unchanged (M-14).
+// is unchanged.
 func TestResourceNoTimeouts_OmitsBlock(t *testing.T) {
 	r := sampleResourceIR()
 
@@ -1338,32 +1302,10 @@ func TestResourceTimeoutWiringNeedsTime(t *testing.T) {
 	}
 }
 
-// TestGoDurationAST asserts goDurationAST renders the same expressions as
-// goDurationExpr, so the resource and client files cannot drift (M-14).
-func TestGoDurationAST(t *testing.T) {
-	for _, d := range []time.Duration{
-		0,
-		30 * time.Second,
-		10 * time.Minute,
-		2 * time.Hour,
-		1500 * time.Millisecond,
-		time.Duration(123456789),
-	} {
-		expr := goDurationAST(d)
-		var buf bytes.Buffer
-		if err := format.Node(&buf, token.NewFileSet(), expr); err != nil {
-			t.Fatalf("format.Node(%v) error = %v", d, err)
-		}
-		if got, want := buf.String(), goDurationExpr(d); got != want {
-			t.Errorf("goDurationAST(%v) = %q, want %q", d, got, want)
-		}
-	}
-}
-
 // TestResourceTimeouts_Compiles generates a full provider module with a
 // timeouts-configured resource and compiles it, proving the emitted timeouts
 // block, model struct, and CRUD wiring are valid against the pinned
-// terraform-plugin-framework API (M-14).
+// terraform-plugin-framework API.
 func TestResourceTimeouts_Compiles(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping network-bound compile test in -short mode")
@@ -1411,9 +1353,9 @@ func collectionReadResourceIR() ir.ResourceIR {
 // TestWiredReadBody_CollectionReadSelectsByID asserts a collection read (a
 // placeholder-free GET whose envelope response is an array of every instance)
 // selects the element whose identifier matches the state's identifier
-// attribute, and reports the resource removed (removed = true) when no
-// element matches — instead of blindly applying the first element (G39). A
-// null identifier falls back to the first element with a warning.
+// attribute, and reports the resource removed when no element matches —
+// instead of blindly applying the first element. Without an identifier
+// the request is not sent.
 func TestWiredReadBody_CollectionReadSelectsByID(t *testing.T) {
 	r := collectionReadResourceIR()
 
@@ -1425,43 +1367,13 @@ func TestWiredReadBody_CollectionReadSelectsByID(t *testing.T) {
 	got := buf.String()
 
 	for _, want := range []string{
-		`if v, ok := data["diameterWhitelists"]; ok {`,
-		`arr, ok := v.([]any)`,
-		`state.Id.IsNull()`,
-		`want := fmt.Sprint(state.Id.ValueString())`,
-		`for _, item := range arr {`,
-		`if idVal, ok := m["id"]; ok && fmt.Sprint(idVal) == want {`,
-		`match = m`,
-		`if match == nil {`,
-		`removed = true`,
-		`m, ok := arr[0].(map[string]any)`,
+		`if missingValue(state.Id) {`,
+		`selectObject(unwrapBody(value, "diameterWhitelists"), true, state.Id.ValueString(), "id")`,
+		"if !found {\n\t\tremoved = true\n\t\treturn\n\t}",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("collection read body missing %q\n--- body ---\n%s", want, got)
 		}
-	}
-}
-
-// TestWiredReadBody_InstanceReadKeepsFirstElementUnwrap asserts an instance
-// read (a placeholder path) keeps the get-one array unwrap: the first element
-// IS the instance there, so identifier selection must not be emitted.
-func TestWiredReadBody_InstanceReadKeepsFirstElementUnwrap(t *testing.T) {
-	r := collectionReadResourceIR()
-	r.CRUDMapping.Read.PathTemplate = "/pets/{id}"
-	r.CRUDMapping.Read.ResponseIsCollection = false
-
-	file := ResourceFile(r, testClientImport)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	if !strings.Contains(got, `m, ok := arr[0].(map[string]any)`) {
-		t.Errorf("instance read must keep the first-element unwrap\n--- body ---\n%s", got)
-	}
-	if strings.Contains(got, "removed = true") && strings.Contains(got, "want :=") {
-		t.Errorf("instance read must not emit identifier selection\n--- body ---\n%s", got)
 	}
 }
 
@@ -1525,7 +1437,7 @@ func nestedCollectionReadResourceIR() ir.ResourceIR {
 // read_collection_path) unwraps the envelope, navigates the path, collects the
 // array(s) the wildcard names, and selects the element whose identifier
 // matches the state's identifier attribute — reporting the resource removed
-// when no element matches (G39).
+// when no element matches.
 func TestWiredReadBody_NestedCollectionReadSelectsByID(t *testing.T) {
 	r := nestedCollectionReadResourceIR()
 
@@ -1537,20 +1449,10 @@ func TestWiredReadBody_NestedCollectionReadSelectsByID(t *testing.T) {
 	got := buf.String()
 
 	for _, want := range []string{
-		`if v, ok := data["portFilter"]; ok {`,
-		`m, ok := v.(map[string]any)`,
-		`if v, ok := data["rules"]; ok {`,
-		`for _, val := range data {`,
-		`a, ok := val.([]any)`,
-		`arr = append(arr, a...)`,
-		`state.RuleId.IsNull()`,
-		`want := fmt.Sprint(state.RuleId.ValueString())`,
-		`for _, item := range arr {`,
-		`if idVal, ok := m["ruleId"]; ok && fmt.Sprint(idVal) == want {`,
-		`match = m`,
-		`if match == nil {`,
-		`removed = true`,
-		`m, ok := arr[0].(map[string]any)`,
+		`if missingValue(state.RuleId) {`,
+		`value, err = listAt(unwrapBody(value, "portFilter"), "rules", "*")`,
+		`selectObject(value, true, state.RuleId.ValueString(), "ruleId")`,
+		"if !found {\n\t\tremoved = true\n\t\treturn\n\t}",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("nested collection read body missing %q\n--- body ---\n%s", want, got)
@@ -1643,7 +1545,7 @@ func TestWiredCreateBody_ChildResourcePathParams(t *testing.T) {
 		`reqPath := "/portFilters/{portId}/rules/{ruleType}"`,
 		`url.PathEscape(plan.PortId.ValueString())`,   // {portId} from port_id, not the id fallback
 		`url.PathEscape(plan.RuleType.ValueString())`, // {ruleType} from rule_type, not a static enum value
-		`url.PathEscape(plan.RuleId.ValueString())`,   // update {ruleId} from rule_id
+		`url.PathEscape(state.RuleId.ValueString())`,  // update {ruleId} from rule_id
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("child create body missing %q\n--- body ---\n%s", want, got)

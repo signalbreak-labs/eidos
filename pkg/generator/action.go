@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"path"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/generator/astgen"
@@ -19,7 +18,7 @@ import (
 // clientImport is the import path of the generated internal/client package,
 // used when the Invoke body is wired to the API client.
 func ActionFile(a ir.ActionIR, clientImport string) File {
-	relPath := path.Join("internal", "provider", fmt.Sprintf("action_%s.go", naming.SnakeCase(a.Name)))
+	relPath := constructGoPath(kindActionFile, a.Name, "")
 	file, err := renderEntitySafely(func() (*ast.File, error) {
 		return generateActionFile(a, clientImport), nil
 	})
@@ -213,7 +212,7 @@ func generateActionFile(a ir.ActionIR, clientImport string) *ast.File {
 				astgen.Field("resp", astgen.StarExpr(astgen.QualExpr("action", "ModifyPlanResponse")), ""),
 			),
 			astgen.Results(),
-			astgen.Block(wiredActionPreflightBody(*wiring.modifyPlan, modelName, summary)...),
+			astgen.Block(wiredActionPreflightBody(wiring.modifyPlan, modelName, summary)...),
 		))
 	}
 
@@ -237,7 +236,7 @@ func generateActionFile(a ir.ActionIR, clientImport string) *ast.File {
 				astgen.Field("resp", astgen.StarExpr(astgen.QualExpr("action", "ValidateConfigResponse")), ""),
 			),
 			astgen.Results(),
-			astgen.Block(wiredActionPreflightBody(*wiring.validateConfig, modelName, summary)...),
+			astgen.Block(wiredActionPreflightBody(wiring.validateConfig, modelName, summary)...),
 		))
 	}
 
@@ -252,55 +251,25 @@ func generateActionFile(a ir.ActionIR, clientImport string) *ast.File {
 	f.AddImport("github.com/hashicorp/terraform-plugin-framework/action", "action")
 	f.AddImport("github.com/hashicorp/terraform-plugin-framework/action/schema", "schema")
 	if wiring.wired {
-		// Wired Invoke bodies build and send HTTP requests through the generated
-		// client and surface errors via Diagnostics. A body-bearing action
-		// encodes the config model as a JSON request body (modelToJSONMap +
-		// json.Marshal + bytes.NewReader), so encoding/json and bytes are
-		// imported only when sendsBody; there is no response to decode (no io).
 		f.AddImport(clientImport, "client")
 		f.AddImports("fmt", "net/http")
-		if wiring.sendsBody {
+		if wiring.sendsBody() {
 			f.AddImports("bytes", "encoding/json")
 		}
-		if wiring.needsStrings {
-			f.AddImport("strings", "")
-		}
-		if wiring.needsStrconv {
-			f.AddImport("strconv", "")
-		}
-		if wiring.needsURL {
-			f.AddImport("net/url", "")
+		for _, request := range wiring.requests() {
+			if len(request.subs) > 0 {
+				f.AddImports("net/url", "strings")
+			}
+			if request.needsStrconv() {
+				f.AddImport("strconv", "")
+			}
 		}
 	}
-	// The model struct references types.* via modelFieldType for every config
-	// attribute field (modelFieldType always returns a types.* expression), and
-	// the schema references types.* via primitiveAttrType for a collection
-	// attribute inside a block whose element type is primitive (blocks are
-	// schema-only and not model fields). An action whose config schema has no
-	// attributes and only primitive/block-of-primitive nested attributes must
-	// not import types, or the import is unused and the generated provider
-	// does not compile (the §6 latent unused-import bug). The attribute gate
-	// is the model-field count; the block gate reuses the list resource
-	// objectSchemaReferencesTypes helper, which mirrors the exact render
-	// decision for primitiveAttrType.
 	if actionNeedsTypesImport(a) {
 		f.AddImport("github.com/hashicorp/terraform-plugin-framework/types", "types")
 	}
-	// The schema/validator package is referenced by a discriminated union's
-	// DiscriminatorValidator ([]validator.Object, D2) and by a List/Set block's
-	// size validators ([]validator.List / []validator.Set, N-24); gate the import
-	// on either condition to avoid "imported and not used".
-	if schema.ObjectSchemaHasDiscriminatedUnion(a.ConfigSchema) || objectSchemaNeedsBlockSizeValidators(a.ConfigSchema) {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework/schema/validator", "validator")
-	}
-	// List/Set blocks with MinItems/MaxItems constraints reference
-	// listvalidator.SizeAtLeast/SizeAtMost or setvalidator equivalents (N-24).
-	needsList, needsSet := blockValidatorPackageImports(a.ConfigSchema)
-	if needsList {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/listvalidator", "listvalidator")
-	}
-	if needsSet {
-		f.AddImport("github.com/hashicorp/terraform-plugin-framework-validators/setvalidator", "setvalidator")
+	for _, imp := range schema.UsedSchemaImports(schemaValues) {
+		f.AddImport(imp[0], imp[1])
 	}
 
 	return f.AST()
@@ -317,13 +286,13 @@ func actionInvokePlan(a ir.ActionIR, wiring actionWiringPlan, modelName, structN
 	}
 	return wiredActionInvokeBody(a, modelName),
 		"invokeRemote performs the invoke HTTP exchange and surfaces any error via diagnostics. Extracted from Invoke so the request/response logic is unit-testable without a tfsdk.Config.",
-		wiredActionInvokeHelperDecl(a, *wiring.invoke, modelName, structName)
+		wiredActionInvokeHelperDecl(a, wiring.invoke, modelName, structName)
 }
 
 // actionModelFields returns the model struct fields for an action's config
 // schema, mirroring the resource/data-source/ephemeral model: one field per
-// config attribute (skipAttrForModel is currently a no-op), tagged with the
-// tfsdk attribute name. Extracted so the types-import gate can decide from the
+// config attribute (skipAttrForModel is currently a no-op) and block, tagged
+// with its name. Extracted so the types-import gate can decide from the
 // same field set the model is built from.
 func actionModelFields(a ir.ActionIR) []*ast.Field {
 	modelFields := make([]*ast.Field, 0, len(a.ConfigSchema.Attributes))
@@ -337,30 +306,16 @@ func actionModelFields(a ir.ActionIR) []*ast.Field {
 			modelFieldTags(attr),
 		))
 	}
-	return modelFields
+	return append(modelFields, blockModelFields(a.ConfigSchema.Blocks)...)
 }
 
 // actionNeedsTypesImport reports whether the generated action file references
-// the terraform-plugin-framework types package. The model references types.*
-// via modelFieldType for every config attribute field (modelFieldType always
-// returns a types.* expression), so any config attribute needs types. Blocks
-// are schema-only (not model fields) and reference types only via
-// primitiveAttrType when a nested collection attribute has a primitive element
-// type; that block gate reuses the list resource objectSchemaReferencesTypes
-// helper, which mirrors the exact render decision. An action with an empty
-// config schema and only primitive block attributes must not import types, or
-// the import is unused and the generated provider does not compile (the §6
-// latent unused-import bug).
+// the terraform-plugin-framework types package. Every model field does, and so
+// can the schemas of attributes and blocks, which all have a model field. An
+// action without any must not import types, or the generated provider does not
+// compile.
 func actionNeedsTypesImport(a ir.ActionIR) bool {
-	if len(actionModelFields(a)) > 0 {
-		return true
-	}
-	for _, block := range a.ConfigSchema.Blocks {
-		if objectSchemaReferencesTypes(block.Schema) {
-			return true
-		}
-	}
-	return false
+	return len(actionModelFields(a)) > 0
 }
 
 // Sentinel errors for programmatic detection of generator panic conditions in
@@ -379,7 +334,7 @@ func actionStructName(a ir.ActionIR) string {
 	if strings.TrimSpace(a.Name) == "" {
 		panic(fmt.Errorf("%w: name is empty", ErrEmptyActionName))
 	}
-	return naming.GoTypeName(a.Name) + "Action"
+	return constructTypeStem(kindActionFile, a.Name) + "Action"
 }
 
 // actionModelName returns the generated model struct name for an IR action.
@@ -387,7 +342,7 @@ func actionModelName(a ir.ActionIR) string {
 	if strings.TrimSpace(a.Name) == "" {
 		panic(fmt.Errorf("%w: name is empty", ErrEmptyActionName))
 	}
-	return naming.GoTypeName(a.Name) + "ActionModel"
+	return constructTypeStem(kindActionFile, a.Name) + "ActionModel"
 }
 
 // actionTypeName returns the Terraform action type name. It prefers
@@ -482,8 +437,8 @@ func frameworkActionAttributeExpr(attr ir.AttributeIR) ast.Expr {
 
 	// Union types (oneOf/anyOf): a discriminated union renders via the
 	// dynamic-union strategy as a SingleNestedAttribute merging all variant
-	// fields plus the discriminator attribute, with a DiscriminatorValidator
-	// (D2); any other union falls back to DynamicAttribute because the
+	// fields plus the discriminator attribute, with a DiscriminatorValidator;
+	// any other union falls back to DynamicAttribute because the
 	// plugin-framework action schema has no first-class union attribute. When a
 	// schema has both Type and Union set, the primitive Type branch wins.
 	if s.Union != nil {
@@ -506,13 +461,13 @@ func frameworkActionAttributeExpr(attr ir.AttributeIR) ast.Expr {
 	}
 
 	// Unrepresentable shapes (e.g. a nested collection) map to a
-	// DynamicAttribute so generation succeeds instead of panicking (G2).
+	// DynamicAttribute so generation succeeds instead of panicking.
 	return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), actionAttributeValues(attr, nil)...)
 }
 
 // actionCollectionAttributeExpr maps a collection-typed attribute to its
 // framework attribute, or DynamicAttribute when the element type is
-// unrepresentable in the framework (G12).
+// unrepresentable in the framework.
 func actionCollectionAttributeExpr(attr ir.AttributeIR) ast.Expr {
 	elem := schema.DynamicUnionElement(attr.Schema.Collection.ElementType)
 	// A collection whose element is, or contains at any depth, a dynamic-typed
@@ -521,7 +476,7 @@ func actionCollectionAttributeExpr(attr ir.AttributeIR) ast.Expr {
 	// (fwtype.ContainsCollectionWithDynamic). Emit the whole collection as a
 	// DynamicAttribute instead, per the framework's own guidance. An enclosing
 	// collection's ContainsNestedDynamic check promotes any collection ancestor,
-	// so this is never reached inside a collection (G12).
+	// so this is never reached inside a collection.
 	if schema.ContainsNestedDynamic(elem) {
 		return astgen.CompositeLit(astgen.QualExpr("schema", "DynamicAttribute"), actionAttributeValues(attr, nil)...)
 	}
@@ -540,9 +495,9 @@ func actionCollectionAttributeExpr(attr ir.AttributeIR) ast.Expr {
 // actionListElementAttributeExpr maps a List/Set element to its framework
 // attribute (List*Attribute or Set*Attribute).
 func actionListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, kind string) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := actionAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("schema", kind+"Attribute"), d...)
 	}
@@ -561,9 +516,9 @@ func actionListElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR, kind 
 // actionMapElementAttributeExpr maps a Map element to its framework attribute
 // (MapAttribute or MapNestedAttribute).
 func actionMapElementAttributeExpr(attr ir.AttributeIR, elem ir.SchemaIR) ast.Expr {
-	if schema.IsPrimitiveSchema(elem) {
+	if schema.HasElementType(elem) {
 		d := actionAttributeValues(attr, []ast.Expr{
-			astgen.KeyValue("ElementType", primitiveAttrType(elem.Type)),
+			astgen.KeyValue("ElementType", schemaTypeExpr(elem)),
 		})
 		return astgen.CompositeLit(astgen.QualExpr("schema", "MapAttribute"), d...)
 	}
@@ -702,8 +657,7 @@ func nestedActionAttributesMap(s ir.ObjectSchemaIR) ast.Expr {
 // attributes map expression for action schemas.
 //
 // Blocks nested inside object-typed attributes are dropped: NestedAttributeObject
-// only supports Attributes, not Blocks (M-14). Known limitation; see CLAUDE.md
-// "Current limitations".
+// only supports Attributes, not Blocks. Specs do not lead to such blocks.
 func nestedActionAttributesMapFromSchema(s ir.SchemaIR) ast.Expr {
 	return nestedActionAttributesMap(ir.ObjectSchemaIR{Attributes: s.Attributes})
 }

@@ -1,0 +1,3 @@
+data "link-example-api_get_user" "example" {
+  user_id = "example"
+}

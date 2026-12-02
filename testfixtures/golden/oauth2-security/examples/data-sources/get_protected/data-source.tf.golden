@@ -1,0 +1,2 @@
+data "oauth2-security-api_get_protected" "example" {
+}

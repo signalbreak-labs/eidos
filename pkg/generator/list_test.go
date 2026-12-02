@@ -2,6 +2,7 @@ package generator
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,7 @@ import (
 func TestListResourceFile_Render(t *testing.T) {
 	lr := sampleListResourceIR()
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -100,7 +101,7 @@ func TestListResourceFile_NestedSchema(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -121,13 +122,13 @@ func TestListResourceFile_NestedSchema(t *testing.T) {
 	}
 }
 
-// TestListResourceFile_PrimitiveOnlyOmitsTypesImport verifies the §6 latent
-// unused-import fix for list resources: a list resource whose config schema
-// contains only primitive and object-nested attributes (no collection with a
-// primitive element type) never references the types package, because list
-// resources have no model struct and primitiveAttrType — the only types.*
-// reference — is called only for collection element types. The generated file
-// must not import types or it would not compile.
+// TestListResourceFile_PrimitiveOnlyOmitsTypesImport verifies that a list
+// resource whose config schema contains only primitive and object-nested
+// attributes (no collection with a primitive element type) never references the
+// types package, because list resources have no model struct and
+// primitiveAttrType — the only types.* reference — is called only for
+// collection element types. The generated file must not import types or it
+// would not compile.
 func TestListResourceFile_PrimitiveOnlyOmitsTypesImport(t *testing.T) {
 	lr := ir.ListResourceIR{
 		Name:     "primitive_only",
@@ -147,7 +148,7 @@ func TestListResourceFile_PrimitiveOnlyOmitsTypesImport(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -374,7 +375,7 @@ func TestListResourceStructName(t *testing.T) {
 // convention.
 func TestListResourceFile_SnakeCasePath(t *testing.T) {
 	lr := ir.ListResourceIR{Name: "my pets"}
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	want := "internal/provider/list_my_pets.go"
 	if file.Path != want {
 		t.Errorf("ListResourceFile path = %q, want %q", file.Path, want)
@@ -388,7 +389,7 @@ func TestListResourceFiles(t *testing.T) {
 		{Name: "pets"},
 		{Name: "owners"},
 	}
-	files := ListResourceFiles(resources, "")
+	files := ListResourceFiles(resources, nil, "")
 	if len(files) != len(resources) {
 		t.Fatalf("ListResourceFiles returned %d files, want %d", len(files), len(resources))
 	}
@@ -417,7 +418,7 @@ func TestListResourceFile_PrimitiveTypes(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -448,7 +449,7 @@ func TestListResourceFile_UnionDynamicAttribute(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -496,7 +497,7 @@ func TestListResourceFile_SetFallback(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -530,7 +531,7 @@ func TestListResourceFile_SetFallback(t *testing.T) {
 	}
 }
 
-// TestListResourceFile_SetFallbackOnlyWhenRendersAsList locks in the N-28 gate:
+// TestListResourceFile_SetFallbackOnlyWhenRendersAsList locks in the gate:
 // the "Set collections are not supported by list/schema" warning is emitted only
 // for Set attributes that actually render as a List. A Set whose element is
 // dynamic, null, or contains a nested dynamic renders as a DynamicAttribute
@@ -594,7 +595,7 @@ func TestListResourceFile_SetFallbackOnlyWhenRendersAsList(t *testing.T) {
 				},
 			}
 
-			file := ListResourceFile(lr, "")
+			file := ListResourceFile(lr, nil, "")
 			var buf bytes.Buffer
 			if err := file.Render(&buf); err != nil {
 				t.Fatalf("Render() error = %v", err)
@@ -635,7 +636,7 @@ func TestListResourceFile_Deprecation(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -673,7 +674,7 @@ func TestListResourceFile_BlockDeprecation(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -693,7 +694,7 @@ func TestListResourceFile_BlockDeprecation(t *testing.T) {
 func TestListResourceFile_EmptyConfigSchema(t *testing.T) {
 	lr := ir.ListResourceIR{Name: "empty"}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -720,7 +721,7 @@ func TestListResourceFile_DefaultOptional(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -748,7 +749,7 @@ func TestListResourceFile_MarkdownDescriptionOmitted(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -784,7 +785,7 @@ func TestListResourceFile_BlockCardinality(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -828,7 +829,7 @@ func TestListResourceFile_SingleBlockCardinalityIgnored(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -864,7 +865,7 @@ func TestListResourceFile_SetBlockFallback(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -878,7 +879,7 @@ func TestListResourceFile_SetBlockFallback(t *testing.T) {
 	// The warning comment is now emitted as a declaration-level comment above the
 	// ListResourceConfigSchema method because go/format cannot easily place inline
 	// comments inside composite literals for a from-scratch AST. The earlier
-	// duplicate substring-only assertion was removed (L-45); this block checks
+	// duplicate substring-only assertion was removed; this block checks
 	// both presence and position.
 	if !strings.Contains(got, "Set-nested blocks are not supported by list/schema; emitted as a ListNestedBlock.") {
 		t.Errorf("Set block fallback comment missing\ncontent:\n%s", got)
@@ -894,15 +895,15 @@ func TestListResourceFile_SetBlockFallback(t *testing.T) {
 // schema causes listResourceAttributeExprWithPath to panic and that the panic
 // message includes the dotted parent path and attribute name.
 func TestListResourceAttributeExpr_Panic(t *testing.T) {
-	// A nested unsupported attribute is dropped (returns nil) so the nested map
-	// builder skips it, instead of panicking (G2).
+	// An unsupported attribute inside a collection is dropped (returns nil) so the nested map
+	// builder skips it, instead of panicking.
 	attr := ir.AttributeIR{Name: "bad", Schema: ir.SchemaIR{}}
-	if expr := listResourceAttributeExprWithPath(attr, "badres", "badresname"); expr != nil {
+	if expr := listResourceAttributeExprWithPath(attr, "badres"+collectionPathSuffix, "badresname"); expr != nil {
 		t.Errorf("listResourceAttributeExprWithPath should return nil for a nested unsupported schema, got %v", expr)
 	}
 }
 
-// TestListResourceFile_SetFallsBackToList locks in A1: the experimental
+// TestListResourceFile_SetFallsBackToList checks that the experimental
 // list/schema package has no Set types, so a Set collection attribute on a list
 // resource config schema is downgraded to listschema.ListAttribute. The
 // transformer surfaces this downgrade as a fail-loud Warning (see
@@ -929,7 +930,7 @@ func TestListResourceFile_SetFallsBackToList(t *testing.T) {
 		},
 	}
 
-	file := ListResourceFile(lr, "")
+	file := ListResourceFile(lr, nil, "")
 	var buf bytes.Buffer
 	if err := file.Render(&buf); err != nil {
 		t.Fatalf("Render() error = %v", err)
@@ -1015,7 +1016,7 @@ func generateListResourceModule(t *testing.T, providerIR ir.ProviderIR, listReso
 	}
 	files := append(BuildFiles(cfg), pf)
 	for _, lr := range listResources {
-		files = append(files, ListResourceFile(lr, ""))
+		files = append(files, ListResourceFile(lr, nil, ""))
 	}
 	if err := h.Generate(files); err != nil {
 		t.Fatalf("Generate() error = %v", err)
@@ -1069,3 +1070,26 @@ func Test` + structName + `SchemaValidation(t *testing.T) {
 // compile-time interface checks.
 var _ = ir.ListResourceIR{}
 var _ = time.Second
+
+// TestListResourceBlockExpr_NestingModes verifies that list resource blocks map
+// each supported nesting mode to a list/schema block and that an unrecognized
+// mode panics, like the blocks of the other constructs.
+func TestListResourceBlockExpr_NestingModes(t *testing.T) {
+	for _, tc := range []struct {
+		mode ir.BlockNestingMode
+		want string
+		err  error
+	}{
+		{ir.NestingList, "listschema.ListNestedBlock{NestedObject: listschema.NestedBlockObject{Attributes: ", nil},
+		{ir.NestingSet, "listschema.ListNestedBlock{NestedObject: listschema.NestedBlockObject{Attributes: ", nil},
+		{ir.NestingSingle, "listschema.SingleNestedBlock{Attributes: ", nil},
+		{"unknown", "", ErrUnknownListBlockNesting},
+	} {
+		runWithPanicCheck(t, tc.err != nil, tc.err, fmt.Sprintf("listResourceBlockExpr(%q)", tc.mode), func() {
+			got := renderExprString(t, listResourceBlockExpr(ir.BlockIR{Name: "meta", NestingMode: tc.mode}, "pet"))
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("%s block = %s", tc.mode, got)
+			}
+		})
+	}
+}

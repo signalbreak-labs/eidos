@@ -1,0 +1,32 @@
+provider:
+    name: mycloud-pets
+    display_name: terraform-provider-mycloud-pets
+    version: 0.1.0
+    description: A sample API for the fictional MyCloud provider, using pets as an example
+    protocol_version: 6
+servers:
+    - url: https://api.mycloud.example/v1
+resource_overrides:
+    - operation: createPets
+      resource_name: pet
+      import_format: '{id}'
+      computed_attributes:
+        - id
+      description: Create a pet
+datasource_overrides:
+    - operation: listPets
+      datasource_name: list_pets
+      description: List all pets
+list_resource_overrides:
+    - resource: ""
+      operation: listPets
+      config_schema:
+        - name: limit
+          type: integer
+          optional: true
+          description: How many items to return at one time (max 100)
+auth:
+    - name: api_key
+      scheme: apiKey
+      header_name: X-API-Key
+generate_terraform_tests: false

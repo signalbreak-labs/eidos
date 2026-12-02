@@ -1,0 +1,17 @@
+resource "constraint-api_widget" "example" {
+  autoscale = true
+  code      = "ABC-1"
+  kind      = "alpha"
+  name      = "example"
+  ratio     = 1.0
+  replicas  = 1
+  replicas_per_node = {
+    "replicas_per_node" = 0
+  }
+  settings = {
+    mode    = "fast"
+    retries = 0
+  }
+  severity = ["info"]
+  tier     = "standard"
+}

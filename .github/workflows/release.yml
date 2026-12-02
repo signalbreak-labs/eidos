@@ -16,7 +16,8 @@ name: Release
 # GoReleaser is
 # idempotent on an existing release, so a double run is harmless. It can also
 # be triggered manually (workflow_dispatch) to backfill binaries/cask for an
-# existing tag.
+# existing tag; select the tag as the ref, because both jobs skip any ref that
+# is not a v* tag.
 on:
   push:
     tags:
@@ -24,12 +25,18 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
     name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Keyless build-provenance attestation of the release artifacts.
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -54,6 +61,10 @@ jobs:
           private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
           repositories: "eidos,homebrew-tap"
 
+      # GoReleaser calls syft to write an SBOM for each archive.
+      - name: Install syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
       # Pin the GoReleaser version so release artifacts are reproducible.
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7
@@ -64,15 +75,28 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
 
+      # The checksums file covers every archive and SBOM, so attesting its
+      # entries covers the whole release. Verify a download with:
+      #   gh attestation verify <file> --repo signalbreak-labs/eidos
+      - name: Locate checksums file
+        id: checksums
+        run: echo "path=dist/eidos_${GITHUB_REF_NAME#v}_checksums.txt" >> "${GITHUB_OUTPUT}"
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-checksums: ${{ steps.checksums.outputs.path }}
+
   # Publish the eidos CI image to GHCR. The image bundles eidos + the Go
   # toolchain + GoReleaser so a downstream provider's CI can run a single
-  # container to regenerate the provider from a spec and publish it. This is
-  # a parallel job to the binary/cask release above: it does not depend on the
-  # GoReleaser build and uses a self-contained multi-stage Dockerfile (the
-  # eidos binary is compiled from source inside the image). Runs on every v*
-  # tag (and via workflow_dispatch).
+  # container to regenerate the provider from a spec and publish it. The
+  # multi-stage Dockerfile is self-contained (the eidos binary is compiled from
+  # source inside the image), but the job waits for the release above so a
+  # failed release never leaves a published image behind.
   docker:
     name: CI image
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -86,23 +110,36 @@ jobs:
       # Multi-arch (linux/amd64 + linux/arm64). The Go build in the builder
       # stage cross-compiles natively, so only the non-Go install steps run
       # under QEMU emulation for arm64.
-      # NOTE: the docker/* actions below use major tags; dependabot (configured
-      # for github-actions) will bump them. SHA-pin to match the rest of the
-      # file once a preferred digest is chosen.
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # `latest` must only ever point at the newest stable release: not at a
+      # prerelease tag, and not at an older tag being backfilled.
+      - name: Choose image tags
+        id: tags
+        run: |
+          image=ghcr.io/signalbreak-labs/eidos
+          newest=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p)
+          {
+            echo 'tags<<EOF'
+            echo "${image}:${GITHUB_REF_NAME}"
+            if [ "${GITHUB_REF_NAME}" = "${newest}" ]; then
+              echo "${image}:latest"
+            fi
+            echo EOF
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Build and push image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
@@ -112,8 +149,8 @@ jobs:
           # injects it as main.version so `eidos --version` reports the release.
           build-args: |
             VERSION=${{ github.ref_name }}
-          tags: |
-            ghcr.io/signalbreak-labs/eidos:${{ github.ref_name }}
-            ghcr.io/signalbreak-labs/eidos:latest
+          tags: ${{ steps.tags.outputs.tags }}
+          provenance: mode=max
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max

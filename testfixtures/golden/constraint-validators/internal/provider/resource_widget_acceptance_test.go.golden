@@ -1,0 +1,40 @@
+package provider
+
+import (
+	"fmt"
+	"testing"
+)
+import (
+	providerserver "github.com/hashicorp/terraform-plugin-framework/providerserver"
+	tfprotov6 "github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	resource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+func testAccWidgetResourceConfig(serverURL string, name string) string {
+	return fmt.Sprintf("provider \"constraint-api\" {\n  endpoint = \"%s\"\n}\nresource \"constraint-api_widget\" \"example\" {\n  autoscale = true\n  code = \"%s\"\n  kind = \"alpha\"\n  name = \"example\"\n  ratio = 1.0\n  replicas = 1\n  replicas_per_node = {\n    \"key\" = 0\n  }\n  settings = {\n    mode = \"fast\"\n    retries = 0\n  }\n  severity = [\"info\"]\n  tier = \"standard\"\n}\n", serverURL, name)
+}
+
+// newWidgetResourceMockServer starts an API with the operations of WidgetResource.
+func newWidgetResourceMockServer() *mockServer {
+	server := newMockServer()
+	server.create = mockOperation{method: "POST", path: "/widgets", status: 201}
+	server.read = mockOperation{method: "GET", path: "/widgets/{id}", status: 200}
+	server.remove = mockOperation{method: "DELETE", path: "/widgets/{id}", status: 204}
+	server.identifier = []string{"id"}
+	server.newIdentifier = "example-id"
+	server.properties = map[string][]string{"id": []string{"id"}}
+	return server
+}
+
+// testAccWidgetResourceCase creates, updates, imports and destroys the resource.
+func testAccWidgetResourceCase(server *mockServer) resource.TestCase {
+	return resource.TestCase{ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"constraint-api": providerserver.NewProtocol6WithError(New("test")())}, CheckDestroy: server.checkDestroy, Steps: []resource.TestStep{resource.TestStep{Config: testAccWidgetResourceConfig(server.URL, "ABC-1"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("constraint-api_widget.example", "id"), resource.TestCheckResourceAttr("constraint-api_widget.example", "code", "ABC-1"))}, resource.TestStep{ResourceName: "constraint-api_widget.example", ImportState: true, ImportStateIdFunc: importID("constraint-api_widget.example", "", "id"), ImportStateVerify: true}}}
+}
+
+// TestAccWidgetResourceLifecycle verifies create, update, delete, and import flows against a mock API.
+// It runs Terraform, so it is skipped unless TF_ACC is set (see make testacc).
+func TestAccWidgetResourceLifecycle(t *testing.T) {
+	server := newWidgetResourceMockServer()
+	defer server.Close()
+	resource.Test(t, testAccWidgetResourceCase(server))
+}

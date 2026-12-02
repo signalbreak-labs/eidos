@@ -2,11 +2,14 @@ package transformer
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
 	"github.com/signalbreak-labs/eidos/pkg/ir"
+	"github.com/signalbreak-labs/eidos/pkg/parser"
 )
 
 // schemaIRFromSpecRecursive converts a normalized SchemaSpec into an ir.SchemaIR
@@ -23,7 +26,7 @@ import (
 // parser/transformer diagnostics, not the schema renderer).
 func schemaIRFromSpecRecursive(spec SchemaSpec) ir.SchemaIR {
 	// Union composition (oneOf/anyOf) wins over the concrete type: the variants
-	// carry the alternative shapes (D1). A discriminated union whose variants
+	// carry the alternative shapes. A discriminated union whose variants
 	// merge keeps its Union (the generator renders it as one object with a
 	// discriminator); any other union becomes a typed variant object.
 	if len(spec.OneOf) > 0 || len(spec.AnyOf) > 0 {
@@ -192,10 +195,11 @@ func nonUnionSchemaIRFromSpec(spec SchemaSpec) ir.SchemaIR {
 // (OneOf/Between/LengthBetween/RegexMatches and the custom
 // exclusive-bound/multipleOf validators). Without this copy every constraint
 // declared on a property or array element is silently dropped during
-// SchemaSpec→SchemaIR conversion (G39).
+// SchemaSpec→SchemaIR conversion.
 func applyScalarConstraints(s *ir.SchemaIR, spec SchemaSpec) {
 	s.EnumValues = spec.Enum
 	s.Const = spec.Const
+	s.Example = spec.Example
 	s.Pattern = spec.Pattern
 	s.MinLength = spec.MinLength
 	s.MaxLength = spec.MaxLength
@@ -206,6 +210,15 @@ func applyScalarConstraints(s *ir.SchemaIR, spec SchemaSpec) {
 	s.MultipleOf = spec.MultipleOf
 	s.MinItems = spec.MinItems
 	s.MaxItems = spec.MaxItems
+	s.MinProperties = spec.MinProperties
+	s.MaxProperties = spec.MaxProperties
+	if len(spec.Not) > 0 {
+		s.Not = &ir.SchemaIR{EnumValues: spec.Not}
+	}
+	if spec.PropertyNames != nil {
+		names := schemaIRFromSpecRecursive(*spec.PropertyNames)
+		s.PropertyNames = &names
+	}
 }
 
 // nestedAttributesFromSpec builds the nested attribute list for an object-typed
@@ -216,30 +229,22 @@ func applyScalarConstraints(s *ir.SchemaIR, spec SchemaSpec) {
 // create. Deeper nesting that the request does not carry stays Computed
 // (server-managed).
 func nestedAttributesFromSpec(spec SchemaSpec) []ir.AttributeIR {
-	names := make([]string, 0, len(spec.Properties))
-	for name := range spec.Properties {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	attrs := make([]ir.AttributeIR, 0, len(names))
-	for _, name := range names {
+	attrs := make([]ir.AttributeIR, 0, len(spec.Properties))
+	names := attributeNames(spec.Properties)
+	for _, name := range sortedKeys(spec.Properties) {
 		prop := spec.Properties[name]
-		attrs = append(attrs, ir.AttributeIR{
-			Name:        SanitizeAttributeName(name),
-			WireName:    name,
-			Schema:      schemaIRFromSpecRecursive(prop),
-			Description: prop.Description,
-			Computed:    true,
-			ForceNew:    prop.ForceNew,
-		})
+		attr := propertyAttribute(names[name], name, prop, schemaIRFromSpecRecursive(prop))
+		attr.Computed = true
+		attrs = append(attrs, attr)
 	}
+	applyDependentRequired(attrs, spec.DependentRequired)
 	return attrs
 }
 
 // reconcileNestedRequestFlags walks the nested attributes within a managed
 // resource attribute's schema and re-derives their Required/Optional/Computed
 // flags from the matching request-body property, mirroring the top-level
-// reconciliation in ManagedResourceSchema (G18). nestedAttributesFromSpec marks
+// reconciliation in ManagedResourceSchema. nestedAttributesFromSpec marks
 // every nested attribute Computed, which is correct for response-only shapes but
 // wrong for objects the practitioner must supply on create: a request-required
 // nested field becomes Required, a request-optional field becomes Optional, and
@@ -249,7 +254,7 @@ func nestedAttributesFromSpec(spec SchemaSpec) []ir.AttributeIR {
 // responseEchoes reports whether the response also returns this attribute (and
 // thus its nested children). When true (the attribute is in the state shape), an
 // optional request field is Optional+Computed: the practitioner may set it and the
-// provider may repopulate it after apply (G18). When false (a request-only
+// provider may repopulate it after apply. When false (a request-only
 // attribute the response does not echo), an optional request field is Optional
 // only — the server never returns it, so Computed would leave the framework
 // expecting a value the provider cannot supply, causing inconsistency after
@@ -264,6 +269,7 @@ func reconcileNestedRequestFlags(s *ir.SchemaIR, requestProp SchemaSpec, respons
 	if s == nil {
 		return
 	}
+	useRequestConstraints(s, requestProp)
 	// Descend through collections to the element schema, matching the request
 	// property's items (array) or additionalProperties (map). A collection
 	// element inherits the parent's response-echo status: the response returns
@@ -303,6 +309,11 @@ func reconcileNestedRequestFlags(s *ir.SchemaIR, requestProp SchemaSpec, respons
 		a := &s.Attributes[i]
 		_, inReq := reqProps[a.WireName]
 		switch {
+		case requestProp.Properties[a.WireName].ReadOnly:
+			// The server assigns the value, even if the property is required:
+			// that only means that responses always have it.
+			a.Required, a.Optional, a.Computed = false, false, true
+			continue
 		case reqRequired[a.WireName]:
 			a.Required = true
 			a.Optional = false
@@ -311,7 +322,7 @@ func reconcileNestedRequestFlags(s *ir.SchemaIR, requestProp SchemaSpec, respons
 			a.Optional = true
 			a.Required = false
 			// When the response also returns this field, the provider may
-			// repopulate it after apply (G18). A request-only attribute's child
+			// repopulate it after apply. A request-only attribute's child
 			// is never server-populated, so it stays Optional only.
 			a.Computed = responseEchoes
 		default:
@@ -328,9 +339,40 @@ func reconcileNestedRequestFlags(s *ir.SchemaIR, requestProp SchemaSpec, respons
 		// declared on the request's copy of the property counts too.
 		if child, ok := requestProp.Properties[a.WireName]; ok {
 			a.ForceNew = a.ForceNew || child.ForceNew
+			applyPropertyFlags(a, child)
 			reconcileNestedRequestFlags(&a.Schema, child, responseEchoes)
 		}
 	}
+	appendNestedRequestAttributes(s, requestProp, reqRequired)
+	applyDependentRequired(s.Attributes, requestProp.DependentRequired)
+	if !responseEchoes {
+		// Nobody would ever set these: not the configuration, because they
+		// are read-only, and not a response, because there is none.
+		s.Attributes = slices.DeleteFunc(s.Attributes, func(a ir.AttributeIR) bool { return a.ComputedOnly() })
+	}
+}
+
+// appendNestedRequestAttributes adds the nested inputs that the response does
+// not return, such as passwords. They are never computed.
+func appendNestedRequestAttributes(s *ir.SchemaIR, requestProp SchemaSpec, required map[string]bool) {
+	known := make(map[string]bool, len(s.Attributes))
+	used := nameSet{}
+	for _, a := range s.Attributes {
+		known[a.WireName] = true
+		used.add(a.Name)
+	}
+	for _, name := range sortedKeys(requestProp.Properties) {
+		prop := requestProp.Properties[name]
+		if known[name] || prop.ReadOnly {
+			continue
+		}
+		attr := propertyAttribute(used.unused(SanitizeAttributeName(name)), name, prop, schemaIRFromSpecRecursive(prop))
+		attr.Required, attr.Optional = required[name], !required[name]
+		attr.WireDirection = ir.WireRequest
+		reconcileNestedRequestFlags(&attr.Schema, prop, false)
+		s.Attributes = append(s.Attributes, attr)
+	}
+	slices.SortStableFunc(s.Attributes, func(a, b ir.AttributeIR) int { return strings.Compare(a.WireName, b.WireName) })
 }
 
 // reconcileVariantUnionFlags is reconcileNestedRequestFlags for a variant
@@ -375,7 +417,7 @@ func applyManagedAttributeFlags(
 	// input the response also returns is Optional+Computed: the practitioner may
 	// set it, and the provider may populate it from the server (a create/read
 	// response that carries the field must not be "inconsistent after apply" just
-	// because the practitioner left it unset) (G18).
+	// because the practitioner left it unset).
 	switch {
 	case requestRequired[name]:
 		attr.Required = true
@@ -394,7 +436,7 @@ func applyManagedAttributeFlags(
 	// supply the id on create. A practitioner-set identifier — one the create
 	// request body declares — keeps its Required/Optional semantics so
 	// resources whose name is set on create are distinguished from
-	// server-assigned ids (REMAINING_GAPS §3/#11).
+	// server-assigned ids.
 	if (snake == "id" || name == "id") && !inRequest && !requestRequired[name] {
 		attr.Required = false
 		attr.Optional = false
@@ -433,10 +475,9 @@ func ManagedResourceSchema(c ResourceCRUD) (ir.ObjectSchemaIR, string) {
 
 // ManagedResourceSchemaWithDiagnostics is ManagedResourceSchema that appends
 // fail-loud diagnostics to diags (a nil diags is allowed and simply suppresses
-// emission). It emits a Warning when two distinct response properties sanitize
-// to the same Terraform attribute name (e.g. "fooBar" and "foo_bar"), dropping
-// the later property so the generated schema never carries duplicate attributes
-// (H-3).
+// emission). It emits a Warning when two distinct properties sanitize to the
+// same Terraform attribute name (e.g. "fooBar" and "foo_bar") and one of them
+// gets another one.
 //
 // skipUserSettableID suppresses the user-settable-identifier preference
 // (userSettableIdentifier) so the synthetic Computed placeholder named for the
@@ -453,21 +494,9 @@ func ManagedResourceSchema(c ResourceCRUD) (ir.ObjectSchemaIR, string) {
 func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Diagnostics, skipUserSettableID, childRead bool) (ir.ObjectSchemaIR, string) {
 	stateSpec := resourceStateSpec(c, childRead)
 
-	// A "get one" read that returns a single-array response wrapper (e.g.
-	// {"Policies": [{...}]}) is flattened by UnwrapResponseEnvelope to an array
-	// schema (E1). The resource represents a single instance, so the instance's
-	// shape is the array's items, not the collection itself; unwrap the array
-	// before deriving attributes so the element's fields are exposed (and the
-	// resource wires) instead of the schema staying empty and the resource
-	// scaffolding. A scalar item (a read returning a bare list of values) has no
-	// properties and keeps the resource honestly scaffolded, as before.
-	if stateSpec != nil && strings.EqualFold(stateSpec.Type, "array") && stateSpec.Items != nil {
-		stateSpec = stateSpec.Items
-	}
-
 	// A top-level oneOf/anyOf response (the instance itself is a union, e.g.
 	// Pet = oneOf[Cat, Dog]) cannot flatten into a concrete attribute set.
-	// Surface it as a single Computed wrapper attribute carrying the union (D1)
+	// Surface it as a single Computed wrapper attribute carrying the union
 	// — named for the schema's $ref — so the dynamic-union strategy renders it
 	// as a discriminated SingleNestedAttribute and split-resources can address
 	// it by schema name.
@@ -487,7 +516,7 @@ func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Dia
 		// synthetic placeholder that path substitution would fill with an
 		// unpopulated (null) value — a dishonest wired body. Return an empty
 		// schema with no identifier so the resource stays honestly scaffolded
-		// rather than wiring with an unpopulated id (REMAINING_GAPS §3/#12).
+		// rather than wiring with an unpopulated id.
 		return ir.ObjectSchemaIR{}, ""
 	}
 	if stateSpec == nil {
@@ -503,51 +532,27 @@ func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Dia
 	var ambiguousNested map[string]bool
 	stateSpec, requestSpec, wirePaths, ambiguousNested = promoteNestedPathParameters(stateSpec, requestSpec, c, diags)
 	requestProps, requestRequired := requestPropertySets(requestSpec, formData)
+	// requestOnly holds the properties of the state that get an attribute of
+	// their own for the request.
+	requestOnly := map[string]bool{}
 
-	names := make([]string, 0, len(stateSpec.Properties))
-	for name := range stateSpec.Properties {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := managedAttributeNames(stateSpec, requestProps)
+	warnRenames(diags, "properties of a managed resource", names)
 
 	attrs := make([]ir.AttributeIR, 0, len(names))
 	hasID := false
-	// seen tracks sanitized attribute names so two distinct response properties
-	// that normalize to the same Terraform name (e.g. "fooBar" and "foo_bar") do
-	// not both survive as duplicate attributes. The property with the
-	// lexicographically smaller original name wins (names are iterated sorted);
-	// the dropped property is surfaced with a Warning so the collision is not
-	// silent (H-3).
-	seen := make(map[string]string, len(names))
-	for _, name := range names {
+	for _, name := range sortedKeys(stateSpec.Properties) {
 		prop := stateSpec.Properties[name]
-		snake := SanitizeAttributeName(name)
-		if prev, dup := seen[snake]; dup {
-			if diags != nil {
-				*diags = diags.Append(diagnostics.Diagnostic{
-					Severity: diagnostics.Warning,
-					Summary:  "duplicate attribute after name normalization",
-					Detail:   fmt.Sprintf("properties %q and %q both normalize to %q; dropping %q", prev, name, snake, name),
-				})
-			}
+		snake := names[name]
+		attr := propertyAttribute(snake, name, prop, schemaIRFromSpecRecursive(prop))
+		attr.WirePath = wirePaths[name]
+		_, inRequest := requestProps[name]
+		if inRequest && separateResponse(&attr, prop, requestSpec, idAttribute, names, diags) {
+			attrs = append(attrs, attr)
+			requestOnly[name] = true
 			continue
 		}
-		seen[snake] = name
-		attr := ir.AttributeIR{
-			Name:        snake,
-			WireName:    name,
-			WirePath:    wirePaths[name],
-			Schema:      schemaIRFromSpecRecursive(prop),
-			Description: prop.Description,
-			ForceNew:    propertyForceNew(prop, requestSpec, name),
-		}
-		if attr.Description == "" && requestSpec != nil {
-			// A common split: the create request body carries the prose and the
-			// response schema is a bare echo. resourceStateSpec prefers the
-			// response, so without this the documented half is lost.
-			attr.Description = requestSpec.Properties[name].Description
-		}
-		_, inRequest := requestProps[name]
+		applyRequestProperty(&attr, requestSpec)
 		if applyManagedAttributeFlags(&attr, name, snake, inRequest, requestRequired, requestSpec) {
 			hasID = true
 		}
@@ -560,20 +565,25 @@ func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Dia
 	// not return them). A non-primitive formData type (e.g. file upload) maps to
 	// Dynamic; the generator treats a Dynamic formData attribute as unmapped and
 	// keeps the operation honestly scaffolded, so the body is not wired with a
-	// field it cannot form-encode (REMAINING_GAPS §2). The transformer emits a
+	// field it cannot form-encode. The transformer emits a
 	// fail-loud warning for non-primitive formData so it is not silently dropped.
-	attrs = appendFormDataOnlyAttributes(attrs, formData, requestRequired)
+	attrs = appendFormDataOnlyAttributes(attrs, formData, requestRequired, names)
 	// JSON request-body inputs the response does not echo are write-only inputs;
 	// emit them as Required/Optional attributes so the wired create body has a
-	// model field to read (G9). Without this, a resource whose read response
+	// model field to read. Without this, a resource whose read response
 	// wraps its payload (e.g. library elements: {result: {...}}) exposes no
 	// writable attributes and cannot be configured.
-	attrs = appendRequestOnlyAttributes(attrs, requestSpec, requestRequired, stateSpec)
+	attrs = appendRequestOnlyAttributes(attrs, requestSpec, requestRequired, stateSpec, names, requestOnly)
+	if requestSpec != nil {
+		applyDependentRequired(attrs, requestSpec.DependentRequired)
+	}
+	applyDependentRequired(attrs, stateSpec.DependentRequired)
 	// Query and header parameters on create/read/update/delete are inputs the
 	// generated request always sends when required. Fold them into the schema
 	// so a required query or header param is Required rather than silently
 	// Optional+Computed from a readOnly body echo of the same name.
-	attrs = reconcileOperationParameters(attrs, c, childRead)
+	attrs = reconcileOperationParameters(attrs, c, childRead, diags)
+	attrs = appendDeleteInputs(attrs, c.Delete)
 
 	resolvedID := idAttribute
 	if hasID {
@@ -621,16 +631,65 @@ func ManagedResourceSchemaWithDiagnostics(c ResourceCRUD, diags *diagnostics.Dia
 		forcePutAsCreateIdentifiers(&attrs, c, hasID, idAttribute)
 	}
 
-	attrs = appendRenamedParentPathParams(attrs, c)
+	attrs = addParentAttributes(attrs, c, requestSpec, childRead)
 
 	sort.Slice(attrs, func(i, j int) bool { return attrs[i].Name < attrs[j].Name })
 	return ir.ObjectSchemaIR{Attributes: attrs}, resolvedID
 }
 
-// propertyForceNew reports whether x-terraform-force-new is declared on the
-// state property or on the request body's copy of it.
-func propertyForceNew(prop SchemaSpec, requestSpec *SchemaSpec, name string) bool {
-	return prop.ForceNew || (requestSpec != nil && requestSpec.Properties[name].ForceNew)
+// separateResponse turns attr, the attribute of the response property prop,
+// into one that is only for the response, and reports whether it did. It does
+// so if the request has a property of the same name but with another type,
+// unless the property identifies the resource.
+func separateResponse(attr *ir.AttributeIR, prop SchemaSpec, requestSpec *SchemaSpec, idAttribute string, names map[string]string, diags *diagnostics.Diagnostics) bool {
+	if requestSpec == nil || !conflictingShapes(prop, requestSpec.Properties[attr.WireName]) {
+		return false
+	}
+	identifies := attr.Name == "id" || attr.Name == idAttribute
+	warnConflictingShapes(diags, attr.WireName, attr.Name, identifies)
+	if identifies {
+		return false
+	}
+	attr.Name = unusedAttributeName(attr.Name+"_response", names)
+	attr.Computed = true
+	attr.WireDirection = ir.WireResponse
+	return true
+}
+
+// applyRequestProperty adds what the request says about the property of attr.
+func applyRequestProperty(attr *ir.AttributeIR, requestSpec *SchemaSpec) {
+	if requestSpec == nil {
+		return
+	}
+	request := requestSpec.Properties[attr.WireName]
+	attr.ForceNew = attr.ForceNew || request.ForceNew
+	applyPropertyFlags(attr, request)
+	if attr.Description == "" {
+		// A common split: the create request body carries the prose and the
+		// response schema is a bare echo. resourceStateSpec prefers the
+		// response, so without this the documented half is lost.
+		attr.Description = request.Description
+	}
+}
+
+// managedAttributeNames names the attributes for the properties of the state
+// and of the request body.
+func managedAttributeNames(stateSpec *SchemaSpec, requestProps map[string]struct{}) map[string]string {
+	properties := maps.Clone(requestProps)
+	for name := range stateSpec.Properties {
+		properties[name] = struct{}{}
+	}
+	return modelAttributeNames(properties)
+}
+
+// unusedAttributeName returns base, or base with a number, so that it is not
+// one of names.
+func unusedAttributeName(base string, names map[string]string) string {
+	used := nameSet{"": false}
+	for _, name := range names {
+		used.add(name)
+	}
+	return used.unused(base)
 }
 
 // markRenamedPathParam records the placeholder a renamed parent path
@@ -661,63 +720,45 @@ func responseHasServerAssigned(response *SchemaSpec, snake string) bool {
 
 // dataSourceParamAttributeName returns the attribute name a data source
 // parameter maps to and whether it is a renamed parent path parameter.
-func dataSourceParamAttributeName(p Parameter, renames map[string]string) (string, bool) {
+func dataSourceParamAttributeName(p Parameter, renames map[string]string, names *parameterNames) (string, bool) {
 	if strings.EqualFold(p.In, "path") {
 		if renamed, ok := renames[p.Name]; ok {
 			return renamed, true
 		}
 	}
-	return SanitizeAttributeName(p.Name), false
+	return names.names[p.Name], false
 }
 
-// appendRenamedParentPathParams gives each parent path parameter whose name
-// collides with a Computed-only (server-assigned) attribute an attribute of
-// its own. Without it a child resource at /projects/{id}/members/{userId}
-// whose member response carries its own `id` filled the parent {id} slot from
-// the member id — unknown on create, wrong afterwards. The new attribute (e.g.
-// project_id) is a Required request input carrying PathPlaceholder so the
-// generator binds the placeholder to it; it forces replacement because moving
-// the child to another parent is not an in-place update.
-func appendRenamedParentPathParams(attrs []ir.AttributeIR, c ResourceCRUD) []ir.AttributeIR {
-	ops := []*Operation{c.Create, c.Read, c.Update, c.Delete}
-	paths := make([]string, 0, len(ops))
-	for _, op := range ops {
-		if op != nil {
-			paths = append(paths, op.Path)
-		}
+// isInputParameter reports whether p becomes an attribute of a data source or
+// of the configuration of a list resource.
+func isInputParameter(p Parameter) bool {
+	switch strings.ToLower(p.In) {
+	case "path", "query", "header", "cookie":
+		return true
 	}
-	byName := make(map[string]int, len(attrs))
-	for i, a := range attrs {
-		byName[a.Name] = i
+	return false
+}
+
+// warnSameParameter reports that p shares its attribute with a parameter of
+// the same name in another location.
+func warnSameParameter(diags *diagnostics.Diagnostics, op Operation, p Parameter, attribute string) {
+	(*schemaReport)(nil).add(diags, diagnostics.Warning, parser.SourceLocation{}, "Parameters with the same name share an attribute",
+		fmt.Sprintf("Operation %q has several parameters with the name %q in different locations. "+
+			"The %s parameter and the one before it both get the value of the attribute %q.", op.OperationID, p.Name, p.In, attribute))
+}
+
+// sameAttributeType reports whether the attribute of a parameter can hold the
+// value of a response property too. Any two single values are similar enough,
+// because a parameter is sent as text.
+func sameAttributeType(parameter, property ir.SchemaIR) bool {
+	single := func(s ir.SchemaIR) bool {
+		return s.Type != "" && s.Type != ir.TypeDynamic && s.Type != ir.TypeNull && s.Collection == nil
 	}
-	renames := parentPathParamRenames(paths, func(snake string) bool {
-		i, ok := byName[snake]
-		return ok && attrs[i].ComputedOnly()
-	})
-	placeholders := make([]string, 0, len(renames))
-	for ph := range renames {
-		placeholders = append(placeholders, ph)
+	if parameter.Collection != nil && property.Collection != nil {
+		return parameter.Collection.Kind == property.Collection.Kind &&
+			parameter.Collection.ElementType.Type == property.Collection.ElementType.Type && single(property.Collection.ElementType)
 	}
-	sort.Strings(placeholders)
-	for _, ph := range placeholders {
-		name := renames[ph]
-		if _, exists := byName[name]; exists {
-			continue
-		}
-		param := pathParameterNamed(ops, ph)
-		attrs = append(attrs, ir.AttributeIR{
-			Name:            name,
-			Schema:          paramSchemaIR("path", param.Type, param.ItemsType, param.Style, nil, ph),
-			Description:     param.Description,
-			Required:        true,
-			RequestInput:    true,
-			PathParam:       true,
-			PathPlaceholder: ph,
-			ForceNew:        true,
-		})
-		byName[name] = len(attrs) - 1
-	}
-	return attrs
+	return single(parameter) && single(property)
 }
 
 // pathParameterNamed returns the first path parameter named name across ops
@@ -764,11 +805,9 @@ func parentPathParamRenames(paths []string, collides func(snake string) bool) ma
 			if !collides(snake) {
 				continue
 			}
-			qualified := SanitizeAttributeName(singularize(ToSnakeCase(prevLiteral)) + "_" + snake)
-			if qualified == snake {
-				continue
+			if qualified := qualifiedParentName(prevLiteral, snake); qualified != snake {
+				out[ph] = qualified
 			}
-			out[ph] = qualified
 		}
 	}
 	return out
@@ -1108,6 +1147,13 @@ func resolveIdentifierAttribute(attrs []ir.AttributeIR, c ResourceCRUD, stateSpe
 		// honest and avoids a dead Computed attribute.
 		idAttr = computedEchoedIdentifier(attrs, idAttribute)
 	}
+	if idAttr == "" && !skipUserSettableID && idAttribute == ToSnakeCase(c.Name) && hasProperty(stateSpec, "name") {
+		// {repo} of a repo that has no other identifier is its name, if the
+		// practitioner has to choose one.
+		if i := attributeIndex(attrs, "name"); i >= 0 && attrs[i].Required && attrs[i].Schema.Type == ir.TypeString {
+			idAttr = "name"
+		}
+	}
 	if idAttr != "" {
 		return idAttr, attrs
 	}
@@ -1143,31 +1189,24 @@ func userSettableIdentifier(attrs []ir.AttributeIR, stateSpec, requestSpec *Sche
 	if requestSpec == nil || stateSpec == nil {
 		return ""
 	}
-	// The response-echoed, user-settable top-level attributes, keyed by
-	// Terraform attribute name. attrs is built from the response properties
-	// (plus request-only inputs); a candidate must be echoed by the response to
-	// be the identifier, so it must be a stateSpec property.
-	echoed := make(map[string]bool, len(stateSpec.Properties))
-	for name := range stateSpec.Properties {
-		echoed[SanitizeAttributeName(name)] = true
-	}
-	settable := make(map[string]bool, len(attrs))
-	for _, a := range attrs {
-		if a.Computed && !a.Optional {
-			continue
-		}
-		settable[a.Name] = true
-	}
+	// attrs is built from the response properties (plus request-only inputs); a
+	// candidate must be echoed by the response to be the identifier, so it must
+	// be a stateSpec property.
 	lower := strings.ToLower(idAttribute)
 	best := ""
 	bestKind := 0 // 3 = exact, 2 = suffix, 1 = prefix
 	bestLen := 0
-	for name := range requestSpec.Properties {
-		snake := SanitizeAttributeName(name)
-		if !settable[snake] || !echoed[snake] {
+	for _, a := range attrs {
+		property := a.WireName
+		if property == "" {
+			property = a.Name
+		}
+		_, echoed := stateSpec.Properties[property]
+		_, requested := requestSpec.Properties[property]
+		if a.ComputedOnly() || a.WireDirection != "" || !echoed || !requested {
 			continue
 		}
-		n := strings.ToLower(name)
+		n := strings.ToLower(property)
 		kind := 0
 		switch {
 		case n == lower:
@@ -1181,7 +1220,7 @@ func userSettableIdentifier(attrs []ir.AttributeIR, stateSpec, requestSpec *Sche
 			continue
 		}
 		if kind > bestKind || (kind == bestKind && len(n) > bestLen) {
-			best = snake
+			best = a.Name
 			bestKind = kind
 			bestLen = len(n)
 		}
@@ -1306,7 +1345,7 @@ func forcePutAsCreateIdentifiers(attrs *[]ir.AttributeIR, c ResourceCRUD, hasID 
 // (OpenAPI 2.0 form-encoded request body fields). formData parameters are the
 // create body when a spec declares no JSON request body; surfacing them lets
 // ManagedResourceSchema emit them as writable schema attributes the wired
-// create body sends as application/x-www-form-urlencoded (REMAINING_GAPS §2).
+// create body sends as application/x-www-form-urlencoded.
 func createFormDataParams(op *Operation) []Parameter {
 	if op == nil {
 		return nil
@@ -1322,7 +1361,7 @@ func createFormDataParams(op *Operation) []Parameter {
 		// request-body content schema (they are dropped from op.Parameters), so a
 		// form/multipart request body's object schema must be decomposed back into
 		// per-field parameters for the resource schema to surface them as writable
-		// inputs (PROJECT_DESIGN §23).
+		// inputs.
 		if kind := RequestBodyKind(op.RequestMediaType); kind == "form" || kind == "multipart" {
 			form = formDataParamsFromRequestSchema(op.RequestSchema)
 		}
@@ -1364,25 +1403,26 @@ func formDataParamsFromRequestSchema(spec *SchemaSpec) []Parameter {
 // appendFormDataOnlyAttributes appends write-only schema attributes for formData
 // parameters that are not already present (from the response shape) in attrs.
 // Each is Required or Optional per the create request's required set and never
-// Computed, so the wired form-encoded create body has a model field to read
-// (REMAINING_GAPS §2). It returns the appended-to slice.
-func appendFormDataOnlyAttributes(attrs []ir.AttributeIR, formData []Parameter, requestRequired map[string]bool) []ir.AttributeIR {
+// Computed, so the wired form-encoded create body has a model field to read. It
+// returns the appended-to slice.
+func appendFormDataOnlyAttributes(attrs []ir.AttributeIR, formData []Parameter, requestRequired map[string]bool, names map[string]string) []ir.AttributeIR {
 	presentNames := make(map[string]bool, len(attrs))
 	for _, a := range attrs {
 		presentNames[a.Name] = true
 	}
 	for _, p := range formData {
-		snake := SanitizeAttributeName(p.Name)
+		snake := names[p.Name]
 		if presentNames[snake] {
 			continue
 		}
 		attr := ir.AttributeIR{
 			Name:        snake,
+			WireName:    renamedWireName(p.Name, snake),
 			Schema:      schemaIRFromSpecRecursive(SchemaSpec{Type: p.Type}),
 			Description: p.Description,
 			// A formData field is sent by the generated form-encoded create
 			// body, so it is a request input the computed_attributes override
-			// must not silence (G39).
+			// must not silence.
 			RequestInput: true,
 		}
 		if requestRequired[p.Name] {
@@ -1398,9 +1438,12 @@ func appendFormDataOnlyAttributes(attrs []ir.AttributeIR, formData []Parameter, 
 
 // appendRequestOnlyAttributes adds JSON request-body inputs that the response
 // does not echo as Required/Optional attributes, so a resource whose read
-// response wraps its payload still exposes its create inputs (G9). The
+// response wraps its payload still exposes its create inputs. The
 // attributes are never Computed (the server does not return them).
-func appendRequestOnlyAttributes(attrs []ir.AttributeIR, requestSpec *SchemaSpec, requestRequired map[string]bool, stateSpec *SchemaSpec) []ir.AttributeIR {
+//
+// requestOnly holds properties that the response has too, but with another
+// type. Their attributes are for the request alone.
+func appendRequestOnlyAttributes(attrs []ir.AttributeIR, requestSpec *SchemaSpec, requestRequired map[string]bool, stateSpec *SchemaSpec, attributes map[string]string, requestOnly map[string]bool) []ir.AttributeIR {
 	if requestSpec == nil {
 		return attrs
 	}
@@ -1417,24 +1460,22 @@ func appendRequestOnlyAttributes(attrs []ir.AttributeIR, requestSpec *SchemaSpec
 		if requestSpec.Properties[name].ReadOnly {
 			continue // readOnly request fields are not practitioner inputs
 		}
-		if _, inState := stateSpec.Properties[name]; inState {
+		if _, inState := stateSpec.Properties[name]; inState && !requestOnly[name] {
 			continue // already reconciled from the state shape
 		}
-		snake := SanitizeAttributeName(name)
+		snake := attributes[name]
 		if presentNames[snake] {
 			continue
 		}
-		attr := ir.AttributeIR{
-			Name:        snake,
-			WireName:    name,
-			Schema:      schemaIRFromSpecRecursive(requestSpec.Properties[name]),
-			Description: requestSpec.Properties[name].Description,
-			ForceNew:    requestSpec.Properties[name].ForceNew,
-			// A request-body input the response does not echo is still sent
-			// by the generated CRUD body, so it is a request input the
-			// computed_attributes override must not silence (G39).
-			RequestInput: true,
+		prop := requestSpec.Properties[name]
+		attr := propertyAttribute(snake, name, prop, schemaIRFromSpecRecursive(prop))
+		if requestOnly[name] {
+			attr.WireDirection = ir.WireRequest
 		}
+		// A request-body input the response does not echo is still sent by the
+		// generated CRUD body, so it is a request input the computed_attributes
+		// override must not silence.
+		attr.RequestInput = true
 		if requestRequired[name] {
 			attr.Required = true
 		} else {
@@ -1452,15 +1493,42 @@ func appendRequestOnlyAttributes(attrs []ir.AttributeIR, requestSpec *SchemaSpec
 	return attrs
 }
 
-// reconcileOperationParameters folds query and header parameters from the
+// appendDeleteInputs adds the properties that only the delete request's body
+// has. Like its parameters, their values come from the state.
+func appendDeleteInputs(attrs []ir.AttributeIR, del *Operation) []ir.AttributeIR {
+	if del == nil || del.RequestSchema == nil {
+		return attrs
+	}
+	known := make(map[string]bool, 2*len(attrs))
+	for _, a := range attrs {
+		known[a.Name], known[a.WireName] = true, true
+	}
+	for _, name := range slices.Sorted(maps.Keys(del.RequestSchema.Properties)) {
+		prop, snake := del.RequestSchema.Properties[name], SanitizeAttributeName(name)
+		if prop.ReadOnly || known[name] || known[snake] {
+			continue
+		}
+		required := slices.Contains(del.RequestSchema.Required, name)
+		attr := ir.AttributeIR{
+			Name: snake, WireName: name, Schema: schemaIRFromSpecRecursive(prop), Description: prop.Description,
+			Required: required, Optional: !required, RequestInput: true,
+		}
+		reconcileNestedRequestFlags(&attr.Schema, prop, false)
+		attrs = append(attrs, attr)
+		known[snake] = true
+	}
+	return attrs
+}
+
+// reconcileOperationParameters folds query, header and cookie parameters from the
 // resource's CRUD operations into the schema. A required parameter that
 // matches an existing attribute is forced Required (Optional and Computed
 // are cleared) so the practitioner must supply the value the generated
 // request always sends. A parameter with no matching attribute is appended
 // as Required or Optional. Path parameters are identifiers already handled
 // by the id-attribute logic and are skipped.
-func reconcileOperationParameters(attrs []ir.AttributeIR, c ResourceCRUD, childRead bool) []ir.AttributeIR {
-	merged := collectOperationParameters(c, childRead)
+func reconcileOperationParameters(attrs []ir.AttributeIR, c ResourceCRUD, childRead bool, diags *diagnostics.Diagnostics) []ir.AttributeIR {
+	merged := collectOperationParameters(attrs, c, childRead, diags)
 	names := make([]string, 0, len(merged))
 	for name := range merged {
 		names = append(names, name)
@@ -1477,7 +1545,7 @@ func reconcileOperationParameters(attrs []ir.AttributeIR, c ResourceCRUD, childR
 			attrs[idx] = applyParamFlags(attrs[idx], p)
 			continue
 		}
-		attrs = append(attrs, newAttributeFromParam(snake, p))
+		attrs = append(attrs, newAttributeFromParam(snake, p, diags))
 		byName[snake] = len(attrs) - 1
 	}
 	return attrs
@@ -1486,22 +1554,36 @@ func reconcileOperationParameters(attrs []ir.AttributeIR, c ResourceCRUD, childR
 type operationParamFlags struct {
 	required    bool
 	description string
-	typ         string
-	itemsType   string
-	style       string
-	in          string
-	wireName    string
+	schema      Parameter // the first parameter with the name
 }
 
-func collectOperationParameters(c ResourceCRUD, childRead bool) map[string]*operationParamFlags {
+// mergeType makes the attribute a string if p has another type than the first
+// parameter with its name: one attribute supplies all of them, and a string can
+// have the text of every other type.
+func (f *operationParamFlags) mergeType(p Parameter, attribute string, diags *diagnostics.Diagnostics) {
+	if f.schema.Type == p.Type && f.schema.ItemsType == p.ItemsType {
+		return
+	}
+	if f.schema.Type != "string" || f.schema.ItemsType != "" {
+		warn(diags, "Parameter has different types", fmt.Sprintf(
+			"The operations of a resource declare the parameter %q with different types (%q and %q). Its attribute %q is a string.",
+			p.Name, f.schema.Type, p.Type, attribute))
+	}
+	f.schema.Type, f.schema.ItemsType, f.schema.Schema = "string", "", nil
+}
+
+// collectOperationParameters returns the parameters that become attributes of
+// the resource or share one of attrs, by attribute name.
+func collectOperationParameters(attrs []ir.AttributeIR, c ResourceCRUD, childRead bool, diags *diagnostics.Diagnostics) map[string]*operationParamFlags {
 	merged := map[string]*operationParamFlags{}
+	var params []Parameter
 	for _, op := range []*Operation{c.Create, c.Read, c.Update, c.Delete} {
 		if op == nil {
 			continue
 		}
 		for _, p := range op.Parameters {
 			in := strings.ToLower(p.In)
-			// Query and header parameters are always folded into the schema so a
+			// Query, header and cookie parameters are always folded into the schema so a
 			// required one is Required rather than silently Optional+Computed from
 			// a readOnly body echo of the same name. Path parameters are normally
 			// resolved by the generator's substitution logic against an attribute
@@ -1511,7 +1593,7 @@ func collectOperationParameters(c ResourceCRUD, childRead bool) map[string]*oper
 			// parent path's parameters, and the CRUD paths cannot be filled from
 			// state without them. Fold path parameters in as Required attributes
 			// for child resources.
-			if in != "query" && in != "header" && (!childRead || in != "path") {
+			if in != "query" && in != "header" && in != "cookie" && (!childRead || in != "path") {
 				continue
 			}
 			// If-Match / If-None-Match carry ETags the generated provider
@@ -1520,25 +1602,37 @@ func collectOperationParameters(c ResourceCRUD, childRead bool) map[string]*oper
 			if isConditionalHeaderParam(p.In, p.Name) {
 				continue
 			}
-			snake := SanitizeAttributeName(p.Name)
-			existing, ok := merged[snake]
-			if !ok {
-				existing = &operationParamFlags{
-					description: p.Description,
-					typ:         p.Type,
-					itemsType:   p.ItemsType,
-					style:       p.Style,
-					in:          p.In,
-					wireName:    p.Name,
-				}
-				merged[snake] = existing
+			params = append(params, p)
+		}
+	}
+
+	properties := make(map[string]string, len(attrs))
+	for _, a := range attrs {
+		if a.WireName != "" && a.WireDirection != ir.WireResponse {
+			properties[a.WireName] = a.Name
+		} else {
+			properties[a.Name] = a.Name
+		}
+	}
+	names := newParameterNames(params, properties)
+	warnRenames(diags, "parameters of a managed resource", names.withoutProperties(properties))
+	for _, p := range params {
+		snake := names.names[p.Name]
+		existing, ok := merged[snake]
+		if !ok {
+			existing = &operationParamFlags{
+				description: p.Description,
+				schema:      p,
 			}
-			if p.Required {
-				existing.required = true
-			}
-			if existing.description == "" {
-				existing.description = p.Description
-			}
+		} else {
+			existing.mergeType(p, snake, diags)
+		}
+		merged[snake] = existing
+		if p.Required {
+			existing.required = true
+		}
+		if existing.description == "" {
+			existing.description = p.Description
 		}
 	}
 	return merged
@@ -1547,7 +1641,7 @@ func collectOperationParameters(c ResourceCRUD, childRead bool) map[string]*oper
 func applyParamFlags(attr ir.AttributeIR, p *operationParamFlags) ir.AttributeIR {
 	// The generated CRUD body substitutes this attribute into a path/query/
 	// header parameter, so it is a request input the computed_attributes
-	// override must not be able to make Computed-only (G39).
+	// override must not be able to make Computed-only.
 	attr.RequestInput = true
 	if p.required {
 		attr.Required = true
@@ -1568,20 +1662,25 @@ func applyParamFlags(attr ir.AttributeIR, p *operationParamFlags) ir.AttributeIR
 	return attr
 }
 
-func newAttributeFromParam(snake string, p *operationParamFlags) ir.AttributeIR {
+func newAttributeFromParam(snake string, p *operationParamFlags, diags *diagnostics.Diagnostics) ir.AttributeIR {
 	attr := ir.AttributeIR{
 		Name:        snake,
-		WireName:    p.wireName,
-		Schema:      paramSchemaIR(p.in, p.typ, p.itemsType, p.style, nil, p.wireName),
+		WireName:    p.schema.Name,
+		Parameter:   p.schema.Name,
+		Schema:      parameterSchema(p.schema, diags),
 		Description: p.description,
 		// A query/header parameter is sent from state, so it is a request
 		// input the computed_attributes override must not be able to make
-		// Computed-only (G39).
+		// Computed-only.
 		RequestInput: true,
 		// A path parameter folded into the schema (child resources only; path
 		// params are otherwise skipped) fills the URL from state but is not a
 		// request-body property — the generated JSON/XML body must omit it.
-		PathParam: strings.EqualFold(p.in, "path"),
+		PathParam: strings.EqualFold(p.schema.In, "path"),
+	}
+	if p.schema.Deprecated {
+		attr.Deprecated = true
+		attr.DeprecationMessage = "This parameter is deprecated."
 	}
 	if p.required {
 		attr.Required = true
@@ -1595,7 +1694,7 @@ func newAttributeFromParam(snake string, p *operationParamFlags) ir.AttributeIR 
 // sets reconciled against the response schema: the Create request body's
 // properties, plus formData parameters (OpenAPI 2.0 form-encoded create
 // bodies), which are practitioner inputs the wired create body sends as
-// application/x-www-form-urlencoded (REMAINING_GAPS §2) — a formData param
+// application/x-www-form-urlencoded — a formData param
 // also present in the response keeps Required/Optional (write) semantics
 // instead of Computed, and a formData-only param is emitted as a write-only
 // attribute.
@@ -1626,16 +1725,15 @@ func requestPropertySets(requestSpec *SchemaSpec, formData []Parameter) (map[str
 }
 
 // mergeUpdateRequestSpec merges writable properties that only the update
-// operation's request body carries into the create request spec (G39 docs
-// audit: update-only request properties were never consulted, so their
-// descriptions were dropped and settable fields degraded to response-only
-// Computed). The resource is one model for create and update — the wired
-// bodies marshal the whole model, and modelToJSONMap omits null values — so an
-// update-only property left unset is simply not sent on create. Create stays
-// authoritative: a property present in both keeps the Create body's shape and
-// description, and the merged spec's Required list stays Create's alone, so an
-// update-required-only property is Optional (settable) rather than Required at
-// create time.
+// operation's request body carries into the create request spec. Without them,
+// their descriptions would be dropped and settable fields would become
+// response-only Computed attributes. The resource is one model for create and
+// update — the wired bodies marshal the whole model, and modelToJSONMap omits
+// null values — so an update-only property left unset is simply not sent on
+// create. Create stays authoritative: a property present in both keeps the
+// Create body's shape and description, and the merged spec's Required list
+// stays Create's alone, so an update-required-only property is Optional
+// (settable) rather than Required at create time.
 func mergeUpdateRequestSpec(create *SchemaSpec, update *Operation) *SchemaSpec {
 	if update == nil || update.RequestSchema == nil {
 		return create
@@ -1718,44 +1816,31 @@ func ObjectSchemaFromSpec(spec *SchemaSpec) ir.ObjectSchemaIR {
 // ObjectSchemaFromSpecWithDiagnostics is ObjectSchemaFromSpec that appends
 // fail-loud diagnostics to diags (a nil diags is allowed and simply suppresses
 // emission). It emits a Warning when two distinct properties sanitize to the
-// same Terraform attribute name (e.g. "fooBar" and "foo_bar"), dropping the
-// later property so the schema never carries duplicate attributes (H-3).
+// same Terraform attribute name (e.g. "fooBar" and "foo_bar") and one of them
+// gets another one.
 func ObjectSchemaFromSpecWithDiagnostics(spec *SchemaSpec, diags *diagnostics.Diagnostics) ir.ObjectSchemaIR {
 	if spec == nil || len(spec.Properties) == 0 {
 		return ir.ObjectSchemaIR{}
 	}
-	names := make([]string, 0, len(spec.Properties))
-	for name := range spec.Properties {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	attrs := make([]ir.AttributeIR, 0, len(names))
-	seen := make(map[string]string, len(names))
-	for _, name := range names {
-		snake := SanitizeAttributeName(name)
-		if prev, dup := seen[snake]; dup {
-			if diags != nil {
-				*diags = diags.Append(diagnostics.Diagnostic{
-					Severity: diagnostics.Warning,
-					Summary:  "duplicate attribute after name normalization",
-					Detail:   fmt.Sprintf("properties %q and %q both normalize to %q; dropping %q", prev, name, snake, name),
-				})
-			}
-			continue
-		}
-		seen[snake] = name
-		attrs = append(attrs, ir.AttributeIR{
-			Name:        snake,
+	attrs := make([]ir.AttributeIR, 0, len(spec.Properties))
+	names := modelAttributeNames(spec.Properties)
+	warnRenames(diags, "properties of a list resource", names)
+	for _, name := range sortedKeys(spec.Properties) {
+		attr := ir.AttributeIR{
+			Name:        names[name],
+			WireName:    renamedWireName(name, names[name]),
 			Computed:    true,
 			Schema:      schemaIRFromSpecRecursive(spec.Properties[name]),
 			Description: spec.Properties[name].Description,
-		})
+		}
+		applyPropertyFlags(&attr, spec.Properties[name])
+		attrs = append(attrs, attr)
 	}
 	return ir.ObjectSchemaIR{Attributes: attrs}
 }
 
 // DataSourceSchema builds the object schema for a data source inferred from a
-// read operation (REMAINING_GAPS §4). Path, query, and header parameters become
+// read operation. Path, query, and header parameters become
 // practitioner-set input attributes — Required for path parameters and required
 // query/header parameters, Optional otherwise — and the response body's
 // properties become Computed output attributes. When a parameter and a response
@@ -1781,6 +1866,7 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 	renames := parentPathParamRenames([]string{op.Path}, func(snake string) bool {
 		return responseHasServerAssigned(op.ResponseSchema, snake)
 	})
+	properties, names := dataSourceNames(op, renames, diags)
 	upsert := func(name string, mutate func(*ir.AttributeIR)) {
 		a := attrs[name]
 		a.Name = name
@@ -1791,9 +1877,7 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 	// Input attributes from path/query/header parameters. Path parameters are
 	// always required: the instance cannot be identified without them.
 	for _, p := range op.Parameters {
-		switch strings.ToLower(p.In) {
-		case "path", "query", "header":
-		default:
+		if !isInputParameter(p) {
 			continue
 		}
 		// SanitizeAttributeName (not bare ToSnakeCase) so a parameter whose
@@ -1805,16 +1889,20 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 		// root attribute that fails provider schema validation at runtime, and
 		// diverged from the response-property path (which already sanitized),
 		// so a param and response prop of the same name became two attributes
-		// instead of one (L-102).
-		snake, isRenamed := dataSourceParamAttributeName(p, renames)
+		// instead of one.
+		snake, isRenamed := dataSourceParamAttributeName(p, renames, names)
 		upsert(snake, func(a *ir.AttributeIR) {
 			priorDescription := a.Description
-			a.Schema = paramSchemaIR(p.In, p.Type, p.ItemsType, p.Style, diags, p.Name)
+			if a.Name != "" && a.WireName == p.Name {
+				warnSameParameter(diags, op, p, snake)
+			}
+			a.Schema = parameterSchema(p, diags)
 			a.WireName = p.Name
+			a.Parameter = p.Name
 			markRenamedPathParam(a, isRenamed, p.Name)
 			a.Description = preferDescription(a.Description, p.Description)
 			// A deprecated parameter surfaces as a deprecated input attribute so
-			// the flag reaches the generated schema (M-10). OpenAPI carries no
+			// the flag reaches the generated schema. OpenAPI carries no
 			// message with the boolean, so a fixed honest message is used.
 			if p.Deprecated {
 				a.Deprecated = true
@@ -1825,38 +1913,16 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 				a.Required = true
 				a.Optional = false
 			case !a.Required:
-				// No prior required param (e.g. a path param) of the same sanitized
-				// name: this optional query/header param is a plain Optional input.
+				// No prior required param (e.g. a path param) of the same name: this optional query/header param is a plain Optional input.
 				a.Optional = true
 				a.Required = false
 			default:
-				// An optional query/header param whose sanitized name collides with
-				// an already-Required attribute — typically a path param of the same
-				// name. GitLab's GET /api/v4/projects/{id}/terraform/state/{name}
-				// declares a path param `id` (required) and a query param `ID`
-				// (optional); both normalize to "id". Setting Optional alongside the
-				// existing Required yields an invalid "Required+Optional" attribute
-				// that the framework rejects at schema-load time and poisons the
-				// whole provider. Keep the attribute Required (the path param is the
-				// essential instance identifier) and surface the dropped optional
-				// param as a fail-loud warning so it is not lost silently.
+				// An optional parameter with the name of a required one in another
+				// location. An attribute cannot be both Required and Optional, so
+				// it stays Required, and the optional parameter gets the same
+				// value (warnSameParameter). Its description is of the other use.
 				a.Optional = false
-				// The dropped parameter contributes nothing to the surviving
-				// attribute, including its prose: labeling the kept parameter
-				// with the discarded one's description would misdocument it.
 				a.Description = priorDescription
-				if diags != nil {
-					*diags = append(*diags, diagnostics.Diagnostic{
-						Severity: diagnostics.Warning,
-						Summary:  "optional data source parameter dropped: name collides with a required parameter",
-						Detail: fmt.Sprintf(
-							"The optional %s parameter %q normalizes to the same attribute name (%q) "+
-								"as an existing required (path) parameter. To avoid an invalid "+
-								"Required+Optional attribute, it is not exposed as a separate input; "+
-								"the required parameter's attribute is kept instead.",
-							p.In, p.Name, snake),
-					})
-				}
 			}
 		})
 	}
@@ -1867,26 +1933,12 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 	// attribute is both a practitioner-set filter and a refreshed output. A
 	// Required input that the response also returns stays Required (the
 	// practitioner supplies the value; the response echoes it) — never
-	// Required+Computed, which the framework rejects (G15).
-	if op.ResponseSchema != nil && len(op.ResponseSchema.Properties) > 0 {
-		for propName, prop := range op.ResponseSchema.Properties {
-			snake := SanitizeAttributeName(propName)
-			upsert(snake, func(a *ir.AttributeIR) {
-				a.Schema = schemaIRFromSpecRecursive(prop)
-				a.WireName = propName
-				// A response property that merges with a same-named parameter
-				// keeps the parameter's description when it has none of its own.
-				a.Description = preferDescription(a.Description, prop.Description)
-				if !a.Required {
-					a.Computed = true
-				}
-			})
-		}
-	}
+	// Required+Computed, which the framework rejects.
+	addResponseProperties(attrs, properties, op, diags)
 
 	// A top-level oneOf/anyOf response (the read returns a union instance, e.g.
 	// Pet = oneOf[Cat, Dog]) carries no properties; surface it as a single
-	// Computed wrapper attribute carrying the union (D1) so the dynamic-union
+	// Computed wrapper attribute carrying the union so the dynamic-union
 	// strategy renders it as a discriminated SingleNestedAttribute.
 	if op.ResponseSchema != nil && (len(op.ResponseSchema.OneOf) > 0 || len(op.ResponseSchema.AnyOf) > 0) {
 		wrapper := unionWrapperAttribute(*op.ResponseSchema)
@@ -1894,18 +1946,18 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 			a.Schema = wrapper.Schema
 			a.Description = preferDescription(a.Description, wrapper.Description)
 			a.Computed = true
+			a.WholeBody = true
 		})
 	}
 
 	// An array response (a list endpoint) carries no object properties; instead
 	// it contributes a single Computed `items` List attribute whose element type
 	// is the array's item schema, so a list data source exposes the collection as
-	// state and the generator can wire its Read to fetch (and paginate) the pages
-	// (REMAINING_GAPS §2/§4). Object-wrapped arrays (e.g. {"items": [...],
-	// "next": ...}) are not modeled here: their container path is ambiguous
-	// without a convention, so they fall through to the object-property branch
-	// above when the wrapper object's properties are present, and otherwise stay
-	// honestly scaffolded.
+	// state and the generator can wire its Read to fetch (and paginate) the
+	// pages. Object-wrapped arrays (e.g. {"items": [...], "next": ...}) are not
+	// modeled here: their container path is ambiguous without a convention, so
+	// they fall through to the object-property branch above when the wrapper
+	// object's properties are present, and otherwise stay honestly scaffolded.
 	if op.ResponseSchema != nil && strings.EqualFold(op.ResponseSchema.Type, "array") && op.ResponseSchema.Items != nil {
 		elem := schemaIRFromSpecRecursive(*op.ResponseSchema.Items)
 		// uniqueItems: true on the array response yields a Set attribute; the
@@ -1928,12 +1980,116 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 		})
 	}
 
+	addWholeResponse(attrs, op.ResponseSchema)
+
 	out := make([]ir.AttributeIR, 0, len(attrs))
 	for _, a := range attrs {
 		out = append(out, a)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return ir.ObjectSchemaIR{Attributes: out}
+}
+
+// dataSourceNames returns the attribute names of the response properties and of
+// the parameters of a data source, without those in renames.
+func dataSourceNames(op Operation, renames map[string]string, diags *diagnostics.Diagnostics) (map[string]string, *parameterNames) {
+	var properties map[string]string
+	if op.ResponseSchema != nil {
+		properties = modelAttributeNames(op.ResponseSchema.Properties)
+	}
+	warnRenames(diags, "response properties of a data source", properties)
+	var inputs []Parameter
+	for _, p := range op.Parameters {
+		_, renamed := renames[p.Name]
+		if isInputParameter(p) && (!renamed || !strings.EqualFold(p.In, "path")) {
+			inputs = append(inputs, p)
+		}
+	}
+	names := newParameterNames(inputs, properties)
+	if op.ResponseSchema != nil {
+		if strings.EqualFold(op.ResponseSchema.Type, "array") {
+			names.reserve("items")
+		}
+		if len(op.ResponseSchema.unionMembers()) > 0 {
+			names.reserve(unionWrapperAttribute(*op.ResponseSchema).Name)
+		}
+	}
+	warnRenames(diags, "parameters of a data source", names.withoutProperties(properties))
+	return properties, names
+}
+
+// addResponseProperties adds the response properties of a data source to attrs.
+func addResponseProperties(attrs map[string]ir.AttributeIR, properties map[string]string, op Operation, diags *diagnostics.Diagnostics) {
+	for _, propName := range sortedKeys(properties) {
+		prop := op.ResponseSchema.Properties[propName]
+		schema := schemaIRFromSpecRecursive(prop)
+		attr, isInput := attrs[properties[propName]]
+		if isInput && !sameAttributeType(attr.Schema, schema) {
+			separateOutput(attrs, properties, attr, propertyAttribute("", propName, prop, schema), op, diags)
+			continue
+		}
+		attr.Name = properties[propName]
+		attr.Schema = schema
+		attr.WireName = propName
+		// A response property that merges with a same-named parameter
+		// keeps the parameter's description when it has none of its own.
+		attr.Description = preferDescription(attr.Description, prop.Description)
+		applyPropertyFlags(&attr, prop)
+		if !attr.Required {
+			attr.Computed = true
+		}
+		attrs[attr.Name] = attr
+	}
+}
+
+// separateOutput adds output, the attribute of a response property, next to
+// input, a parameter with the same attribute name but another type. Such a
+// parameter only names what the response describes, such as the key of an
+// embedded object. It needs an attribute that the configuration can set and
+// that a request can send.
+func separateOutput(attrs map[string]ir.AttributeIR, properties map[string]string, input, output ir.AttributeIR, op Operation, diags *diagnostics.Diagnostics) {
+	used := nameSet{"": false}
+	for name := range attrs {
+		used.add(name)
+	}
+	for _, name := range properties {
+		used.add(name)
+	}
+	output.Name = used.unused(input.Name + "_response")
+	output.ForceNew, output.Computed, output.WireDirection = false, true, ir.WireResponse
+	input.WireDirection = ir.WireRequest
+	attrs[input.Name], attrs[output.Name] = input, output
+	(*schemaReport)(nil).add(diags, diagnostics.Warning, parser.SourceLocation{}, "Parameter and response types conflict",
+		fmt.Sprintf("The parameter %q of operation %q has another type than the response property %q. "+
+			"The attribute %q is for the parameter, and the computed attribute %q has the value of the response.",
+			input.Parameter, op.OperationID, output.WireName, input.Name, output.Name))
+}
+
+// addWholeResponse adds the attribute for a response that has neither
+// properties, alternatives nor elements that attributes could stand for: a
+// string, number or boolean, a map, or an object the spec says nothing about.
+func addWholeResponse(attrs map[string]ir.AttributeIR, r *SchemaSpec) {
+	if r == nil || len(r.Properties)+len(r.OneOf)+len(r.AnyOf) > 0 || strings.EqualFold(r.Type, "array") {
+		return
+	}
+	name := WholeResponseName(func(name string) bool { _, taken := attrs[name]; return taken })
+	attrs[name] = ir.AttributeIR{
+		Name:        name,
+		Schema:      schemaIRFromSpecRecursive(*r),
+		Description: r.Description,
+		Computed:    true,
+		WholeBody:   true,
+	}
+}
+
+// WholeResponseName returns the name of the attribute that stands for a whole
+// response: "result", or a name derived from it if that is taken.
+func WholeResponseName(taken func(string) bool) string {
+	name := "result"
+	for taken(name) {
+		name = "response_" + name
+	}
+	return name
 }
 
 // ListResourceConfigSchema builds the config (filter) schema for a list
@@ -1944,18 +2100,33 @@ func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSch
 // parameters are Optional. Without these input attributes a list resource whose
 // collection path carries parameters could never resolve its path substitutions
 // against the config schema and would stay an honest scaffold even when the
-// response schema is present (PROJECT_DESIGN §23).
+// response schema is present.
 func ListResourceConfigSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSchemaIR {
-	attrs := make([]ir.AttributeIR, 0, len(op.Parameters))
+	var inputs []Parameter
 	for _, p := range op.Parameters {
-		switch strings.ToLower(p.In) {
-		case "path", "query", "header":
-		default:
+		if isInputParameter(p) {
+			inputs = append(inputs, p)
+		}
+	}
+	names := newParameterNames(inputs, nil)
+	warnRenames(diags, "parameters of a list resource", names.names)
+	attrs := make([]ir.AttributeIR, 0, len(inputs))
+	index := make(map[string]int, len(inputs))
+	for _, p := range inputs {
+		name := names.names[p.Name]
+		if i, ok := index[name]; ok {
+			warnSameParameter(diags, op, p, name)
+			if p.Required {
+				attrs[i].Required, attrs[i].Optional = true, false
+			}
 			continue
 		}
+		index[name] = len(attrs)
 		attr := ir.AttributeIR{
-			Name:        SanitizeAttributeName(p.Name),
-			Schema:      paramSchemaIR(p.In, p.Type, p.ItemsType, p.Style, diags, p.Name),
+			Name:        name,
+			WireName:    renamedWireName(p.Name, name),
+			Parameter:   p.Name,
+			Schema:      parameterSchema(p, diags),
 			Description: p.Description,
 		}
 		if p.Required || strings.EqualFold(p.In, "path") {
@@ -1964,7 +2135,7 @@ func ListResourceConfigSchema(op Operation, diags *diagnostics.Diagnostics) ir.O
 			attr.Optional = true
 		}
 		// A deprecated parameter surfaces as a deprecated filter attribute so the
-		// flag reaches the generated schema (M-10).
+		// flag reaches the generated schema.
 		if p.Deprecated {
 			attr.Deprecated = true
 			attr.DeprecationMessage = "This parameter is deprecated."
@@ -2012,31 +2183,49 @@ func paramSchemaIR(in, typeStr, itemsTypeStr, style string, diags *diagnostics.D
 						paramName, itemsTypeStr),
 				})
 			}
-			if style != "" && !strings.EqualFold(style, "form") {
+			if _, ok := parser.QueryArraySeparator(style, nil); !ok {
 				*diags = append(*diags, diagnostics.Diagnostic{
 					Severity: diagnostics.Warning,
-					Summary:  "array query parameter serialized as repeated form values regardless of declared style",
+					Summary:  "array query parameter serialized as repeated values regardless of declared style",
 					Detail: fmt.Sprintf(
-						"The query parameter %q declares serialization style %q, but the generated "+
-							"provider always serializes an array query parameter as repeated form "+
-							"values (style: form, explode: true, i.e. `?name=a&name=b`). Values are "+
-							"sent correctly only when the API accepts the default form encoding.",
+						"The query parameter %q declares serialization style %q, which does not define how "+
+							"an array is written. The generated provider repeats the parameter for each "+
+							"element (style: form, explode: true, i.e. `?name=a&name=b`), which is correct "+
+							"only when the API accepts that encoding.",
 						paramName, style),
 				})
 			}
 		}
 		return ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.List, ElementType: elem}}
 	}
-	switch strings.ToLower(strings.TrimSpace(typeStr)) {
+	switch typ := strings.ToLower(strings.TrimSpace(typeStr)); typ {
 	case "integer":
 		return ir.SchemaIR{Type: ir.TypeInt}
 	case "number":
 		return ir.SchemaIR{Type: ir.TypeFloat}
 	case "boolean":
 		return ir.SchemaIR{Type: ir.TypeBool}
-	default:
-		return ir.SchemaIR{Type: ir.TypeString}
+	case "object", "array":
+		if typ == "object" && strings.EqualFold(in, "query") && style != "" {
+			return ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.Map, ElementType: ir.SchemaIR{Type: ir.TypeString}}}
+		}
+		if in != "" {
+			warn(diags, "Parameter has to be written as text", fmt.Sprintf(
+				"The %s parameter %q is an %s, which is sent as a single value here. Its attribute is a string, "+
+					"and has to be set to the text that the API expects.", strings.ToLower(in), paramName, typ))
+		}
 	}
+	return ir.SchemaIR{Type: ir.TypeString}
+}
+
+// parameterSchema returns the schema of the attribute for p. A single value
+// keeps its constraints: it is checked before it is sent.
+func parameterSchema(p Parameter, diags *diagnostics.Diagnostics) ir.SchemaIR {
+	s := paramSchemaIR(p.In, p.Type, p.ItemsType, p.Style, diags, p.Name)
+	if p.Schema != nil {
+		useRequestConstraints(&s, *p.Schema)
+	}
+	return s
 }
 
 // isScalarItemType reports whether a parameter items type string is a scalar
@@ -2050,11 +2239,13 @@ func isScalarItemType(itemsTypeStr string) bool {
 	return false
 }
 
-// resourceStateSpec selects the SchemaSpec that best represents a single resource
-// instance: the Read response body, then the Create response body, then the
-// Create request body. Returns nil when none carry a schema.
 // resourceStateSpec returns the schema the resource's state shape is derived
-// from. A normal resource's read response is the instance shape, so it wins.
+// from, or nil if no operation has one. A normal resource's read response is
+// the instance shape, so it wins, followed by the create response and the
+// create request. A response without any properties, such as a list of
+// strings, cannot describe an instance, so another operation that can comes
+// first.
+//
 // A child resource (childRead) is the exception: its read is a parent GET whose
 // response is the parent object, not the child, so the state shape must come
 // from the create request body (the child's own shape) instead — otherwise the
@@ -2062,17 +2253,34 @@ func isScalarItemType(itemsTypeStr string) bool {
 // exposing the port filter's "port" and "rules" instead of the rule's
 // "ruleId"/"matches").
 func resourceStateSpec(c ResourceCRUD, childRead bool) *SchemaSpec {
-	if childRead && c.Create != nil && c.Create.RequestSchema != nil {
-		return c.Create.RequestSchema
+	var candidates []*SchemaSpec
+	if childRead && c.Create != nil {
+		candidates = append(candidates, c.Create.RequestSchema)
 	}
-	if c.Read != nil && c.Read.ResponseSchema != nil {
-		return c.Read.ResponseSchema
+	if c.Read != nil {
+		candidates = append(candidates, c.Read.ResponseSchema)
 	}
-	if c.Create != nil && c.Create.ResponseSchema != nil {
-		return c.Create.ResponseSchema
+	if c.Create != nil {
+		candidates = append(candidates, c.Create.ResponseSchema, c.Create.RequestSchema)
 	}
-	if c.Create != nil && c.Create.RequestSchema != nil {
-		return c.Create.RequestSchema
+	var first *SchemaSpec
+	for _, spec := range candidates {
+		if spec == nil {
+			continue
+		}
+		// A "get one" read that returns a single-array response wrapper (e.g.
+		// {"Policies": [{...}]}) is flattened by UnwrapResponseEnvelope to an
+		// array schema. The resource represents a single instance, so the
+		// instance's shape is the array's items, not the collection itself.
+		if strings.EqualFold(spec.Type, "array") && spec.Items != nil {
+			spec = spec.Items
+		}
+		if len(spec.Properties) > 0 || len(spec.unionMembers()) > 0 {
+			return spec
+		}
+		if first == nil {
+			first = spec
+		}
 	}
-	return nil
+	return first
 }

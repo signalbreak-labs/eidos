@@ -1,0 +1,41 @@
+package provider
+
+import (
+	"fmt"
+	"testing"
+)
+import (
+	providerserver "github.com/hashicorp/terraform-plugin-framework/providerserver"
+	tfprotov6 "github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	resource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+func testAccNotifMetaConfigResourceConfig(serverURL string, name string) string {
+	return fmt.Sprintf("provider \"composite-upsert-api\" {\n  endpoint = \"%s\"\n}\nresource \"composite-upsert-api_notif_meta_config\" \"example\" {\n  enabled = %s\n  notif_type = \"example\"\n  task_id = \"example\"\n}\n", serverURL, name)
+}
+
+// newNotifMetaConfigResourceMockServer starts an API with the operations of NotifMetaConfigResource.
+func newNotifMetaConfigResourceMockServer() *mockServer {
+	server := newMockServer()
+	server.create = mockOperation{method: "PUT", path: "/notification/event/notifMetaConfig/{notif_type}/{task_id}", status: 200}
+	server.read = mockOperation{method: "GET", path: "/notification/event/notifMetaConfig/{notif_type}/{task_id}", status: 200}
+	server.update = mockOperation{method: "PUT", path: "/notification/event/notifMetaConfig/{notif_type}/{task_id}", status: 200}
+	server.remove = mockOperation{method: "DELETE", path: "/notification/event/notifMetaConfig/{notif_type}/{task_id}", status: 204}
+	server.identifier = []string{"id"}
+	server.newIdentifier = "example-id"
+	server.properties = map[string][]string{"id": []string{"id"}, "notif_type": []string{"notifType"}, "task_id": []string{"taskId"}}
+	return server
+}
+
+// testAccNotifMetaConfigResourceCase creates, updates, imports and destroys the resource.
+func testAccNotifMetaConfigResourceCase(server *mockServer) resource.TestCase {
+	return resource.TestCase{ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"composite-upsert-api": providerserver.NewProtocol6WithError(New("test")())}, CheckDestroy: server.checkDestroy, Steps: []resource.TestStep{resource.TestStep{Config: testAccNotifMetaConfigResourceConfig(server.URL, "true"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("composite-upsert-api_notif_meta_config.example", "id"), resource.TestCheckResourceAttr("composite-upsert-api_notif_meta_config.example", "enabled", "true"))}, resource.TestStep{Config: testAccNotifMetaConfigResourceConfig(server.URL, "false"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttrSet("composite-upsert-api_notif_meta_config.example", "id"), resource.TestCheckResourceAttr("composite-upsert-api_notif_meta_config.example", "enabled", "false"))}, resource.TestStep{ResourceName: "composite-upsert-api_notif_meta_config.example", ImportState: true, ImportStateIdFunc: importID("composite-upsert-api_notif_meta_config.example", ":", "notif_type", "task_id"), ImportStateVerify: true, ImportStateVerifyIdentifierAttribute: "task_id"}}}
+}
+
+// TestAccNotifMetaConfigResourceLifecycle verifies create, update, delete, and import flows against a mock API.
+// It runs Terraform, so it is skipped unless TF_ACC is set (see make testacc).
+func TestAccNotifMetaConfigResourceLifecycle(t *testing.T) {
+	server := newNotifMetaConfigResourceMockServer()
+	defer server.Close()
+	resource.Test(t, testAccNotifMetaConfigResourceCase(server))
+}

@@ -3,157 +3,180 @@
     {
       "path": ".github/workflows/release.yml",
       "reason": "GitHub Actions release workflow",
-      "body_hash": "ae42673ed8ab3eaf"
+      "sha256": "6c8784e7f44b580d2de9201cc69fe69b034fd81d1eb874acf0419d61acdabd3c",
+      "same_as": "mycloud"
     },
     {
       "path": ".goreleaser.yml",
       "reason": "GoReleaser release configuration",
-      "body_hash": "af8dd61e9c6f284c"
+      "sha256": "ae060e21217dc255744c2b6e2de9fcdc0fa9423832819571b0fdad3368d68970",
+      "same_as": "mycloud"
     },
     {
       "path": "GNUmakefile",
       "reason": "build and test automation",
-      "body_hash": "771e0e9e2aefba94"
+      "sha256": "8ff8104d8cb16d7fd5f80861ce1f11f55241c54eb8361fb59f2f04912f7d2e88",
+      "same_as": "mycloud"
     },
     {
       "path": "README.md",
       "reason": "provider overview and usage guide",
-      "body_hash": "94ea745a3951313b"
+      "sha256": "a14f8313acb3a10f635aa75affa63b5dd6b2559934df7c6c8acf0050cc5f6573"
     },
     {
       "path": "docs/actions/create_department.md",
       "reason": "documentation for action create_department",
-      "body_hash": "2cabade9059d58f2"
+      "sha256": "d2b486ee0c7f805407695824c0f7734d3a5e81bf352998b053caa38f0487eca6"
     },
     {
       "path": "docs/data-sources/list_departments.md",
       "reason": "documentation for data source list_departments",
-      "body_hash": "a001c2e5012189b8"
+      "sha256": "8eb95b1dbb33cf45a65ffc3bb182f9927fce19846b2050a090d44fe7e54b1e08"
     },
     {
       "path": "docs/index.md",
       "reason": "provider overview and authentication guide",
-      "body_hash": "8bd0dd2834c82a5b"
+      "sha256": "e216aad31cbf26477108c29b5ee2e6d2f0cfeac96523456a525af5dd66aa2490"
     },
     {
       "path": "examples/actions/create_department/action.tf",
       "reason": "example for action create_department",
-      "body_hash": "88ecd001dcdc1130"
+      "sha256": "f219c531ec0f8dd577535ca732606001a70bcc9dc35c75fd799584c5498e9f43"
     },
     {
       "path": "examples/data-sources/list_departments/data-source.tf",
       "reason": "example for data source list_departments",
-      "body_hash": "e9d9ff779a182545"
+      "sha256": "f793b78326eac4d6ada235972c568ab242dafe5f4766f9dbea6415bd1164f47c"
     },
     {
       "path": "generator.yaml",
       "reason": "generated generator configuration",
-      "body_hash": "a6f8e2b7868731f0"
+      "sha256": "f975ea02c49a4269c932537ca6608791b79ae928c2d53f936249e449842fcc07"
     },
     {
       "path": "go.mod",
       "reason": "Go module definition",
-      "body_hash": "bc3c0b497547a138"
+      "sha256": "f7ae4506cc5c1d6fd5ccf8f443ff06bb85be67a62152b68f6183d53cf8aaf483",
+      "same_as": "mycloud-data"
     },
     {
       "path": "internal/client/client.go",
       "reason": "generated HTTP client",
-      "body_hash": "b9f31b28016f3c61"
+      "sha256": "f92f77860077ea0610d8f6bb77fdbca9d54caba40df26b5e4221233b0eff6339",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/client_test.go",
       "reason": "generated HTTP client unit tests",
-      "body_hash": "940d24cf1640184b"
+      "sha256": "176917594d8bc35f9062b70a0142643347153b8477e535ee6607adccf5cc00d1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/errors.go",
       "reason": "typed API error helpers",
-      "body_hash": "7b69b0dda148a6d5"
+      "sha256": "0150e7fcdcb9e12c7e4106bf1a6ff6f33c20ea4f091d8038b1d63fc6777c2182",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging.go",
       "reason": "request/response trace logging",
-      "body_hash": "9defaf534cc08195"
+      "sha256": "b30898112ee5f5bad6513b73f2f13552b4036363b26b378b7e400922fa1605e1",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/logging_test.go",
       "reason": "trace logging unit tests",
-      "body_hash": "3d1b897c8a09d762"
-    },
-    {
-      "path": "internal/client/models.go",
-      "reason": "request/response model structs",
-      "body_hash": "1efd23827e83c14f"
+      "sha256": "8551156e0f55dd5a9de7a2847cac35d26845989c2afbca4c5ab022a405554af2",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/pagination.go",
       "reason": "pagination helpers",
-      "body_hash": "6c9d24e71e7e339c"
+      "sha256": "efc5d309b5451f0d50fb6a8193ba51e9bf706033543dd64cc9a31beb73a9a1ae",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/client/retry.go",
       "reason": "retry logic with exponential backoff",
-      "body_hash": "bf53c919903fb008"
+      "sha256": "f5a0f1f5fd588e018cd4d2059e962a0a2bea581fb5f4e70849feedb088336252",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/action_create_department.go",
       "reason": "action circular-references-api_create_department",
-      "body_hash": "ce35cf311990aed5"
+      "sha256": "4aff99665fe6d435408a29a7cc2a6345e4d2b7d0788377cb52e21da8ace8eb9f"
     },
     {
       "path": "internal/provider/action_create_department_remote_test.go",
       "reason": "coverage tests for action create_department remote helper",
-      "body_hash": "a3298257f5bfd0c3"
+      "sha256": "313215d893ca414c7675a6a825fe410e9c9e9f97a5b2200eb8c04f42d6d9966d"
     },
     {
       "path": "internal/provider/data_source_list_departments.go",
       "reason": "data source circular-references-api_list_departments",
-      "body_hash": "51cc4dbd0e3cb276"
+      "sha256": "4ecb5999c01edac14814ed918332a89c7f2450b8a7064e669f80b284f1c1bd8e"
     },
     {
       "path": "internal/provider/data_source_list_departments_remote_test.go",
       "reason": "coverage tests for data source list_departments remote helpers",
-      "body_hash": "68edf7e0ca13bd41"
+      "sha256": "175ffb8d862313141d20ae044656d88c3b60f2d6a506196e7078779a9c2991e0"
     },
     {
       "path": "internal/provider/data_source_list_departments_test.go",
       "reason": "unit tests for data source list_departments",
-      "body_hash": "e279fb850a627a8b"
+      "sha256": "c89b74fd99e75b519976b913c532c85e63ecc44fd003c2acfe9934b92a25b538"
     },
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "body_hash": "48cbe188bac8e3d8"
+      "sha256": "8d93f3d0c343b447e49a6999236d95680add653ff1942cd52f422bc34dc6b6b4",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/provider.go",
       "reason": "provider schema and registration",
-      "body_hash": "4dfe958a2ebd073b"
+      "sha256": "02e86bb32e303f1c261c908b96587997c7989e6b2e51d3ee86af6768e9451037"
     },
     {
       "path": "internal/provider/provider_test.go",
       "reason": "provider-level unit tests",
-      "body_hash": "cd4c593389b45055"
+      "sha256": "2649eb881372ae6ac6afc45ed1e7f135bfccafcda474cbd286a5ff62e5f6d297",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/request_check_test.go",
+      "reason": "checks of the requests in coverage tests",
+      "sha256": "58965a9e721b98f830ef83c37afeaf18da405a25bc90579e9900e49675f1fe25",
+      "same_as": "mycloud"
     },
     {
       "path": "internal/provider/testing_helpers_test.go",
       "reason": "shared httptest helpers for coverage tests",
-      "body_hash": "4eedb7e7bec970e0"
+      "sha256": "cd692a67cbfbf5ff35113cbb8a9c68a89c21d95f6a4d4722b71874e2144a9d3c",
+      "same_as": "complex-polymorphism"
     },
     {
       "path": "internal/provider/validators.go",
       "reason": "custom schema validators",
-      "body_hash": "94a192299dab9088"
+      "sha256": "783c0b154279a6e9ef28c94686e5fdc3bea0b7ab4f64646a40ebbb3c20146f16",
+      "same_as": "mycloud"
+    },
+    {
+      "path": "internal/provider/wire_names.go",
+      "reason": "API names of nested attributes",
+      "sha256": "2fa25d018e49438a1dced2b345474da8826c7f92db5bd4a0d6db95331ad8409a"
     },
     {
       "path": "main.go",
       "reason": "provider server entrypoint",
-      "body_hash": "771dd1c73db94ebc"
+      "sha256": "0261d3b8146e7eb62d44595a9d15e09f0936f5cfbae37c9b9e0813d20f1978ef",
+      "same_as": "complex-polymorphism"
     },
     {
       "path": "terraform-registry-manifest.json",
       "reason": "Terraform Registry manifest",
-      "body_hash": "76ac85aa7f3a523b"
+      "sha256": "f809ab383cca0a5f83072981c64208cbd7fa67e986a86ee02dd2c82333221e32",
+      "same_as": "mycloud"
     }
   ]
 }

@@ -1,0 +1,21 @@
+---
+page_title: "circular-references-api_create_department Action - circular-references-api"
+subcategory: ""
+description: |-
+  Create a department
+---
+
+# circular-references-api_create_department Action
+
+Create a department
+
+-> **Note:** This action requires Terraform 1.14 or later. Standalone actions are invoked with `terraform apply -invoke=action.<type>.<name>` (or attached to a resource lifecycle `action_trigger`); a plain `terraform apply` does not invoke a standalone action block.
+
+## Example Usage
+
+```terraform
+action "circular-references-api_create_department" "example" {
+  config {
+  }
+}
+```

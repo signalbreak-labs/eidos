@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -72,13 +73,13 @@ func objectSpec() map[string]any {
 	}
 }
 
-// TestInspect_ObjectSpec verifies eidos/inspect accepts a parsed object spec and
+// TestInspect_ObjectSpec verifies eidos_inspect accepts a parsed object spec and
 // reports the inferred resources. Previously the input schema typed spec as a
 // string, so the MCP SDK rejected an object with "has type object, want string"
-// and the tool returned an empty resources array (M-83).
+// and the tool returned an empty resources array.
 func TestInspect_ObjectSpec(t *testing.T) {
 	client := connectTestClient(t)
-	raw := callTool(t, client, "eidos/inspect", map[string]any{
+	raw := callTool(t, client, "eidos_inspect", map[string]any{
 		"spec": objectSpec(),
 	})
 	t.Logf("inspect(object spec) => %s", raw)
@@ -94,11 +95,11 @@ func TestInspect_ObjectSpec(t *testing.T) {
 	}
 }
 
-// TestGenerate_ObjectSpec verifies eidos/generate accepts a parsed object spec
-// in dry-run mode (M-83).
+// TestGenerate_ObjectSpec verifies eidos_generate accepts a parsed object spec
+// in dry-run mode.
 func TestGenerate_ObjectSpec(t *testing.T) {
 	client := connectTestClient(t)
-	raw := callTool(t, client, "eidos/generate", map[string]any{
+	raw := callTool(t, client, "eidos_generate", map[string]any{
 		"spec":   objectSpec(),
 		"dryRun": true,
 	})
@@ -115,11 +116,11 @@ func TestGenerate_ObjectSpec(t *testing.T) {
 	}
 }
 
-// TestValidateSchemas_ObjectSpec verifies eidos/validate-schemas accepts a
-// parsed object spec (M-83).
+// TestValidateSchemas_ObjectSpec verifies eidos_validate_schemas accepts a
+// parsed object spec.
 func TestValidateSchemas_ObjectSpec(t *testing.T) {
 	client := connectTestClient(t)
-	raw := callTool(t, client, "eidos/validate-schemas", map[string]any{
+	raw := callTool(t, client, "eidos_validate_schemas", map[string]any{
 		"spec": objectSpec(),
 	})
 	t.Logf("validate-schemas(object spec) => %s", raw)
@@ -132,11 +133,11 @@ func TestValidateSchemas_ObjectSpec(t *testing.T) {
 	}
 }
 
-// TestOverridePreview_ObjectSpec verifies eidos/override-preview accepts a
-// parsed object spec alongside a config (M-83).
+// TestOverridePreview_ObjectSpec verifies eidos_override_preview accepts a
+// parsed object spec alongside a config.
 func TestOverridePreview_ObjectSpec(t *testing.T) {
 	client := connectTestClient(t)
-	raw := callTool(t, client, "eidos/override-preview", map[string]any{
+	raw := callTool(t, client, "eidos_override_preview", map[string]any{
 		"spec":   objectSpec(),
 		"config": "provider:\n  name: petapi\n  version: \"0.1.0\"\n",
 	})
@@ -154,7 +155,7 @@ func TestOverridePreview_ObjectSpec(t *testing.T) {
 // write (which deliberately does not emit generator.yaml, IncludeConfig=false)
 // never deletes a generator.yaml a previous run recorded in the manifest. The
 // config is the caller's source-of-truth input, not a provider deliverable, so
-// stale-file cleanup must leave it alone (M-82).
+// stale-file cleanup must leave it alone.
 func TestGenerate_WriteModePreservesGeneratorYAML(t *testing.T) {
 	client := connectTestClient(t)
 	dir := t.TempDir()
@@ -173,7 +174,7 @@ func TestGenerate_WriteModePreservesGeneratorYAML(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	raw := callTool(t, client, "eidos/generate", map[string]any{
+	raw := callTool(t, client, "eidos_generate", map[string]any{
 		"spec":   regressionSpec,
 		"config": cfg,
 		"output": dir,
@@ -196,12 +197,12 @@ func TestGenerate_WriteModePreservesGeneratorYAML(t *testing.T) {
 	}
 }
 
-// TestGenerate_DryRunWritesNothing verifies that eidos/generate with dry_run
+// TestGenerate_DryRunWritesNothing verifies that eidos_generate with dry_run
 // (snake_case) plans files without writing anything to the output directory.
 func TestGenerate_DryRunWritesNothing(t *testing.T) {
 	client := connectTestClient(t)
 	dir := t.TempDir()
-	raw := callTool(t, client, "eidos/generate", map[string]any{
+	raw := callTool(t, client, "eidos_generate", map[string]any{
 		"spec":    regressionSpec,
 		"dry_run": true,
 		"output":  dir,
@@ -221,11 +222,11 @@ func TestGenerate_DryRunWritesNothing(t *testing.T) {
 }
 
 // TestGenerate_DryRunCamelCaseWritesNothing verifies the camelCase "dryRun"
-// alias (M-75) also plans without writing.
+// alias also plans without writing.
 func TestGenerate_DryRunCamelCaseWritesNothing(t *testing.T) {
 	client := connectTestClient(t)
 	dir := t.TempDir()
-	raw := callTool(t, client, "eidos/generate", map[string]any{
+	raw := callTool(t, client, "eidos_generate", map[string]any{
 		"spec":   regressionSpec,
 		"dryRun": true,
 		"output": dir,
@@ -244,8 +245,8 @@ func TestGenerate_DryRunCamelCaseWritesNothing(t *testing.T) {
 	}
 }
 
-// TestOverridePreview_FileURLConfig verifies eidos/override-preview resolves a
-// file:// config URL (M-76).
+// TestOverridePreview_FileURLConfig verifies eidos_override_preview resolves a
+// file:// config URL.
 func TestOverridePreview_FileURLConfig(t *testing.T) {
 	client := connectTestClient(t)
 	dir := t.TempDir()
@@ -254,7 +255,7 @@ func TestOverridePreview_FileURLConfig(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	raw := callTool(t, client, "eidos/override-preview", map[string]any{
+	raw := callTool(t, client, "eidos_override_preview", map[string]any{
 		"spec":   regressionSpec,
 		"config": "file://" + cfgPath,
 	})
@@ -272,13 +273,13 @@ func TestOverridePreview_FileURLConfig(t *testing.T) {
 // generation.dynamic_release.enabled: the emitted regenerate-and-release
 // workflow regenerates from generator.yaml (which carries the spec reference)
 // and appends the configured spec.path as an explicit --spec override instead
-// of the removed hardcoded "spec.yaml" default (M-84).
+// of the removed hardcoded "spec.yaml" default.
 func TestGenerate_DynamicReleaseWorkflow(t *testing.T) {
 	client := connectTestClient(t)
 	dir := t.TempDir()
 	remoteSpec := "https://api.example.com/v2/documentation/json"
 	cfg := "provider:\n  name: petapi\n  version: \"0.1.0\"\nspec:\n  path: " + remoteSpec + "\ngeneration:\n  dynamic_release:\n    enabled: true\n"
-	raw := callTool(t, client, "eidos/generate", map[string]any{
+	raw := callTool(t, client, "eidos_generate", map[string]any{
 		"spec":   regressionSpec,
 		"config": cfg,
 		"output": dir,
@@ -294,7 +295,7 @@ func TestGenerate_DynamicReleaseWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BUG: regenerate-and-release.yml not written: %v; files: %v", err, out.Files)
 	}
-	if !strings.Contains(string(content), "eidos generate --config generator.yaml --skip-build --output . --force --spec "+remoteSpec) {
+	if !strings.Contains(string(content), "SPEC_PATH: "+strconv.Quote(remoteSpec)) {
 		t.Errorf("BUG: workflow does not use --config generator.yaml with configured remote spec %q:\n%s", remoteSpec, string(content))
 	}
 }

@@ -1,0 +1,24 @@
+action "all-of-nesting-api_create_shipment" "example" {
+  config {
+    created_at = "example"
+    destination = {
+      city       = "example"
+      created_at = "example"
+      id         = "example"
+      street     = "example"
+    }
+    id = "example"
+    items = [{
+      created_at = "example"
+      id         = "example"
+      name       = "example"
+      weight     = 1.0
+    }]
+    origin = {
+      city       = "example"
+      created_at = "example"
+      id         = "example"
+      street     = "example"
+    }
+  }
+}

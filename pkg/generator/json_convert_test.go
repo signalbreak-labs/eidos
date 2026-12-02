@@ -1,16 +1,17 @@
 package generator
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
 	"github.com/signalbreak-labs/eidos/pkg/ir"
 )
 
-// TestRenderWireNames verifies that renderWireNames emits a deterministic,
+// TestWireNamesFile verifies that wireNamesFile emits a deterministic,
 // sorted wire-name map covering nested objects, lists of objects, and maps of
 // objects, keyed by the generated model struct name.
-func TestRenderWireNames(t *testing.T) {
+func TestWireNamesFile(t *testing.T) {
 	p := ir.ProviderIR{
 		DataSources: []ir.DataSourceIR{
 			{
@@ -65,11 +66,11 @@ func TestRenderWireNames(t *testing.T) {
 		},
 	}
 
-	body := renderWireNames(&p)
+	body := renderFile(t, wireNamesFile(&p))
 
 	// The model key is present and sorted.
 	if !strings.Contains(body, `"GetShipDataSourceModel": {`) {
-		t.Fatalf("renderWireNames missing model key:\n%s", body)
+		t.Fatalf("wireNamesFile missing model key:\n%s", body)
 	}
 
 	// Nested object attributes use their wire names.
@@ -80,8 +81,8 @@ func TestRenderWireNames(t *testing.T) {
 		`"modules.*.module_symbol": "moduleSymbol"`,
 		`"labels.*.display_name": "displayName"`,
 	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("renderWireNames missing %q:\n%s", want, body)
+		if !strings.Contains(strings.Join(strings.Fields(body), " "), want) {
+			t.Errorf("wireNamesFile missing %q:\n%s", want, body)
 		}
 	}
 
@@ -91,7 +92,7 @@ func TestRenderWireNames(t *testing.T) {
 		`"modules.*.capacity"`,
 	} {
 		if strings.Contains(body, notWant) {
-			t.Errorf("renderWireNames should omit %q:\n%s", notWant, body)
+			t.Errorf("wireNamesFile should omit %q:\n%s", notWant, body)
 		}
 	}
 
@@ -99,13 +100,23 @@ func TestRenderWireNames(t *testing.T) {
 	navIdx := strings.Index(body, `"nav.flight_mode"`)
 	sysIdx := strings.Index(body, `"nav.system_symbol"`)
 	if navIdx == -1 || sysIdx == -1 || navIdx > sysIdx {
-		t.Errorf("renderWireNames paths not sorted (flight_mode before system_symbol):\n%s", body)
+		t.Errorf("wireNamesFile paths not sorted (flight_mode before system_symbol):\n%s", body)
 	}
 }
 
-// TestRenderWireNamesEmpty verifies that models with no wire-name differences
+// renderFile returns the contents of a generated file.
+func renderFile(t *testing.T, f File) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := f.Render(&buf); err != nil {
+		t.Fatalf("render %s: %v", f.Path, err)
+	}
+	return buf.String()
+}
+
+// TestWireNamesFile_Empty verifies that models with no wire-name differences
 // are omitted entirely.
-func TestRenderWireNamesEmpty(t *testing.T) {
+func TestWireNamesFile_Empty(t *testing.T) {
 	p := ir.ProviderIR{
 		Actions: []ir.ActionIR{
 			{
@@ -118,8 +129,8 @@ func TestRenderWireNamesEmpty(t *testing.T) {
 			},
 		},
 	}
-	body := renderWireNames(&p)
+	body := renderFile(t, wireNamesFile(&p))
 	if strings.Contains(body, "DockShipActionModel") {
-		t.Errorf("renderWireNames should omit models with no wire-name differences:\n%s", body)
+		t.Errorf("wireNamesFile should omit models with no wire-name differences:\n%s", body)
 	}
 }

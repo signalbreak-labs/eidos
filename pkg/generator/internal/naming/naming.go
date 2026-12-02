@@ -6,6 +6,7 @@
 package naming
 
 import (
+	"go/token"
 	"strings"
 	"unicode"
 )
@@ -14,7 +15,7 @@ import (
 // runes (underscore, dash, space, dot, ...). It deliberately does not split
 // camelCase or digit/letter boundaries: SnakeCase relies on this to leave
 // "MyCloud" as a single word (SnakeCase("MyCloud") == "mycloud"), and the
-// H-7 foo_bar/fooBar collision is resolved by the schema package's
+// foo_bar/fooBar collision is resolved by the schema package's
 // ResolveFieldNames collision detection rather than by splitting, since
 // camelCase splitting would not disambiguate them anyway (both still normalize
 // to "FooBar").
@@ -72,10 +73,16 @@ func SanitizeGoIdentifier(s string) string {
 // GoFieldName it validates the result so user-controlled names cannot produce
 // invalid Go identifiers: a resource/data source/function/ephemeral/list name
 // of "2fa" yields "X2fa" (not the invalid "2fa"), and "---" or "" yield "X".
-// Used for generated struct and type names derived from IR construct names
-// (M-10); GoFieldName is the same transformation for model field names.
+// Used for generated struct and type names derived from IR construct names;
+// GoFieldName is the same transformation for model field names. A name
+// in a script without upper case would not be exported, which the framework
+// needs to fill a model, so it gets the prefix as well.
 func GoTypeName(s string) string {
-	return SanitizeGoIdentifier(PascalCase(s))
+	name := SanitizeGoIdentifier(PascalCase(s))
+	if !token.IsExported(name) {
+		return "X" + name
+	}
+	return name
 }
 
 // GoFieldName returns a Go-exported field name from an attribute name. Unlike

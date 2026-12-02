@@ -1,0 +1,14 @@
+provider:
+    name: constraint-api
+    display_name: terraform-provider-constraint-api
+    version: 0.1.0
+    description: 'A reference spec exercising every JSON Schema constraint that maps to a standard terraform-plugin-framework-validators call: enum, const, minLength/maxLength, pattern, minimum/maximum (inclusive, including an explicit 0), minItems/maxItems, and enum-constrained collection elements.'
+    protocol_version: 6
+resource_overrides:
+    - operation: createWidget
+      resource_name: widget
+      import_format: '{id}'
+      computed_attributes:
+        - id
+      description: Manages the widget resource.
+generate_terraform_tests: false

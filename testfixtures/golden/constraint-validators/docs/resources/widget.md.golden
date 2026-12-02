@@ -1,0 +1,73 @@
+---
+page_title: "constraint-api_widget Resource - constraint-api"
+subcategory: ""
+description: |-
+  Manages the widget resource.
+---
+
+# constraint-api_widget Resource
+
+Manages the widget resource.
+
+~> **Note:** The update operation for this resource is not wired to a remote API endpoint: the API spec exposes no usable update mapping. Changing any configuration attribute triggers a resource replacement (all config-settable attributes carry a RequiresReplace plan modifier); create, read, and delete remain functional.
+
+## Example Usage
+
+```terraform
+resource "constraint-api_widget" "example" {
+  autoscale = true
+  code      = "ABC-1"
+  kind      = "alpha"
+  name      = "example"
+  ratio     = 1.0
+  replicas  = 1
+  replicas_per_node = {
+    "replicas_per_node" = 0
+  }
+  settings = {
+    mode    = "fast"
+    retries = 0
+  }
+  severity = ["info"]
+  tier     = "standard"
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `autoscale` (Boolean, optional) - Boolean pinned to true by its enum.
+* `code` (String, optional) - Widget code matching a pattern.
+* `kind` (String, required) - Widget kind.
+* `name` (String, required) - Widget name.
+* `ratio` (Number, optional) - Replica ratio.
+* `replicas` (Number, required) - Replica count.
+* `replicas_per_node` (Map of Number, optional) - Replica count keyed by node name.
+* `settings` (Attributes, optional) - Nested settings carrying their own constraints. (see [below for nested schema](#nestedatt--settings))
+* `severity` (List of String, optional) - Severity levels applied to the widget.
+* `tier` (String, optional) - Fixed tier (const).
+
+### Attributes
+
+In addition to all arguments above, the following computed attributes are exported:
+
+* `id` (String, computed)
+
+<a id="nestedatt--settings"></a>
+### Nested Schema for `settings`
+
+Optional:
+
+* `mode` (String) - Settings mode.
+* `retries` (Number) - Retry count.
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import constraint-api_widget.example {id}
+```

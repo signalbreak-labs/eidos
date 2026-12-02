@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
+	"github.com/signalbreak-labs/eidos/pkg/ir"
 	"github.com/signalbreak-labs/eidos/pkg/parser"
 )
 
@@ -52,8 +53,8 @@ func TestOperationsFromSpec_ResponseHeadersAndExtensions(t *testing.T) {
 	if got.ResponseSchema == nil || got.ResponseSchema.Type != "array" {
 		t.Errorf("ResponseSchema.Type = %v, want array", got.ResponseSchema)
 	}
-	if style := DetectPaginationStyle(got); style != PaginationOffset {
-		t.Errorf("DetectPaginationStyle = %v, want %v", style, PaginationOffset)
+	if got := DetectPagination(got, nil); got.Pagination == nil || got.Pagination.Style != ir.PaginationStyleOffset {
+		t.Errorf("DetectPagination = %+v, want offset", got)
 	}
 }
 
@@ -124,13 +125,14 @@ func TestOperationsFromSpec_RequestAndParameters(t *testing.T) {
 		t.Fatalf("Parameters = %+v, want %+v", got.Parameters, wantParams)
 	}
 	for i, p := range got.Parameters {
+		p.Schema = nil
 		if !reflect.DeepEqual(p, wantParams[i]) {
 			t.Errorf("Parameter[%d] = %+v, want %+v", i, p, wantParams[i])
 		}
 	}
 }
 
-// TestOperationsFromSpec_ParameterDeprecation verifies M-10: a parameter
+// TestOperationsFromSpec_ParameterDeprecation checks that a parameter
 // declared deprecated: true is carried onto the normalized transformer
 // Parameter so the attributes derived from it can surface the deprecation.
 func TestOperationsFromSpec_ParameterDeprecation(t *testing.T) {
@@ -200,6 +202,7 @@ func TestOperationsFromSpec_OperationParamOverridesPathParam(t *testing.T) {
 		t.Fatalf("expected one parameter after override, got %+v", got.Parameters)
 	}
 	want := Parameter{Name: "id", In: "path", Required: true, Type: "string"}
+	got.Parameters[0].Schema = nil
 	if !reflect.DeepEqual(got.Parameters[0], want) {
 		t.Errorf("Parameter = %+v, want %+v", got.Parameters[0], want)
 	}
@@ -289,6 +292,7 @@ func TestOperationsFromSpec_ParameterDedup(t *testing.T) {
 		{Name: "petId", In: "path", Required: true, Type: "string"},
 		{Name: "verbose", In: "query", Required: false, Type: "boolean"},
 	}
+	got.Parameters[0].Schema, got.Parameters[1].Schema = nil, nil
 	if !reflect.DeepEqual(got.Parameters, want) {
 		t.Errorf("Parameters = %+v, want %+v", got.Parameters, want)
 	}
@@ -367,6 +371,7 @@ func TestOperationsFromSpec_ParameterRefResolution(t *testing.T) {
 		t.Fatalf("Parameters = %+v, want 1 entry", got.Parameters)
 	}
 	want := Parameter{Name: "petId", In: "path", Required: true, Type: "integer"}
+	got.Parameters[0].Schema = nil
 	if !reflect.DeepEqual(got.Parameters[0], want) {
 		t.Errorf("Parameter = %+v, want %+v", got.Parameters[0], want)
 	}
@@ -374,7 +379,7 @@ func TestOperationsFromSpec_ParameterRefResolution(t *testing.T) {
 
 func TestOperationsFromSpec_RangeWildcardResponse(t *testing.T) {
 	// OpenAPI 3 allows range response keys such as "2XX". A spec declaring only
-	// "2XX" must still surface a success response schema/headers (L-96).
+	// "2XX" must still surface a success response schema/headers.
 	spec := &parser.Spec{
 		Paths: map[string]*parser.PathItem{
 			"/pets": {
@@ -419,11 +424,11 @@ func TestOperationsFromSpec_RangeWildcardResponse(t *testing.T) {
 }
 
 func TestOperationsFromSpec_BooleanSchemaWarns(t *testing.T) {
-	// JSON Schema 2020-12 boolean schemas must not be dropped silently (L-97),
+	// JSON Schema 2020-12 boolean schemas must not be dropped silently,
 	// but the severities split by whether the loss is actionable:
 	// items: false (array must be empty) is a real semantic loss → Warning;
 	// additionalProperties: true (open map) is inert in practice — a Terraform
-	// configuration cannot express undeclared attributes — → Info (§3.12).
+	// configuration cannot express undeclared attributes — → Info.
 	// additionalProperties: false is deliberately NOT diagnosed (benign:
 	// Terraform objects are closed by default), so this spec uses true to
 	// exercise the diagnostic path.
@@ -521,7 +526,7 @@ func TestOperationsFromSpec_BooleanAdditionalPropertiesFalseNoWarn(t *testing.T)
 // TestOperationsFromSpec_FormDataParameterWarns verifies that a formData
 // parameter (OpenAPI 2.0 form-encoded request body) is surfaced as a fail-loud
 // Warning rather than silently dropped: the generated request body only encodes
-// JSON, so the operation is kept honestly scaffolded (REMAINING_GAPS §2).
+// JSON, so the operation is kept honestly scaffolded.
 func TestOperationsFromSpec_FormDataParameterWarns(t *testing.T) {
 	// A non-primitive formData parameter (file upload) cannot be form-encoded
 	// from a typed attribute, so the operation stays honestly scaffolded and a
@@ -556,7 +561,7 @@ func TestOperationsFromSpec_FormDataParameterWarns(t *testing.T) {
 	}
 }
 
-// TestOperationsFromSpec_FormDataInBodyContentWarns locks in the N-11 fix: the
+// TestOperationsFromSpec_FormDataInBodyContentWarns checks that the
 // v2 parser normalizes `in: formData` parameters into the request body's
 // form/multipart content schema (and drops them from op.Parameters), so a
 // non-primitive formData property (file upload, object, array) surfaces the
@@ -612,8 +617,7 @@ func TestOperationsFromSpec_FormDataInBodyContentWarns(t *testing.T) {
 
 // TestOperationsFromSpec_PrimitiveFormDataDoesNotWarn verifies that a
 // primitive (string) formData parameter is wired as
-// application/x-www-form-urlencoded and so does not emit the not-wired warning
-// (REMAINING_GAPS §2).
+// application/x-www-form-urlencoded and so does not emit the not-wired warning.
 func TestOperationsFromSpec_PrimitiveFormDataDoesNotWarn(t *testing.T) {
 	spec := &parser.Spec{
 		Paths: map[string]*parser.PathItem{
@@ -639,7 +643,7 @@ func TestOperationsFromSpec_PrimitiveFormDataDoesNotWarn(t *testing.T) {
 	}
 }
 
-// TestOperationsFromSpec_DefaultResponseNotSuccess locks in N-16: the `default`
+// TestOperationsFromSpec_DefaultResponseNotSuccess checks that the `default`
 // response is the OpenAPI catch-all and frequently describes errors, so it is
 // NOT treated as the success schema. An operation that declares only a default
 // (plus error codes) carries no response schema and surfaces a fail-loud
@@ -694,7 +698,7 @@ func TestOperationsFromSpec_DefaultResponseNotSuccess(t *testing.T) {
 }
 
 // TestOperationsFromSpec_ContentBearing2xxBeatsEmptyLower2xx locks in the
-// other half of N-16: an empty 200 (no content) must not shadow a
+// other half: an empty 200 (no content) must not shadow a
 // content-bearing 201 just because 200 sorts first.
 func TestOperationsFromSpec_ContentBearing2xxBeatsEmptyLower2xx(t *testing.T) {
 	spec := &parser.Spec{
@@ -744,7 +748,8 @@ func TestSchemaTypeString(t *testing.T) {
 		// JSON Schema 3.1 multi-type unions fall back to Dynamic.
 		{[]any{"string", "integer"}, ""},
 		{[]any{"string", "integer", "null"}, ""},
-		{[]any{"null"}, ""},
+		{[]any{"null"}, "null"},
+		{[]any{"integer", "number"}, "number"},
 		{nil, ""},
 		{42, ""},
 	}
@@ -755,7 +760,7 @@ func TestSchemaTypeString(t *testing.T) {
 	}
 }
 
-// TestFirstContentSchemaDeterministicForNonJSON locks in the M-40 fix: when no
+// TestFirstContentSchemaDeterministicForNonJSON checks that when no
 // application/json entry is present, the schema is selected from the
 // schema-bearing media type that sorts first lexicographically, so the result
 // is stable regardless of map iteration order.
@@ -780,7 +785,7 @@ func TestFirstContentSchemaDeterministicForNonJSON(t *testing.T) {
 	}
 }
 
-// TestSchemaSpecFromParserOpaqueStopsRecursion locks in the M-41 fix: an Opaque
+// TestSchemaSpecFromParserOpaqueStopsRecursion checks that an Opaque
 // schema (a $ref cycle boundary set by the parser) is treated as an opaque
 // boundary, so a self-referential Properties graph does not recurse forever.
 func TestSchemaSpecFromParserOpaqueStopsRecursion(t *testing.T) {
@@ -803,8 +808,9 @@ func TestSchemaSpecFromParserOpaqueStopsRecursion(t *testing.T) {
 	}
 }
 
-// TestSchemaSpecFromParserDepthCap locks in the M-41 depth backstop: a
-// pathologically deep (non-cyclic) schema returns without stack-overflowing.
+// TestSchemaSpecFromParserDepthCap locks in the depth backstop: a
+// pathologically deep (non-cyclic) schema is cut at the limit, which is
+// reported once. One that just fits is complete.
 func TestSchemaSpecFromParserDepthCap(t *testing.T) {
 	// Build a 5000-deep chain of object.schemas.nested.
 	leaf := &parser.Schema{Type: "string"}
@@ -814,16 +820,44 @@ func TestSchemaSpecFromParserDepthCap(t *testing.T) {
 		parent.Properties = map[string]*parser.Schema{"nested": curr}
 		curr = parent
 	}
-	// Must return, not panic with a stack overflow.
-	_ = schemaSpecFromParser(nil, curr, nil)
+	var diags diagnostics.Diagnostics
+	if got := specDepth(schemaSpecFromParser(nil, curr, &diags)); got != maxSchemaDepth {
+		t.Errorf("the schema has %d levels, want %d", got, maxSchemaDepth)
+	}
+	if len(diags) != 1 || diags[0].Severity != diagnostics.Warning || diags[0].Summary != "Schema is nested too deeply" {
+		t.Errorf("diagnostics = %v", diags)
+	}
+
+	fits := leaf
+	for range maxSchemaDepth {
+		fits = &parser.Schema{Type: "object", Properties: map[string]*parser.Schema{"nested": fits}}
+	}
+	diags = nil
+	if got := specDepth(schemaSpecFromParser(nil, fits, &diags)); got != maxSchemaDepth || len(diags) > 0 {
+		t.Errorf("the schema has %d levels, want %d; diagnostics = %v", got, maxSchemaDepth, diags)
+	}
 }
 
-// TestSchemaSpecFromParserResolvesNestedRef locks in the §3 nested-$ref fix:
-// a $ref inside an object property (and inside an array's items) is resolved
-// against components.schemas during SchemaSpec conversion, so the referenced
-// shape contributes its real properties instead of falling back to Dynamic.
-// Previously only the top-level request/response $ref was resolved; nested
-// property $refs produced an empty (Dynamic) SchemaSpec.
+// specDepth returns how many levels of "nested" properties are in spec.
+func specDepth(spec *SchemaSpec) int {
+	depth := 0
+	for spec != nil {
+		nested, ok := spec.Properties["nested"]
+		if !ok {
+			break
+		}
+		depth++
+		spec = &nested
+	}
+	return depth
+}
+
+// TestSchemaSpecFromParserResolvesNestedRef checks that a $ref inside an object
+// property (and inside an array's items) is resolved against components.schemas
+// during SchemaSpec conversion, so the referenced shape contributes its real
+// properties instead of falling back to Dynamic. Previously only the top-level
+// request/response $ref was resolved; nested property $refs produced an empty
+// (Dynamic) SchemaSpec.
 func TestSchemaSpecFromParserResolvesNestedRef(t *testing.T) {
 	category := &parser.Schema{
 		Type: "object",
@@ -1145,7 +1179,7 @@ func TestSchemaSpecFromParserNestedRefUnresolvable(t *testing.T) {
 }
 
 // TestSchemaSpecFromParserFlattensNestedAllOf locks in allOf flattening inside
-// nested properties (REMAINING_GAPS §3): a property whose schema composes two
+// nested properties: a property whose schema composes two
 // object schemas via allOf must carry the union of their properties (and the
 // union of their required lists) instead of falling back to Dynamic.
 func TestSchemaSpecFromParserFlattensNestedAllOf(t *testing.T) {
@@ -1214,7 +1248,7 @@ func TestSchemaSpecFromParserFlattensNestedAllOf(t *testing.T) {
 	}
 }
 
-// TestSchemaSpecFromParserAllOfConflictWarns locks in the M-5 fix: when two
+// TestSchemaSpecFromParserAllOfConflictWarns checks that when two
 // allOf members define the same property with different schemas, the first
 // member's definition wins (first-wins) and a Warning naming the property is
 // emitted instead of the drop being silent.
@@ -1246,12 +1280,12 @@ func TestSchemaSpecFromParserAllOfConflictWarns(t *testing.T) {
 	if prop.Type != "string" {
 		t.Errorf("name type = %q, want string (first allOf member wins)", prop.Type)
 	}
-	if !hasWarning(diags, "allOf property conflict") || !hasWarning(diags, "name") {
+	if !hasWarning(diags, "allOf members cannot be combined") || !hasWarning(diags, "properties.name.type") {
 		t.Fatalf("expected an allOf conflict Warning naming the property, got diags: %+v", diags)
 	}
 }
 
-// TestSchemaSpecFromParserRefNameNotLeakedAcrossRefs locks in the M-6 fix: a
+// TestSchemaSpecFromParserRefNameNotLeakedAcrossRefs checks that a
 // memoized SchemaSpec returned for an acyclic ref is a copy, so the RefName a
 // caller stamps on one ref does not leak into later refs to the same underlying
 // schema. Without the copy, both oneOf variants here would end up carrying the
@@ -1303,7 +1337,7 @@ func TestSchemaSpecFromParserRefNameNotLeakedAcrossRefs(t *testing.T) {
 }
 
 // TestSchemaSpecFromParserOneOfAnyOfCaptured locks in oneOf/anyOf composition
-// in nested properties (REMAINING_GAPS §3): the composition is not flattened
+// in nested properties: the composition is not flattened
 // into a single object (semantically wrong for alternatives) but captured as
 // variants, which the IR models as a typed variant object, so no warning is
 // emitted.
@@ -1642,17 +1676,22 @@ func TestOperationsFromSpec_RequiredReadOnlyAbsentWhenNotBoth(t *testing.T) {
 	}
 }
 
-// TestMergeAllOfSpecProperties_Descriptions covers the interaction between the
+// mergeMember combines an allOf member with the schema before it.
+func mergeMember(dst *SchemaSpec, member SchemaSpec) []string {
+	return refinement{keepText: true}.refine(dst, &member, "")
+}
+
+// TestMergeAllOfMember_Descriptions covers the interaction between the
 // allOf first-wins property merge and property descriptions: prose alone must
 // not read as a structural conflict (at any depth), a documented member must
 // be able to document an undocumented one, and a genuinely conflicting member's
 // prose must not be pasted onto the differently-shaped survivor.
-func TestMergeAllOfSpecProperties_Descriptions(t *testing.T) {
+func TestMergeAllOfMember_Descriptions(t *testing.T) {
 	t.Run("same shape, different wording is not a conflict", func(t *testing.T) {
 		dst := &SchemaSpec{Type: "object", Properties: map[string]SchemaSpec{
 			"label": {Type: "string", Description: "First wording."},
 		}}
-		conflicts := mergeAllOfSpecProperties(dst, SchemaSpec{Properties: map[string]SchemaSpec{
+		conflicts := mergeMember(dst, SchemaSpec{Properties: map[string]SchemaSpec{
 			"label": {Type: "string", Description: "Second wording."},
 		}})
 		if len(conflicts) != 0 {
@@ -1670,7 +1709,7 @@ func TestMergeAllOfSpecProperties_Descriptions(t *testing.T) {
 			}}
 		}
 		dst := &SchemaSpec{Type: "object", Properties: map[string]SchemaSpec{"meta": nested("First wording.")}}
-		conflicts := mergeAllOfSpecProperties(dst, SchemaSpec{Properties: map[string]SchemaSpec{"meta": nested("Second wording.")}})
+		conflicts := mergeMember(dst, SchemaSpec{Properties: map[string]SchemaSpec{"meta": nested("Second wording.")}})
 		if len(conflicts) != 0 {
 			t.Errorf("conflicts = %v, want none (only nested prose differs)", conflicts)
 		}
@@ -1680,7 +1719,7 @@ func TestMergeAllOfSpecProperties_Descriptions(t *testing.T) {
 		dst := &SchemaSpec{Type: "object", Properties: map[string]SchemaSpec{
 			"label": {Type: "string"},
 		}}
-		if conflicts := mergeAllOfSpecProperties(dst, SchemaSpec{Properties: map[string]SchemaSpec{
+		if conflicts := mergeMember(dst, SchemaSpec{Properties: map[string]SchemaSpec{
 			"label": {Type: "string", Description: "Adopted."},
 		}}); len(conflicts) != 0 {
 			t.Errorf("conflicts = %v, want none", conflicts)
@@ -1694,11 +1733,11 @@ func TestMergeAllOfSpecProperties_Descriptions(t *testing.T) {
 		dst := &SchemaSpec{Type: "object", Properties: map[string]SchemaSpec{
 			"count": {Type: "string", Description: "As string."},
 		}}
-		conflicts := mergeAllOfSpecProperties(dst, SchemaSpec{Properties: map[string]SchemaSpec{
+		conflicts := mergeMember(dst, SchemaSpec{Properties: map[string]SchemaSpec{
 			"count": {Type: "integer", Description: "As integer."},
 		}})
-		if len(conflicts) != 1 || conflicts[0] != "count" {
-			t.Errorf("conflicts = %v, want [count]", conflicts)
+		if len(conflicts) != 1 || conflicts[0] != "properties.count.type" {
+			t.Errorf("conflicts = %v, want [properties.count.type]", conflicts)
 		}
 		if got := dst.Properties["count"].Description; got != "As string." {
 			t.Errorf("description = %q, want the surviving member's prose", got)
@@ -1709,7 +1748,7 @@ func TestMergeAllOfSpecProperties_Descriptions(t *testing.T) {
 		dst := &SchemaSpec{Type: "object", Properties: map[string]SchemaSpec{
 			"label": {Type: "string", Description: "Kept."},
 		}}
-		if conflicts := mergeAllOfSpecProperties(dst, SchemaSpec{Type: "object"}); conflicts != nil {
+		if conflicts := mergeMember(dst, SchemaSpec{Type: "object"}); conflicts != nil {
 			t.Errorf("conflicts = %v, want nil", conflicts)
 		}
 		if got := dst.Properties["label"].Description; got != "Kept." {
@@ -1721,7 +1760,7 @@ func TestMergeAllOfSpecProperties_Descriptions(t *testing.T) {
 		dst := &SchemaSpec{Type: "object", Properties: map[string]SchemaSpec{
 			"count": {Type: "string"},
 		}}
-		mergeAllOfSpecProperties(dst, SchemaSpec{Properties: map[string]SchemaSpec{
+		mergeMember(dst, SchemaSpec{Properties: map[string]SchemaSpec{
 			"count": {Type: "integer", Description: "Describes the integer shape."},
 		}})
 		if got := dst.Properties["count"].Description; got != "" {
@@ -1902,7 +1941,7 @@ func TestOperationsFromSpecWithDiagnostics_ServerOverrideWarning(t *testing.T) {
 
 func TestOperationsFromSpecWithDiagnostics_SortedPathOrder(t *testing.T) {
 	// Diagnostics must be appended in sorted path order, not map-iteration
-	// order, so CLI/dry-run diagnostic output is deterministic (L-3).
+	// order, so CLI/dry-run diagnostic output is deterministic.
 	spec := &parser.Spec{
 		Servers: []parser.Server{{URL: "https://api.example.com"}},
 		Paths: map[string]*parser.PathItem{
@@ -2028,7 +2067,7 @@ func TestWarnUnmappedLinks_NoLinks(t *testing.T) {
 }
 
 func TestWarnUnmappedLinks_RefResponse(t *testing.T) {
-	// Links on a $ref-referenced response must still be detected (L-9).
+	// Links on a $ref-referenced response must still be detected.
 	var diags diagnostics.Diagnostics
 	spec := &parser.Spec{
 		Components: &parser.Components{
@@ -2056,7 +2095,7 @@ func TestWarnUnmappedLinks_RefResponse(t *testing.T) {
 
 func TestOperationsFromSpecWithDiagnostics_CallbackAndLinkWarnings(t *testing.T) {
 	// End-to-end: a spec whose operations declare callbacks and links must
-	// surface both fail-loud warnings through the pipeline (L-9).
+	// surface both fail-loud warnings through the pipeline.
 	spec := &parser.Spec{
 		Paths: map[string]*parser.PathItem{
 			"/streams": {
@@ -2088,7 +2127,7 @@ func TestOperationsFromSpecWithDiagnostics_CallbackAndLinkWarnings(t *testing.T)
 	}
 }
 
-// TestSchemaSpecFromParserMergesSiblingDescription locks in the G39 fix: a
+// TestSchemaSpecFromParserMergesSiblingDescription checks that a
 // description written next to a $ref (the "sibling description" idiom —
 // common in Swagger 2.0 and hand-maintained specs even though OpenAPI 3.x
 // formally ignores $ref siblings) must survive ref resolution instead of

@@ -10,7 +10,6 @@ func TestDataSourceIRRoundTrip(t *testing.T) {
 		FullName:           "MyCloud Pet",
 		TypeName:           "mycloud_pet",
 		Description:        "Fetches a single pet by ID.",
-		Tags:               []string{"pets"},
 		DeprecationMessage: "Use mycloud_pet_v2 instead.",
 		Schema: ObjectSchemaIR{
 			Attributes: []AttributeIR{

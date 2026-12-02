@@ -86,7 +86,7 @@ func TestAttributeIRRoundTrip(t *testing.T) {
 
 	// A collection attribute carries its element type on Collection.ElementType,
 	// not on the outer schema's Type; setting both is a state Validate() rejects,
-	// so the outer Type is omitted here (L-65).
+	// so the outer Type is omitted here.
 	assertJSONRoundTrip(t, AttributeIR{
 		Name:     "tags",
 		Schema:   SchemaIR{Collection: &CollectionType{Kind: Set, ElementType: SchemaIR{Type: TypeString}}},
@@ -159,7 +159,7 @@ func TestDefaultIntRoundTrip(t *testing.T) {
 				t.Fatalf("unmarshal: %v", err)
 			}
 			// The exact integer must survive the marshal step for large values
-			// that float64 cannot represent — this is the M-53 guarantee: the
+			// that float64 cannot represent — this is the guarantee: the
 			// in-memory int64 default is emitted to JSON without precision loss.
 			if tc.name == "int64-big" || tc.name == "int-big" {
 				if !strings.Contains(string(data), "9007199254740993") {

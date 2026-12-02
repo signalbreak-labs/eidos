@@ -1,13 +1,17 @@
 package diagnostics
 
 // WithSourceLocation returns a copy of d with loc attached when d does not
-// already carry a concrete source location. The original diagnostic is
-// returned unchanged if it has a file with a positive line number.
+// already carry a concrete source location (a file with a positive line
+// number). The document path of a location without a line is kept, unless it
+// refers to a different file than loc.
 func (d Diagnostic) WithSourceLocation(loc SourceLocation) Diagnostic {
-	if !d.HasSourceLocation() {
-		locCopy := loc
-		d.SourceLocation = &locCopy
+	if d.HasSourceLocation() {
+		return d
 	}
+	if old := d.SourceLocation; old != nil && old.Path != "" && (old.File == "" || old.File == loc.File) {
+		loc.Path = old.Path
+	}
+	d.SourceLocation = &loc
 	return d
 }
 

@@ -55,53 +55,6 @@ func TestAssign(t *testing.T) {
 	}
 }
 
-// TestTypeSwitchStmt asserts a type switch with a type-assertion init, concrete
-// cases, and a default case renders.
-func TestTypeSwitchStmt(t *testing.T) {
-	// The RHS of a type switch init is x.(type), whose Type field is the nil
-	// interface (not the nil identifier).
-	typeAssert := &ast.TypeAssertExpr{X: Ident("x")}
-	cases := []ast.Stmt{
-		&ast.CaseClause{
-			List: []ast.Expr{Ident("string"), Ident("int")},
-			Body: []ast.Stmt{Return(Ident("v"))},
-		},
-		&ast.CaseClause{Body: []ast.Stmt{Return(Lit("unknown"))}}, // default
-	}
-
-	// The TypeSwitchStmt builder takes the init and body; the type-assertion
-	// assignment itself is set by the caller via the Assign field (Init stays
-	// nil so the printer renders a bare switch header).
-	ts := TypeSwitchStmt(nil, Block(cases...))
-	ts.Assign = AssignSingle(Ident("v"), typeAssert)
-
-	f := NewFile("main")
-	f.AddDecl(FuncDeclFull(
-		"kind",
-		Params(Field("x", Ident("any"), "")),
-		Results(Field("", Ident("string"), "")),
-		Block(ts),
-	))
-
-	b, err := f.Render()
-	if err != nil {
-		t.Fatalf("Render: %v", err)
-	}
-	got := string(b)
-	assertParses(t, got)
-	for _, want := range []string{
-		"switch v := x.(type) {",
-		"case string, int:",
-		"return v",
-		"default:",
-		`return "unknown"`,
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("rendered source missing %q\n%s", want, got)
-		}
-	}
-}
-
 // TestInterfaceType asserts InterfaceType renders empty as interface{} and with
 // methods as a named interface.
 func TestInterfaceType(t *testing.T) {
@@ -149,22 +102,6 @@ func TestEqual(t *testing.T) {
 	}
 	if got := string(b); got != "a == b" {
 		t.Errorf("Equal = %q, want %q", got, "a == b")
-	}
-}
-
-// TestDec asserts Dec renders x-- as a statement.
-func TestDec(t *testing.T) {
-	f := NewFile("main")
-	f.AddDecl(FuncDecl("tick", Block(Dec(Ident("count")))))
-
-	b, err := f.Render()
-	if err != nil {
-		t.Fatalf("Render: %v", err)
-	}
-	got := string(b)
-	assertParses(t, got)
-	if !strings.Contains(got, "count--") {
-		t.Errorf("rendered source missing decrement\n%s", got)
 	}
 }
 

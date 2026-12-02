@@ -1,0 +1,62 @@
+---
+page_title: "multi-file-pets_pet Resource - multi-file-pets"
+subcategory: ""
+description: |-
+  Create a pet
+---
+
+# multi-file-pets_pet Resource
+
+Create a pet
+
+~> **Note:** The update operation for this resource is not wired to a remote API endpoint: the API spec exposes no usable update mapping. Changing any configuration attribute triggers a resource replacement (all config-settable attributes carry a RequiresReplace plan modifier); create, read, and delete remain functional.
+
+## Example Usage
+
+```terraform
+resource "multi-file-pets_pet" "example" {
+  id   = "example"
+  name = "example"
+  profile = {
+    nickname = "example"
+    pet = {
+      id   = "example"
+      name = "example"
+    }
+  }
+}
+```
+
+## Schema
+
+### Arguments
+
+The following arguments are supported:
+
+* `id` (String, required)
+* `name` (String, required)
+* `profile` (Attributes, optional) (see [below for nested schema](#nestedatt--profile))
+
+<a id="nestedatt--profile"></a>
+### Nested Schema for `profile`
+
+Optional:
+
+* `nickname` (String)
+* `pet` (Attributes) (see [below for nested schema](#nestedatt--profile--pet))
+
+<a id="nestedatt--profile--pet"></a>
+### Nested Schema for `profile.pet`
+
+Required:
+
+* `id` (String)
+* `name` (String)
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import multi-file-pets_pet.example {id}
+```

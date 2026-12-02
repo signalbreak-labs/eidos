@@ -12,7 +12,6 @@ func TestActionIRRoundTrip(t *testing.T) {
 		Description:      "Reboots a server.",
 		ModifyPlan:       true,
 		ProgressMessages: true,
-		Tags:             []string{"server", "lifecycle"},
 		SourceOperation:  "rebootServer",
 		ConfigSchema: ObjectSchemaIR{
 			Attributes: []AttributeIR{

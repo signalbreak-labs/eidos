@@ -2,9 +2,11 @@ package generator
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,13 +31,14 @@ func TestResourceAcceptanceTestFile_Render(t *testing.T) {
 	wantSubstrings := []string{
 		"package provider",
 		"func TestAccPetResourceLifecycle",
-		"net/http/httptest",
+		"resource.Test(t, testAccPetResourceCase(server))",
+		"CheckDestroy: server.checkDestroy",
+		"ImportStateVerify: true",
 		"func newPetResourceMockServer",
 		"func testAccPetResourceConfig",
 		"resource.Test",
 		"ProtoV6ProviderFactories",
 		"ImportState",
-		"TF_ACC",
 		"mycloud_pet",
 	}
 	for _, want := range wantSubstrings {
@@ -51,9 +54,9 @@ func TestResourceAcceptanceTestFile_Render(t *testing.T) {
 // DynamicAttribute; configuring it with a list literal ([ null ]) parses as a
 // Tuple whose element types the response mapping (dynamicValueFromRaw) cannot
 // reliably reproduce, causing "wrong final value type: tuple required" at apply
-// (G18, seen on GitLab protected_branch.allowed_to_merge). A Required Dynamic
+// (seen on GitLab protected_branch.allowed_to_merge). A Required Dynamic
 // (e.g. GitLab application.scopes / Grafana alert_rule.data) needs a non-null
-// scalar ("example"); an Optional Dynamic uses null (G-22).
+// scalar ("example"); an Optional Dynamic uses null.
 func TestResourceAcceptanceTestFile_DynamicAttributeScalarPlaceholder(t *testing.T) {
 	r := sampleResourceIR()
 	r.Schema.Attributes = append(r.Schema.Attributes,
@@ -85,124 +88,6 @@ func TestResourceAcceptanceTestFile_DynamicAttributeScalarPlaceholder(t *testing
 	}
 	if strings.Contains(got, "allowed = [") {
 		t.Errorf("Optional Dynamic must NOT render a collection literal (Tuple mismatch at apply); got:\n%s", got)
-	}
-}
-
-// TestResourceAcceptanceTestFile_PractitionerSuppliedIdentity verifies that the
-// generated mock does NOT overwrite a Required, practitioner-supplied identity
-// attribute with the mock placeholder, and keys state by the identity value so
-// create and update share one slot (letting the single-entry read fallback serve
-// import). Previously the mock unconditionally set body[idAttr] = "example-id",
-// so the echoed response disagreed with the plan ("was \"example\", but now
-// \"example-id\"") on GitLab variable.key / Grafana mute_timing.name, and import
-// 404'd because create and update landed in separate state slots (G-22).
-func TestResourceAcceptanceTestFile_PractitionerSuppliedIdentity(t *testing.T) {
-	r := sampleResourceIR()
-	// "name" is a Required string attribute; making it the identity models a
-	// practitioner-supplied identity (like GitLab variable.key).
-	r.IDAttribute = "name"
-	pir := sampleProviderWithResourceIR()
-	pir.Resources = []ir.ResourceIR{r}
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	// The create handler must synthesize the identity only when absent.
-	if !strings.Contains(got, `if _, ok := body["name"]; !ok`) {
-		t.Errorf("create should conditionally synthesize the identity (practitioner may supply it); got:\n%s", got)
-	}
-	// State must be keyed by the identity value, not the bare path-tail
-	// placeholder, so create and update share a slot and import's read fallback
-	// can serve the created resource.
-	if !strings.Contains(got, `id = fmt.Sprintf("%v", body["name"])`) {
-		t.Errorf("create should key state by the identity value body[idAttr]; got:\n%s", got)
-	}
-}
-
-// TestResourceAcceptanceTestFile_WireNameIDLookup verifies the mock inspects,
-// synthesizes, and keys state by the identity's wire name when it differs from
-// the tfsdk attribute name (camelCase policyName vs snake_case policy_name).
-// Generated request bodies are keyed by the wire name, so a presence check on
-// the tfsdk name always misses, the mock injects a placeholder over a real
-// user-supplied identity, and the test observes the placeholder instead of the
-// configured value.
-func TestResourceAcceptanceTestFile_WireNameIDLookup(t *testing.T) {
-	r := sampleResourceIR()
-	// Model the GigaVUE-FM alert_policy shape: the identity is exposed to
-	// Terraform as policy_name but the API carries it as policyName.
-	r.IDAttribute = "policy_name"
-	r.Schema.Attributes = append(r.Schema.Attributes,
-		ir.AttributeIR{
-			Name:     "policy_name",
-			Required: true,
-			Schema:   ir.SchemaIR{Type: ir.TypeString},
-			WireName: "policyName",
-		},
-	)
-	pir := sampleProviderWithResourceIR()
-	pir.Resources = []ir.ResourceIR{r}
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	// The create handler must check and synthesize the identity under the wire
-	// name, never the tfsdk name — a request carrying policyName must be
-	// recognized as present so its real value is echoed back.
-	if !strings.Contains(got, `if _, ok := body["policyName"]; !ok`) {
-		t.Errorf("create should key the presence check on the wire name body[%q]; got:\n%s", "policyName", got)
-	}
-	if strings.Contains(got, `body["policy_name"]`) {
-		t.Errorf("mock must not access the body under the tfsdk name policy_name; got:\n%s", got)
-	}
-	// State must be keyed by the identity value read from the wire key.
-	if !strings.Contains(got, `id = fmt.Sprintf("%v", body["policyName"])`) {
-		t.Errorf("create should key state by body[%q]; got:\n%s", "policyName", got)
-	}
-	// Terraform state assertions must stay on the tfsdk attribute name.
-	if !strings.Contains(got, `TestCheckResourceAttrSet("mycloud_pet.example", "policy_name")`) {
-		t.Errorf("state checks should use the tfsdk attribute name policy_name; got:\n%s", got)
-	}
-}
-
-// TestResourceAcceptanceTestFile_UpdateKeysStateByIdentity verifies the update
-// branch re-derives the state key from the echoed body's identity value
-// (body[idKey]) rather than the URL path tail. The path-derived id is the tail
-// the client substituted for the update request, which can differ from the
-// identity value create stored under (a synthesized placeholder for a Computed
-// identity, or the practitioner-supplied value for a Required one). Storing
-// update under the same slot as create lets the post-update refresh's direct
-// path-tail lookup serve the updated body instead of the stale create body,
-// keeping the refresh plan empty (issue #35).
-func TestResourceAcceptanceTestFile_UpdateKeysStateByIdentity(t *testing.T) {
-	r := sampleResourceIR()
-	pir := sampleProviderWithResourceIR()
-	pir.Resources = []ir.ResourceIR{r}
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	// sampleResourceIR has a Computed "id" identity, a POST collection create, and
-	// a PUT instance update. Both the create and update branches must re-key
-	// state by the identity value read from the body; before the fix the update
-	// branch keyed state[id] by the path tail only, leaving the stale create body
-	// in the create slot for the post-update refresh to serve.
-	if n := strings.Count(got, `id = fmt.Sprintf("%v", body["id"])`); n != 2 {
-		t.Errorf("expected 2 `id = fmt.Sprintf(\"%%v\", body[\"id\"])` assignments (create + update), got %d\ncontent:\n%s", n, got)
 	}
 }
 
@@ -275,109 +160,10 @@ func TestAcceptanceParamAttribute_RequiredDynamicSkipped(t *testing.T) {
 	}
 }
 
-// TestResourceAcceptanceTestFile_CompositeIdentityImport verifies the mock
-// resolves import for a composite-identity resource (e.g. GitLab
-// /groups/{group}/labels/{name}). Such a resource is created on a collection
-// path but read/updated/deleted on a nested instance path; both share the same
-// route prefix (/groups), but the path-tail id differs between create
-// ("1/labels") and read ("1/labels/foo"), so a direct state0[id] lookup misses
-// and the prior single-entry (len==1) range fallback could not bridge create
-// and update once they landed in separate slots. The fix tracks the most recent
-// create/update storage key in lastKey and the read falls back to state0[lastKey]
-// (G-22).
-func TestResourceAcceptanceTestFile_CompositeIdentityImport(t *testing.T) {
-	r := sampleResourceIR()
-	// Model the GitLab label shape: collection create, nested instance CRUD.
-	r.IDAttribute = "name"
-	r.Importable = true
-	r.ImportIDFormat = "{group}:{name}"
-	// Add the composite identity attributes so parseImportIDFormat resolves.
-	r.Schema.Attributes = append(r.Schema.Attributes,
-		ir.AttributeIR{Name: "group", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
-	)
-	r.CRUDMapping = ir.CRUDMappingIR{
-		Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/groups/{group}/labels"},
-		Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: "/groups/{group}/labels/{name}"},
-		Update: &ir.OperationMappingIR{Method: "PUT", PathTemplate: "/groups/{group}/labels/{name}"},
-		Delete: ir.OperationMappingIR{Method: "DELETE", PathTemplate: "/groups/{group}/labels/{name}"},
-	}
-	pir := sampleProviderWithResourceIR()
-	pir.Resources = []ir.ResourceIR{r}
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	// lastKey must be declared and initialized to "".
-	if !strings.Contains(got, `lastKey0 := ""`) {
-		t.Errorf("mock should declare lastKey0 := \"\"; got:\n%s", got)
-	}
-	// The read handler must fall back to state0[lastKey0] when the direct
-	// lookup misses, gated on lastKey0 != "".
-	if !strings.Contains(got, `!ok && lastKey0 != ""`) {
-		t.Errorf("read fallback should use lastKey0 != \"\"; got:\n%s", got)
-	}
-	if !strings.Contains(got, `body = state0[lastKey0]`) {
-		t.Errorf("read fallback should read state0[lastKey0]; got:\n%s", got)
-	}
-	// The obsolete single-entry range fallback must be gone.
-	if strings.Contains(got, `len(state0) == 1`) {
-		t.Errorf("read fallback must not use the obsolete len(state0)==1 range; got:\n%s", got)
-	}
-	// Both create and update must record lastKey0 = id after storing state.
-	// There should be exactly two `lastKey0 = id` assignments (create + update).
-	if n := strings.Count(got, `lastKey0 = id`); n != 2 {
-		t.Errorf("expected 2 `lastKey0 = id` assignments (create + update), got %d; got:\n%s", n, got)
-	}
-}
-
-// TestResourceAcceptanceTestFile_DeleteOnlyRouteOmitsLastKey covers a resource
-// whose delete lives on its own path (gigavuecore's activation: DELETE
-// /licensing/ems/reclaim vs create on /licensing/ems/activations). The
-// delete-only route emits no create/read/update branch, so lastKey is neither
-// read nor assigned there; declaring it would trip "declared and not used" and
-// the generated provider's test files would not compile (go vet). The
-// create/read route keeps its lastKey0.
-func TestResourceAcceptanceTestFile_DeleteOnlyRouteOmitsLastKey(t *testing.T) {
-	r := sampleResourceIR()
-	r.Importable = true
-	r.CRUDMapping = ir.CRUDMappingIR{
-		Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/pets"},
-		Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: "/pets/{id}"},
-		Delete: ir.OperationMappingIR{Method: "DELETE", PathTemplate: "/pets/reclaim"},
-	}
-	pir := sampleProviderWithResourceIR()
-	pir.Resources = []ir.ResourceIR{r}
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	if n := strings.Count(got, `lastKey0 := ""`); n != 1 {
-		t.Errorf("create/read route should declare lastKey0 exactly once; got %d:\n%s", n, got)
-	}
-	if strings.Contains(got, "lastKey1") {
-		t.Errorf("delete-only route must not reference lastKey1 (declared and not used); got:\n%s", got)
-	}
-}
-
-// TestResourceAcceptanceTestFile_StaticImportPathSegment covers the import ID
-// for an identity attribute bound to a path placeholder the mock substitutes
-// statically (const/default/enum-first): gigavuecore's notif_meta_config
-// imports as {type}/{task_id} where {notifType} enum-binds the `type`
-// attribute and the mock registers only the enum-first .../instant prefix.
-// The import ID must carry "instant" for that segment or the import refresh's
-// GET falls outside every registered route and the mock 404s ("Cannot import
-// non-existent remote object"). The unbound identity segment keeps the
-// "imported-<attr>" form that exercises the lastKey fallback.
+// TestResourceAcceptanceTestFile_StaticImportPathSegment covers a path
+// placeholder that is filled from an attribute of another name, because both
+// have the same enum: {notifType} and type. The mock and the import ID have to
+// use the value of that attribute.
 func TestResourceAcceptanceTestFile_StaticImportPathSegment(t *testing.T) {
 	typeEnum := []any{"instant", "batch", "trap"}
 	r := ir.ResourceIR{
@@ -420,51 +206,19 @@ func TestResourceAcceptanceTestFile_StaticImportPathSegment(t *testing.T) {
 	}
 	got := buf.String()
 
-	if !strings.Contains(got, `ImportStateId: "instant/imported-task_id"`) {
-		t.Errorf("import ID should carry the mock's static path segment for type; got:\n%s", got)
+	if !strings.Contains(got, `importID("mycloud_notif_meta_config.example", "/", "type", "task_id")`) {
+		t.Errorf("the import ID should have the values in the state; got:\n%s", got)
 	}
-	if !strings.Contains(got, `"/notification/event/notifMetaConfig/instant"`) {
-		t.Errorf("mock should register the enum-first path prefix; got:\n%s", got)
-	}
-}
-
-// TestResourceAcceptanceTestFile_MockDeleteClearsState verifies that the generated
-// mock server tracks resources by ID, deletes the entry on DELETE, and returns a
-// 404 on a subsequent GET for the same ID.
-func TestResourceAcceptanceTestFile_MockDeleteClearsState(t *testing.T) {
-	pir := sampleProviderWithResourceIR()
-	r := pir.Resources[0]
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	wantSubstrings := []string{
-		"state0 := make(map[string]map[string]interface{})",
-		"id := strings.Trim(strings.TrimPrefix(r.URL.Path, \"/pets\"), \"/\")",
-		"body, ok := state0[id]",
-		"http.NotFound(w, r)",
-		"delete(state0, id)",
-	}
-	for _, want := range wantSubstrings {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated mock handler missing %q\ncontent:\n%s", want, got)
-		}
+	if !strings.Contains(got, `path: "/notification/event/notifMetaConfig/{type}/{task_id}"`) {
+		t.Errorf("the mock should expect the value of type in the path; got:\n%s", got)
 	}
 }
 
 // TestResourceAcceptanceTestFile_MockTypedIDAndStatusCodes verifies the mock
 // server adapts to the resource ID attribute's primitive type and to the
-// spec's declared success codes (G18/G20 hardening). A resource with an
-// int64 ID and create success code 200 must yield a mock whose create handler
-// writes body["id"] = 1 (an integer literal, decodable by jsonToAttrValue into
-// types.Int64) and returns the spec's 200 — not the string "example-id" nor
-// the conventional 201, both of which would make the generated client's
-// success check or response decode fail.
+// spec's declared success codes: the string "example-id" or the conventional
+// 201 would make the generated client's response decoding or success check
+// fail.
 func TestResourceAcceptanceTestFile_MockTypedIDAndStatusCodes(t *testing.T) {
 	pir := sampleProviderWithResourceIR()
 	r := pir.Resources[0]
@@ -490,51 +244,38 @@ func TestResourceAcceptanceTestFile_MockTypedIDAndStatusCodes(t *testing.T) {
 	got := buf.String()
 
 	wantSubstrings := []string{
-		`body["id"] = 1`,
-		`id = "1"`,           // state-key default matching the integer ID's string form
-		`w.WriteHeader(200)`, // spec-declared create code, not the 201 default
-		`ImportStateId: "1"`, // import ID an int64 id attribute can parse back
+		`server.newIdentifier = 1`,
+		`server.kinds = map[string]string{"id": "number"}`,
+		`method: "POST", path: "/pets", status: 200`, // spec-declared create code, not the 201 default
+		`method: "DELETE", path: "/pets/{id}", status: 200`,
 	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated mock missing %q\ncontent:\n%s", want, got)
 		}
 	}
-	for _, absent := range []string{
-		`body["id"] = "example-id"`,
-		`w.WriteHeader(201)`,
-		`w.WriteHeader(204)`,
-	} {
+	for _, absent := range []string{`"example-id"`, `status: 201`, `status: 204`} {
 		if strings.Contains(got, absent) {
 			t.Errorf("generated mock must not contain %q\ncontent:\n%s", absent, got)
 		}
 	}
 }
 
-// TestResourceAcceptanceTestFile_MockRejectsMalformedJSON verifies that the
-// generated POST/PUT/PATCH handlers reject malformed request bodies with a 400
-// BadRequest instead of silently discarding the decode error.
-func TestResourceAcceptanceTestFile_MockRejectsMalformedJSON(t *testing.T) {
-	pir := sampleProviderWithResourceIR()
-	r := pir.Resources[0]
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
+// runPetLifecycle runs the generated acceptance test of the sample resource in
+// dir. Only tests that are gated on EIDOS_RUN_NETWORK_TESTS=1 may call it: it
+// sets TF_ACC, so the test runs Terraform (and downloads it if necessary).
+func runPetLifecycle(ctx context.Context, t *testing.T, dir string) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "go", "test", "./internal/provider", "-v", "-run", "TestAccPetResourceLifecycle")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "TF_ACC=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go test failed: %v\n%s", err, out)
 	}
-	got := buf.String()
-
-	wantSubstrings := []string{
-		"err := json.NewDecoder(r.Body).Decode(&body)",
-		"err != nil && err != io.EOF",
-		"http.Error(w, err.Error(), http.StatusBadRequest)",
-	}
-	for _, want := range wantSubstrings {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated mock handler missing %q\ncontent:\n%s", want, got)
-		}
+	// "PASS" alone is also printed when the test is skipped.
+	if !strings.Contains(string(out), "--- PASS: TestAccPetResourceLifecycle") {
+		t.Fatalf("expected the acceptance test to run and pass, got:\n%s", out)
 	}
 }
 
@@ -569,22 +310,13 @@ func TestResourceAcceptanceTestFile_Lifecycle(t *testing.T) {
 		t.Fatalf("go mod tidy failed: %v\n%s", err, out)
 	}
 
-	cmd := exec.CommandContext(ctx, "go", "test", "./internal/provider", "-v", "-run", "TestAccPetResourceLifecycle")
-	cmd.Dir = tmp
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go test failed: %v\n%s", err, out)
-	}
-
-	if !strings.Contains(string(out), "PASS") {
-		t.Fatalf("expected acceptance test to pass, got:\n%s", out)
-	}
+	runPetLifecycle(ctx, t, tmp)
 }
 
-// TestResourceAcceptanceTestFile_MalformedImportFormatFailsLoud is the L-26
+// TestResourceAcceptanceTestFile_MalformedImportFormatFailsLoud is the
 // regression guard: an importable resource whose ImportIDFormat cannot be
 // parsed must surface a generation error from Render rather than silently
-// dropping the import test step. Before L-26, acceptanceTestSteps swallowed the
+// dropping the import test step. Before that, acceptanceTestSteps swallowed the
 // parse error and emitted a test with no import step, invisibly losing import
 // coverage.
 func TestResourceAcceptanceTestFile_MalformedImportFormatFailsLoud(t *testing.T) {
@@ -634,8 +366,8 @@ func TestResourceAcceptanceTestFiles_Multiple(t *testing.T) {
 	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
 
 	files := ResourceAcceptanceTestFiles(pir, cfg)
-	if len(files) != len(pir.Resources) {
-		t.Fatalf("ResourceAcceptanceTestFiles() returned %d files, want %d", len(files), len(pir.Resources))
+	if len(files) != len(pir.Resources)+1 || files[len(files)-1].Path != mockServerPath {
+		t.Fatalf("ResourceAcceptanceTestFiles() returned %d files, want %d and the mock server", len(files), len(pir.Resources))
 	}
 
 	if files[0].Path != "internal/provider/resource_pet_acceptance_test.go" {
@@ -667,8 +399,8 @@ func TestResourceAcceptanceTestFiles_SkipsScaffolded(t *testing.T) {
 	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
 
 	files := ResourceAcceptanceTestFiles(pir, cfg)
-	if len(files) != 1 {
-		t.Fatalf("ResourceAcceptanceTestFiles() returned %d files, want 1 (scaffolded resource skipped)", len(files))
+	if len(files) != 2 || files[1].Path != mockServerPath {
+		t.Fatalf("ResourceAcceptanceTestFiles() returned %d files, want the test of the wired resource and the mock server", len(files))
 	}
 	if files[0].Path != "internal/provider/resource_pet_acceptance_test.go" {
 		t.Errorf("file[0].Path = %q, want %q", files[0].Path, "internal/provider/resource_pet_acceptance_test.go")
@@ -710,8 +442,9 @@ func TestAcceptanceParamPair(t *testing.T) {
 	intPtr := func(v int) *int {
 		return &v
 	}
-	floatPtr := func(v float64) *float64 {
-		return &v
+	floatPtr := func(v float64) *json.Number {
+		n := json.Number(strconv.FormatFloat(v, 'f', -1, 64))
+		return &n
 	}
 	cases := []struct {
 		name        string
@@ -780,9 +513,11 @@ func TestAcceptanceParamPair(t *testing.T) {
 			wantOK:      true,
 		},
 		{
-			name:   "string pattern admitting one candidate",
-			schema: ir.SchemaIR{Type: ir.TypeString, Pattern: `^[A-Z]{3}-[0-9]+$`},
-			wantOK: false,
+			name:        "string pattern with one listed candidate",
+			schema:      ir.SchemaIR{Type: ir.TypeString, Pattern: `^[A-Z]{3}-[0-9]+$`},
+			wantCreate:  "ABC-1",
+			wantUpdated: "AAA-0",
+			wantOK:      true,
 		},
 		{
 			name:        "int bounds clamp the defaults",
@@ -804,9 +539,11 @@ func TestAcceptanceParamPair(t *testing.T) {
 			wantOK: false,
 		},
 		{
-			name:   "float range collapsing the defaults",
-			schema: ir.SchemaIR{Type: ir.TypeFloat, Minimum: floatPtr(0), Maximum: floatPtr(1)},
-			wantOK: false,
+			name:        "float range without the second default",
+			schema:      ir.SchemaIR{Type: ir.TypeFloat, Minimum: floatPtr(0), Maximum: floatPtr(1)},
+			wantCreate:  "1.0",
+			wantUpdated: "0.0",
+			wantOK:      true,
 		},
 		{
 			name:   "bool enum with one member is pinned",
@@ -865,147 +602,9 @@ func sampleProviderWithAPIKeyAuthIR() ir.ProviderIR {
 	return pir
 }
 
-// TestResourceAcceptanceTestFile_AuthChecks verifies the generated mock server
-// asserts the provider's static-credential auth schemes (REMAINING_GAPS §1.2
-// level (c) + §5 "the mock asserts nothing about auth headers"). For each
-// static scheme (API key in header/query/cookie, HTTP basic) the mock emits a
-// 401 guard. The HTTP bearer and OpenID Connect interceptors both fetch/inject
-// a bearer token and contest the Authorization header under AND semantics, so
-// neither Authorization assertion is emitted (the documented conflict skip);
-// the degenerate no-flows OAuth2 surface contributes nothing. OIDC is
-// token-fetching, so the mock stubs /oauth/token.
-func TestResourceAcceptanceTestFile_AuthChecks(t *testing.T) {
-	pir := sampleProviderWithResourceIR()
-	r := pir.Resources[0]
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-	pir.SecurityIR.Schemes = []ir.SecuritySchemeIR{
-		{Name: "apiKeyCookie", Type: ir.SecuritySchemeAPIKey, In: "cookie", NameField: "session"},
-		{Name: "apiKeyHeader", Type: ir.SecuritySchemeAPIKey, In: "header", NameField: "X-API-Key"},
-		{Name: "apiKeyQuery", Type: ir.SecuritySchemeAPIKey, In: "query", NameField: "api_key"},
-		{Name: "basicAuth", Type: ir.SecuritySchemeHTTP, Scheme: "basic"},
-		{Name: "bearerAuth", Type: ir.SecuritySchemeHTTP, Scheme: "bearer"},
-		{Name: "oauth2", Type: ir.SecuritySchemeOAuth2},
-		{Name: "oidc", Type: ir.SecuritySchemeOpenIDConnect},
-	}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-
-	wantSubstrings := []string{
-		`r.Header.Get("X-API-Key") != "example"`,
-		`r.URL.Query().Get("api_key") != "example"`,
-		`r.Cookie("session")`,
-		`r.BasicAuth()`,
-		`http.StatusUnauthorized`,
-		// OIDC is token-fetching: the mock stubs the token endpoint.
-		`mux.HandleFunc("/oauth/token"`,
-	}
-	for _, want := range wantSubstrings {
-		if !strings.Contains(got, want) {
-			t.Errorf("generated mock missing auth check %q\ncontent:\n%s", want, got)
-		}
-	}
-	// The bearer and OIDC interceptors contest the Authorization header under
-	// AND semantics, so neither bearer assertion is emitted.
-	for _, absent := range []string{
-		`r.Header.Get("Authorization") != "Bearer example"`,
-		`r.Header.Get("Authorization") != "Bearer example-token"`,
-	} {
-		if strings.Contains(got, absent) {
-			t.Errorf("contested Authorization assertion %q must not be emitted\ncontent:\n%s", absent, got)
-		}
-	}
-	// Exactly four 401 guards: one per static-credential scheme. The degenerate
-	// no-flows OAuth2 surface must not contribute a guard (no interceptor).
-	if n := strings.Count(got, "http.StatusUnauthorized"); n != 4 {
-		t.Errorf("StatusUnauthorized occurrences = %d, want 4 (bearer/oidc contested, no-flows oauth2 skipped)\ncontent:\n%s", n, got)
-	}
-}
-
-// TestResourceAcceptanceTestFile_NoAuthOmitsChecks verifies that a provider with
-// no security scheme generates a mock with no auth guards, so the handler is
-// unchanged for unauthenticated providers (regression guard).
-func TestResourceAcceptanceTestFile_NoAuthOmitsChecks(t *testing.T) {
-	pir := sampleProviderWithResourceIR()
-	r := pir.Resources[0]
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	if strings.Contains(buf.String(), "http.StatusUnauthorized") {
-		t.Errorf("unauthenticated provider mock emitted a 401 auth guard\ncontent:\n%s", buf.String())
-	}
-}
-
-// TestResourceAcceptanceTestFile_MockRejectsMissingAuth generates a provider
-// module whose mock server asserts an API-key header, then runs a direct test
-// against the generated mock proving a request without the credential is
-// rejected with 401. This is the §1.2 level (c) rejection half: it proves the
-// generated mock actually enforces the credential, not just that the check
-// renders. It needs no terraform binary (it hits the httptest server directly).
-func TestResourceAcceptanceTestFile_MockRejectsMissingAuth(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping compile-time mock auth rejection test in short mode")
-	}
-	pir := sampleProviderWithAPIKeyAuthIR()
-	tmp := generateResourceAcceptanceTestModule(t, pir)
-
-	rejectTest := `package provider
-
-import (
-	"io"
-	"net/http"
-	"testing"
-)
-
-func TestMockRejectsMissingAuth(t *testing.T) {
-	s := newPetResourceMockServer()
-	defer s.Close()
-	resp, err := http.Get(s.URL + "/pets")
-	if err != nil {
-		t.Fatalf("http.Get: %v", err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("status = %d, want %d (mock must reject missing X-API-Key)", resp.StatusCode, http.StatusUnauthorized)
-	}
-}
-`
-	if err := os.WriteFile(filepath.Join(tmp, "internal", "provider", "zz_mock_auth_reject_test.go"), []byte(rejectTest), 0o600); err != nil {
-		t.Fatalf("write reject test: %v", err)
-	}
-
-	ctx, cancel := contextWithTimeout(t, 5*time.Minute)
-	defer cancel()
-
-	tidyCmd := exec.CommandContext(ctx, "go", "mod", "tidy")
-	tidyCmd.Dir = tmp
-	if out, err := tidyCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go mod tidy failed: %v\n%s", err, out)
-	}
-
-	cmd := exec.CommandContext(ctx, "go", "test", "./internal/provider", "-v", "-run", "TestMockRejectsMissingAuth")
-	cmd.Dir = tmp
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go test failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "PASS") {
-		t.Fatalf("expected mock reject test to pass, got:\n%s", out)
-	}
-}
-
 // TestResourceAcceptanceTestFile_AuthLifecycle generates a provider module whose
 // mock server asserts an API-key header and runs the full generated acceptance
-// lifecycle (create/update/import/delete) against it. Passing proves the §1.2
+// lifecycle (create/update/import/delete) against it. Passing proves the
 // level (c) acceptance half end to end: the generated Configure wires
 // client.APIKeyAuth from the api_key config attribute, the interceptor attaches
 // X-API-Key: example to every request, and the mock accepts the credential. It
@@ -1032,15 +631,7 @@ func TestResourceAcceptanceTestFile_AuthLifecycle(t *testing.T) {
 		t.Fatalf("go mod tidy failed: %v\n%s", err, out)
 	}
 
-	cmd := exec.CommandContext(ctx, "go", "test", "./internal/provider", "-v", "-run", "TestAccPetResourceLifecycle")
-	cmd.Dir = tmp
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go test failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "PASS") {
-		t.Fatalf("expected auth acceptance test to pass, got:\n%s", out)
-	}
+	runPetLifecycle(ctx, t, tmp)
 }
 
 // sampleProviderWithOAuth2ClientCredentialsIR returns a provider fixture that
@@ -1074,7 +665,7 @@ func sampleProviderWithOAuth2ClientCredentialsIR() ir.ProviderIR {
 
 // TestResourceAcceptanceTestFile_OAuth2AuthChecks verifies the generated mock
 // server stubs the OAuth2 token endpoint and asserts the resulting bearer
-// token on the resource path (REMAINING_GAPS §1.2 level (c) for OAuth2
+// token on the resource path (level (c) for OAuth2
 // client_credentials). The mock registers /oauth/token returning a fixed
 // token, and the resource handler rejects requests missing
 // "Authorization: Bearer example-token" with 401. The acceptance config
@@ -1094,9 +685,8 @@ func TestResourceAcceptanceTestFile_OAuth2AuthChecks(t *testing.T) {
 	got := buf.String()
 
 	wantSubstrings := []string{
-		`mux.HandleFunc("/oauth/token"`,
-		`\"access_token\":\"example-token\"`,
-		`r.Header.Get("Authorization") != "Bearer example-token"`,
+		`security: [][]string{{"oauth2"}}`,
+		`server.credentials = map[string]credentialCheck{"oauth2": bearerCheck(mockToken)}`,
 		`token_url = \"%s\"`,
 		`server.URL+"/oauth/token"`,
 	}
@@ -1104,40 +694,6 @@ func TestResourceAcceptanceTestFile_OAuth2AuthChecks(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated OAuth2 mock/config missing %q\ncontent:\n%s", want, got)
 		}
-	}
-	// Exactly one 401 guard: the OAuth2 bearer check. The api_key config
-	// attribute is present (inherited from the sample fixture) but no API key
-	// scheme is declared, so it contributes no guard.
-	if n := strings.Count(got, "http.StatusUnauthorized"); n != 1 {
-		t.Errorf("StatusUnauthorized occurrences = %d, want 1 (OAuth2 bearer only)\ncontent:\n%s", n, got)
-	}
-}
-
-// TestResourceAcceptanceTestFile_OAuth2AndBearerConflictSkipsHeaderCheck
-// verifies that when an OAuth2 client_credentials scheme and an HTTP bearer
-// scheme are both declared, the mock emits neither Authorization assertion:
-// both interceptors write the Authorization header (last writer wins under the
-// provider's AND semantics), so either assertion could spuriously fail. This is
-// the documented AND-semantics limitation, not a silent drop of coverage.
-func TestResourceAcceptanceTestFile_OAuth2AndBearerConflictSkipsHeaderCheck(t *testing.T) {
-	pir := sampleProviderWithOAuth2ClientCredentialsIR()
-	pir.SecurityIR.Schemes = append(pir.SecurityIR.Schemes, ir.SecuritySchemeIR{
-		Name: "bearerAuth", Type: ir.SecuritySchemeHTTP, Scheme: "bearer",
-	})
-	r := pir.Resources[0]
-	cfg := BuildConfig{ProviderName: pir.Name, Namespace: pir.Name}
-
-	file := ResourceAcceptanceTestFile(pir, r, cfg)
-	var buf bytes.Buffer
-	if err := file.Render(&buf); err != nil {
-		t.Fatalf("Render() error = %v", err)
-	}
-	got := buf.String()
-	if strings.Contains(got, `Bearer example-token`) {
-		t.Errorf("OAuth2 bearer assertion emitted alongside HTTP bearer scheme (Authorization conflict)\ncontent:\n%s", got)
-	}
-	if strings.Contains(got, `Bearer example"`) {
-		t.Errorf("HTTP bearer assertion emitted alongside OAuth2 client_credentials scheme (Authorization conflict)\ncontent:\n%s", got)
 	}
 }
 
@@ -1177,9 +733,8 @@ func TestResourceAcceptanceTestFile_OAuth2PasswordAuthChecks(t *testing.T) {
 	got := buf.String()
 
 	wantSubstrings := []string{
-		`mux.HandleFunc("/oauth/token"`,
-		`\"access_token\":\"example-token\"`,
-		`r.Header.Get("Authorization") != "Bearer example-token"`,
+		`security: [][]string{{"oauth2"}}`,
+		`server.credentials = map[string]credentialCheck{"oauth2": bearerCheck(mockToken)}`,
 		`token_url = \"%s\"`,
 		`server.URL+"/oauth/token"`,
 	}
@@ -1187,9 +742,6 @@ func TestResourceAcceptanceTestFile_OAuth2PasswordAuthChecks(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("generated OAuth2 password mock/config missing %q\ncontent:\n%s", want, got)
 		}
-	}
-	if n := strings.Count(got, "http.StatusUnauthorized"); n != 1 {
-		t.Errorf("StatusUnauthorized occurrences = %d, want 1 (OAuth2 bearer only)\ncontent:\n%s", n, got)
 	}
 }
 
@@ -1226,8 +778,7 @@ func TestResourceAcceptanceTestFile_OpenIDConnectAuthChecks(t *testing.T) {
 	got := buf.String()
 
 	wantSubstrings := []string{
-		`mux.HandleFunc("/oauth/token"`,
-		`r.Header.Get("Authorization") != "Bearer example-token"`,
+		`server.credentials = map[string]credentialCheck{"oidc": bearerCheck(mockToken)}`,
 		`oidc_token_url = \"%s\"`,
 		`server.URL+"/oauth/token"`,
 	}
@@ -1236,15 +787,12 @@ func TestResourceAcceptanceTestFile_OpenIDConnectAuthChecks(t *testing.T) {
 			t.Errorf("generated OIDC mock/config missing %q\ncontent:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "http.StatusUnauthorized"); n != 1 {
-		t.Errorf("StatusUnauthorized occurrences = %d, want 1 (OIDC bearer only)\ncontent:\n%s", n, got)
-	}
 }
 
 // TestResourceAcceptanceTestFile_OAuth2Lifecycle generates a provider module
 // whose mock server stubs the OAuth2 token endpoint and asserts the resulting
 // bearer token, then runs the full generated acceptance lifecycle
-// (create/update/import/delete) against it. Passing proves the §1.2 level (c)
+// (create/update/import/delete) against it. Passing proves the level (c)
 // OAuth2 client_credentials coverage end to end: the generated Configure wires
 // client.OAuth2ClientCredentials from the client_id/client_secret/token_url
 // config attributes, the interceptor fetches a token from the mock's
@@ -1272,20 +820,12 @@ func TestResourceAcceptanceTestFile_OAuth2Lifecycle(t *testing.T) {
 		t.Fatalf("go mod tidy failed: %v\n%s", err, out)
 	}
 
-	cmd := exec.CommandContext(ctx, "go", "test", "./internal/provider", "-v", "-run", "TestAccPetResourceLifecycle")
-	cmd.Dir = tmp
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go test failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "PASS") {
-		t.Fatalf("expected OAuth2 acceptance test to pass, got:\n%s", out)
-	}
+	runPetLifecycle(ctx, t, tmp)
 }
 
 // TestResourceAcceptanceTestFile_NonIDAttrAndPOSTDelete verifies the mock server
 // adapts to a resource whose ID attribute is not named "id" and whose delete is
-// a non-DELETE method on a nested path (G-21). The mock must echo the ID back
+// a non-DELETE method on a nested path. The mock must echo the ID back
 // under the actual ID attribute name (body["symbol"], not body["id"]) so the
 // create response decodes into the resource's ID attribute; the create status
 // must stay the spec's 201 rather than being overwritten by the nested-path
@@ -1326,10 +866,9 @@ func TestResourceAcceptanceTestFile_NonIDAttrAndPOSTDelete(t *testing.T) {
 	got := buf.String()
 
 	wantSubstrings := []string{
-		`body["symbol"] = "example-id"`, // ID echoed under the ID attribute name
-		`w.WriteHeader(201)`,            // create status not overwritten by the delete
-		`strings.Contains(id, "/")`,     // nested-path POST dispatched to delete
-		`w.WriteHeader(200)`,            // delete status
+		`server.identifier = []string{"symbol"}`,
+		`server.create = mockOperation{method: "POST", path: "/ships", status: 201}`,
+		`server.remove = mockOperation{method: "POST", path: "/ships/{symbol}/scrap", status: 200}`,
 	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(got, want) {
@@ -1337,7 +876,7 @@ func TestResourceAcceptanceTestFile_NonIDAttrAndPOSTDelete(t *testing.T) {
 		}
 	}
 	for _, absent := range []string{
-		`body["id"] = "example-id"`,                                // must not hardcode the "id" key
+		`server.update`,
 		`Config: testAccShipResourceConfig(server.URL, "updated")`, // no update step for a scaffold Update
 	} {
 		if strings.Contains(got, absent) {
@@ -1347,14 +886,9 @@ func TestResourceAcceptanceTestFile_NonIDAttrAndPOSTDelete(t *testing.T) {
 }
 
 // TestResourceAcceptanceTestFile_PutAsCreateDispatch verifies the mock server
-// for a PUT-as-create (upsert) resource: the instance-path PUT is the Create,
-// the same PUT is the Update, and the create branch must dispatch on
-// http.MethodPut rather than a hard-coded POST. Because create and update
-// share the instance PUT, the update branch must drop http.MethodPut (keeping
-// only http.MethodPatch) so the generated switch has no duplicate case labels.
-// The acceptance update step must also mutate a non-identifier attribute: the
-// id is Required for a PUT-as-create resource, but changing it would rewrite
-// the instance path rather than test a real update.
+// for a PUT-as-create (upsert) resource, whose create and update are the same
+// operation. The update step must mutate a non-identifier attribute: changing
+// the identifier would rewrite the instance path rather than test an update.
 func TestResourceAcceptanceTestFile_PutAsCreateDispatch(t *testing.T) {
 	r := ir.ResourceIR{
 		Name:        "alarm",
@@ -1388,19 +922,10 @@ func TestResourceAcceptanceTestFile_PutAsCreateDispatch(t *testing.T) {
 	}
 	got := buf.String()
 
-	// The create branch must match the PUT method, not a hard-coded POST, so a
-	// PUT create reaches the create handler.
-	if !strings.Contains(got, `case http.MethodPut:`) {
-		t.Errorf("PUT-as-create mock must dispatch create on http.MethodPut\ncontent:\n%s", got)
-	}
-	// The update branch must not re-list http.MethodPut (duplicate case label is
-	// a compile error); only http.MethodPatch should remain for update.
-	putCount := strings.Count(got, `http.MethodPut`)
-	if putCount != 1 {
-		t.Errorf("http.MethodPut must appear exactly once (create branch only); got %d\ncontent:\n%s", putCount, got)
-	}
-	if !strings.Contains(got, `case http.MethodPatch:`) {
-		t.Errorf("update branch must still dispatch http.MethodPatch\ncontent:\n%s", got)
+	for _, operation := range []string{"create", "update"} {
+		if want := "server." + operation + ` = mockOperation{method: "PUT", path: "/alarms/{alarm_id}", status: 200}`; !strings.Contains(got, want) {
+			t.Errorf("the mock is missing %q\ncontent:\n%s", want, got)
+		}
 	}
 	// The update step must mutate a non-identifier attribute (severity), not the
 	// Required alarm_id, so the test exercises a real update rather than an
@@ -1481,13 +1006,9 @@ func TestResourceAcceptanceTestFile_DiscriminatedUnion(t *testing.T) {
 	}
 }
 
-// TestResourceAcceptanceTestFile_NestedCollectionRead verifies that the
-// stateful mock for a child resource (read_collection_path) wraps the stored
-// element in the nested read shape the generated Read navigation expects —
-// {"portFilter": {"rules": {"mock_collection": [body]}}} for NestedCollectionPath
-// "rules.*" with envelope "portFilter" — and that the import step is omitted:
-// the mock's read path carries only the parent id, so it cannot serve an
-// element keyed by an arbitrary imported identifier.
+// TestResourceAcceptanceTestFile_NestedCollectionRead verifies that the mock of
+// a child resource (read_collection_path) returns the object where the generated
+// Read looks for it: in an array inside the response of its parent.
 func TestResourceAcceptanceTestFile_NestedCollectionRead(t *testing.T) {
 	r := ir.ResourceIR{
 		Name:     "port_filter_rule",
@@ -1518,19 +1039,18 @@ func TestResourceAcceptanceTestFile_NestedCollectionRead(t *testing.T) {
 	}
 	got := buf.String()
 
-	if !strings.Contains(got, `map[string]any{"portFilter": map[string]any{"rules": map[string]any{"mock_collection": []any{body}}}}`) {
-		t.Errorf("mock GET response must wrap the stored element in the nested collection shape; content:\n%s", got)
+	if want := `wrap: []string{"portFilter", "rules", "items", "[]"}`; !strings.Contains(got, want) {
+		t.Errorf("the mock's read response should have the object at %s; content:\n%s", want, got)
 	}
-	if strings.Contains(got, "ImportState") {
-		t.Errorf("nested-collection child resources must not emit an import step; content:\n%s", got)
+	if !strings.Contains(got, "ImportStateVerify: true") {
+		t.Errorf("the import is not verified; content:\n%s", got)
 	}
 }
 
 // TestResourceFile_PathParamOmittedFromRequestBody verifies that attributes
-// folded into the schema from operation path parameters (child resources) are
-// deleted from the marshaled request-body maps the generated Create and
-// Update helpers build: modelToJSONMap reflects the whole model, so without
-// the delete the path param would leak into the JSON body (issue #64).
+// folded into the schema from operation path parameters (child resources), and
+// those that only the API sets, are left out of the request bodies of Create
+// and Update: modelToJSONMap reflects the whole model (issue #64).
 func TestResourceFile_PathParamOmittedFromRequestBody(t *testing.T) {
 	bodySchema := &ir.SchemaIR{Attributes: []ir.AttributeIR{
 		{Name: "action", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
@@ -1558,10 +1078,7 @@ func TestResourceFile_PathParamOmittedFromRequestBody(t *testing.T) {
 	}
 	got := buf.String()
 
-	if n := strings.Count(got, `delete(body, "portId")`); n != 2 {
-		t.Errorf("create AND update bodies must each omit the path param (found %d deletes); content:\n%s", n, got)
-	}
-	if strings.Contains(got, `delete(body, "action")`) || strings.Contains(got, `delete(body, "id")`) {
-		t.Errorf("non-path-param attributes must not be deleted from the body; content:\n%s", got)
+	if n := strings.Count(got, `omitFromBody(body, []string{"id"}, []string{"portId"})`); n != 2 {
+		t.Errorf("create and update must each omit exactly the computed and the path parameter attribute (found %d); content:\n%s", n, got)
 	}
 }

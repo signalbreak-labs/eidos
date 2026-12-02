@@ -1,4 +1,5 @@
-// Package mcp implements the eidos/generate-config Model Context Protocol tool.
+// Package mcp implements the Model Context Protocol server of eidos and its
+// tools (see NewServer).
 package mcp
 
 import (
@@ -7,10 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
-	"runtime/debug"
 	"strings"
-	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -18,12 +16,10 @@ import (
 
 	"github.com/signalbreak-labs/eidos/pkg/api"
 	"github.com/signalbreak-labs/eidos/pkg/config"
-	"github.com/signalbreak-labs/eidos/pkg/diagnostics"
-	"github.com/signalbreak-labs/eidos/pkg/generator"
-	"github.com/signalbreak-labs/eidos/pkg/parser"
+	"github.com/signalbreak-labs/eidos/pkg/pipeline"
 )
 
-// GenerateConfigArgs is the argument shape accepted by eidos/generate-config.
+// GenerateConfigArgs is the argument shape accepted by eidos_generate_config.
 type GenerateConfigArgs struct {
 	// Spec is the OpenAPI document as a JSON/YAML string or a parsed object.
 	Spec any `json:"spec"`
@@ -41,22 +37,22 @@ type GenerateConfigArgs struct {
 	IncludeOperations []string `json:"include_operations,omitempty"`
 }
 
-// GenerateConfigResult is the JSON shape returned by eidos/generate-config.
+// GenerateConfigResult is the JSON shape returned by eidos_generate_config.
 type GenerateConfigResult struct {
 	Config      string               `json:"config"`
 	Diagnostics []api.DiagnosticJSON `json:"diagnostics"`
 	// Valid reports whether the spec validated without error-severity
 	// diagnostics. It mirrors api.ValidateResponse.Valid and lets an MCP client
 	// distinguish a starter config produced from a clean spec from one produced
-	// (or, when false, withheld) from a spec with known errors (M-54). When
+	// (or, when false, withheld) from a spec with known errors. When
 	// Valid is false, Config is empty even if an IR preview was built.
 	Valid bool `json:"valid"`
 }
 
-// GenerateConfigTool returns the eidos/generate-config MCP tool definition.
+// GenerateConfigTool returns the eidos_generate_config MCP tool definition.
 func GenerateConfigTool() *mcp.Tool {
 	return &mcp.Tool{
-		Name:        "eidos/generate-config",
+		Name:        "eidos_generate_config",
 		Description: "Generate a starter Eidos generator.yaml configuration from an OpenAPI specification. Format may be yaml (default) or json; include_comments adds generator metadata (YAML section comments, JSON _generator field).",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -86,7 +82,7 @@ func GenerateConfigTool() *mcp.Tool {
 		},
 		OutputSchema: &jsonschema.Schema{
 			Type:        "object",
-			Description: "Result of the eidos/generate-config tool call",
+			Description: "Result of the eidos_generate_config tool call",
 			Required:    []string{"config", "diagnostics", "valid"},
 			Properties: map[string]*jsonschema.Schema{
 				"config": {
@@ -147,82 +143,43 @@ func GenerateConfigTool() *mcp.Tool {
 	}
 }
 
-// HandleGenerateConfig runs the Eidos discovery pipeline against the supplied
-// spec and returns a serialized generator config plus any diagnostics.
-//
-// The three return values are:
-//   - *mcp.CallToolResult: the MCP tool result content (application errors are
-//     embedded here, not returned as the third error value).
-//   - GenerateConfigResult: the structured output value for clients that
-//     support parsed tool results.
-//   - error: reserved for protocol-level errors; it is always nil because
-//     application errors are represented as diagnostics inside the result.
-func HandleGenerateConfig(ctx context.Context, req *mcp.CallToolRequest, args GenerateConfigArgs) (res *mcp.CallToolResult, out GenerateConfigResult, err error) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			// Log the panic with a stack trace server-side so a recurring
-			// generator panic leaves evidence to debug from; the client only
-			// sees a generic diagnostic (L-66: the prior recovery converted the
-			// panic to a diagnostic with no stack trace and no server log).
-			log.Printf("panic in eidos/generate-config handler: %v\n%s", rec, debug.Stack())
-			res, out = resultFromError(fmt.Errorf("panic in generate-config handler: %v", rec))
-			err = nil
+// HandleGenerateConfig implements eidos_generate_config. The config comes from
+// the same code as `eidos generate-config`.
+func HandleGenerateConfig(ctx context.Context, req *mcp.CallToolRequest, args GenerateConfigArgs) (*mcp.CallToolResult, GenerateConfigResult, error) {
+	return runTool(ctx, "eidos_generate_config", generateConfigErrorResult, func(func()) (GenerateConfigResult, bool, error) {
+		in, err := loadToolInput(ctx, req, args.Spec, "")
+		if err != nil {
+			return GenerateConfigResult{}, true, err
 		}
-	}()
-
-	specSource, err := normalizeSpecSource(ctx, args.Spec, rawArguments(req))
-	if err != nil {
-		res, out = resultFromError(err)
-		return res, out, nil
-	}
-
-	resp := validateSpecContext(ctx, specSource)
-
-	result := GenerateConfigResult{}
-	if resp.Diagnostics != nil {
-		result.Diagnostics = resp.Diagnostics
-	} else {
-		result.Diagnostics = []api.DiagnosticJSON{}
-	}
-	// Surface validation status so an MCP client can tell whether the spec
-	// validated (M-54). Config generation is gated on Valid so a starter config
-	// is never produced from a spec with error-severity diagnostics, even when
-	// parsing succeeded enough to build an IR preview.
-	result.Valid = resp.Valid
-	if resp.Valid && resp.IRPreview != nil {
-		cfg, genErr := generator.GenerateConfig(*resp.IRPreview)
-		if genErr != nil {
+		cfg, _, diags, err := pipeline.GenerateStarterConfig(ctx, in.spec, pipeline.StarterOptions{
+			SkipOperations:    args.SkipOperations,
+			IncludeOperations: args.IncludeOperations,
+		})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return GenerateConfigResult{}, true, ctxErr
+		}
+		result := GenerateConfigResult{Diagnostics: apiDiags(diags)}
+		// A config built from a spec with errors would misrepresent it, so it
+		// is withheld even when there is one.
+		if err == nil && !diags.HasErrors() {
+			var data []byte
+			if data, err = marshalConfig(cfg, args.Format, args.IncludeComments); err == nil {
+				result.Config = string(data)
+				for _, w := range cfg.Warnings {
+					result.Diagnostics = append(result.Diagnostics, api.DiagnosticJSON{Severity: "warning", Summary: w})
+				}
+			}
+		}
+		if err != nil {
 			result.Diagnostics = append(result.Diagnostics, api.DiagnosticJSON{
 				Severity: "error",
 				Summary:  "Config generation failed",
-				Detail:   genErr.Error(),
+				Detail:   err.Error(),
 			})
-		} else {
-			applyOperationFilters(cfg, args.SkipOperations, args.IncludeOperations)
-			out, marshalErr := marshalConfig(cfg, args.Format, args.IncludeComments)
-			if marshalErr != nil {
-				result.Diagnostics = append(result.Diagnostics, api.DiagnosticJSON{
-					Severity: "error",
-					Summary:  "Failed to serialize generated config",
-					Detail:   marshalErr.Error(),
-				})
-			} else {
-				result.Config = string(out)
-			}
 		}
-	}
-
-	data, err := json.Marshal(result)
-	if err != nil {
-		res, out = resultFromError(fmt.Errorf("failed to marshal tool result: %w", err))
-		return res, out, nil
-	}
-
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(data)},
-		},
-	}, result, nil
+		result.Valid = !hasErrorDiags(result.Diagnostics)
+		return result, !result.Valid, nil
+	})
 }
 
 // maxSpecSize is the largest OpenAPI document the MCP tool will accept. It
@@ -234,77 +191,17 @@ func HandleGenerateConfig(ctx context.Context, req *mcp.CallToolRequest, args Ge
 // post-decode and does not bound the transport-level memory the SDK allocates
 // while parsing the request. It prevents the handler itself from amplifying a
 // huge spec into the generator pipeline, but a client could still exhaust
-// memory during the SDK's own decode (L-67: the prior comment's OOM claim held
+// memory during the SDK's own decode (the prior comment's OOM claim held
 // only after decode).
 const maxSpecSize = 10 * 1024 * 1024 // 10 MiB
 
-// validateContextMu guards validateContextFn. Tests swap validateContextFn to
-// exercise panic-recovery paths; the mutex makes that swap safe if a future
-// test runs in parallel with the handler (L-71: the prior mutable package
-// global was a latent data race).
-var (
-	validateContextMu sync.RWMutex
-	validateContextFn = api.ValidateContext
-)
-
-// validateContext calls the (possibly test-swapped) validate function under the
-// seam mutex. Production reads the default api.ValidateContext.
-func validateContext(ctx context.Context, spec []byte) api.ValidateResponse {
-	validateContextMu.RLock()
-	fn := validateContextFn
-	validateContextMu.RUnlock()
-	return fn(ctx, spec)
-}
-
-func validateSpecContext(ctx context.Context, spec normalizedSpec) api.ValidateResponse {
-	if spec.name == "" {
-		return validateContext(ctx, spec.data)
-	}
-	return api.ValidateContextWithName(ctx, spec.data, spec.name, spec.contentType)
-}
-
-// setValidateContextForTest swaps the validate function used by the handler.
-// It is intended for tests only and acquires the seam mutex so the swap does
-// not race with in-flight handler calls.
-func setValidateContextForTest(fn func(context.Context, []byte) api.ValidateResponse) {
-	validateContextMu.Lock()
-	validateContextFn = fn
-	validateContextMu.Unlock()
-}
-
-type normalizedSpec struct {
-	data        []byte
-	name        string
-	contentType string
-}
-
-func (s normalizedSpec) displayName() string {
-	if s.name != "" {
-		return s.name
-	}
-	return "spec"
-}
-
-func parseNormalizedSpec(spec normalizedSpec) (*parser.Spec, diagnostics.Diagnostics, error) {
-	if spec.name == "" {
-		return api.ParseSpec(spec.data, spec.displayName())
-	}
-	return api.ParseSpecWithName(spec.data, spec.name)
-}
-
-// normalizeSpec resolves a spec argument into raw spec bytes.
-func normalizeSpec(ctx context.Context, spec any, rawArgs json.RawMessage) ([]byte, error) {
-	normalized, err := normalizeSpecSource(ctx, spec, rawArgs)
-	return normalized.data, err
-}
-
 // normalizeSpecSource also retains a loaded file's canonical path so relative
 // references have the same base in every MCP tool.
-func normalizeSpecSource(ctx context.Context, spec any, rawArgs json.RawMessage) (normalizedSpec, error) {
+func normalizeSpecSource(ctx context.Context, spec any, rawArgs json.RawMessage) (pipeline.Source, error) {
 	if spec == nil {
-		return normalizedSpec{}, fmt.Errorf("spec is required")
+		return pipeline.Source{}, fmt.Errorf("spec is required")
 	}
-	var normalized normalizedSpec
+	var normalized pipeline.Source
 	switch v := spec.(type) {
 	case string:
 		// A string may be inline spec content OR a reference the CLI also
@@ -312,40 +209,41 @@ func normalizeSpecSource(ctx context.Context, spec any, rawArgs json.RawMessage)
 		// to load it as a reference first; if it is not one, treat it as inline
 		// content so callers that pass the spec body still work.
 		if data, contentType, name, err := loadSpecRef(ctx, v); err == nil {
-			normalized = normalizedSpec{data: data, name: name, contentType: contentType}
+			// Already size-checked, against a limit the operator can change.
+			return pipeline.Source{Data: data, Name: name, ContentType: contentType}, nil
 		} else if errors.Is(err, errNotASourceRef) {
-			normalized.data = []byte(v)
+			normalized.Data = []byte(v)
 		} else {
-			return normalizedSpec{}, err
+			return pipeline.Source{}, err
 		}
 	case []byte:
-		normalized.data = v
+		normalized.Data = v
 	case json.RawMessage:
-		normalized.data = []byte(v)
+		normalized.Data = []byte(v)
 	case map[string]any:
 		// The MCP SDK decodes object arguments into map[string]any with plain
 		// encoding/json, which turns every number into a float64 and silently
-		// rounds integers beyond 2^53 (L7). Re-extract the spec from the raw
+		// rounds integers beyond 2^53. Re-extract the spec from the raw
 		// wire arguments so integer precision survives the transport boundary,
 		// matching the string-spec path. Fall back to marshaling the decoded
 		// map when the raw arguments are unavailable (e.g. direct handler calls
 		// in tests).
 		if raw, ok := specFromRawArguments(rawArgs); ok {
-			normalized.data = raw
+			normalized.Data = raw
 		} else {
 			data, err := json.Marshal(v)
 			if err != nil {
-				return normalizedSpec{}, fmt.Errorf("failed to marshal spec object: %w", err)
+				return pipeline.Source{}, fmt.Errorf("failed to marshal spec object: %w", err)
 			}
-			normalized.data = data
+			normalized.Data = data
 		}
 	default:
 		// Reject scalar or otherwise unsupported types early instead of
 		// letting api.Validate fail with a less helpful parse error.
-		return normalizedSpec{}, fmt.Errorf("spec must be a string, []byte, json.RawMessage, or map[string]any, got %T", v)
+		return pipeline.Source{}, fmt.Errorf("spec must be a string, []byte, json.RawMessage, or map[string]any, got %T", v)
 	}
-	if len(normalized.data) > maxSpecSize {
-		return normalizedSpec{}, fmt.Errorf("spec exceeds maximum size of %d bytes", maxSpecSize)
+	if len(normalized.Data) > maxSpecSize {
+		return pipeline.Source{}, fmt.Errorf("spec exceeds maximum size of %d bytes", maxSpecSize)
 	}
 	return normalized, nil
 }
@@ -353,7 +251,7 @@ func normalizeSpecSource(ctx context.Context, spec any, rawArgs json.RawMessage)
 // specFromRawArguments extracts the raw JSON bytes of the "spec" argument from
 // the original wire arguments. The SDK decodes object arguments into
 // map[string]any with float64 numbers, which silently rounds integers beyond
-// 2^53; re-decoding the raw bytes preserves them (L7). It returns ok=false when
+// 2^53; re-decoding the raw bytes preserves them. It returns ok=false when
 // the arguments are absent or the spec is not a JSON object, in which case the
 // caller falls back to marshaling the decoded map.
 func specFromRawArguments(rawArgs json.RawMessage) (json.RawMessage, bool) {
@@ -375,7 +273,7 @@ func specFromRawArguments(rawArgs json.RawMessage) (json.RawMessage, bool) {
 // rawArguments returns the original wire arguments for a tool call, or nil when
 // the request is absent. The SDK decodes object arguments into map[string]any
 // with float64 numbers, so normalizeSpec re-reads the raw bytes to preserve
-// integer precision (L7).
+// integer precision.
 func rawArguments(req *mcp.CallToolRequest) json.RawMessage {
 	if req == nil || req.Params == nil {
 		return nil
@@ -387,9 +285,8 @@ func rawArguments(req *mcp.CallToolRequest) json.RawMessage {
 // resolves a spec: a string may be inline YAML/JSON content, a local file path,
 // or a file:// URL. It tries to load the string as a file reference first; if it
 // is not one, it returns the string unchanged so callers that pass the config
-// body inline keep working. An empty config is returned empty (a no-op for
-// mergeConfigIntoSpec). This lets an LLM pass `config` by path or file:// URL
-// instead of only inline contents (M-76).
+// body inline keep working. An empty config is returned empty. This lets an LLM
+// pass `config` by path or file:// URL instead of only inline contents.
 func normalizeConfig(ctx context.Context, configYAML string) (string, error) {
 	if strings.TrimSpace(configYAML) == "" {
 		return "", nil
@@ -402,22 +299,6 @@ func normalizeConfig(ctx context.Context, configYAML string) (string, error) {
 	return configYAML, nil
 }
 
-// applyOperationFilters copies user-supplied operation filter lists into the
-// generated config so they round-trip to generator.yaml. The actual filtering
-// is performed by the generator pipeline via config.SkipOperations and the
-// provider filter.
-func applyOperationFilters(cfg *config.Config, skip, include []string) {
-	if cfg == nil {
-		return
-	}
-	if len(skip) > 0 {
-		cfg.SkipOperations = append(cfg.SkipOperations, skip...)
-	}
-	if len(include) > 0 {
-		cfg.IncludeOperations = append(cfg.IncludeOperations, include...)
-	}
-}
-
 func marshalConfig(cfg *config.Config, format string, includeComments bool) ([]byte, error) {
 	switch format {
 	case "json":
@@ -426,11 +307,11 @@ func marshalConfig(cfg *config.Config, format string, includeComments bool) ([]b
 			// config's own field order is preserved. The prior implementation
 			// round-tripped through map[string]any, which re-sorts all keys
 			// alphabetically and produces a noisy diff against the non-comments
-			// JSON output (L-70).
+			// JSON output.
 			return json.MarshalIndent(struct {
 				Generator string `json:"_generator"`
 				*config.Config
-			}{Generator: "eidos/generate-config", Config: cfg}, "", "  ")
+			}{Generator: "eidos_generate_config", Config: cfg}, "", "  ")
 		}
 		return json.MarshalIndent(cfg, "", "  ")
 	case "yaml", "":
@@ -444,7 +325,7 @@ func marshalConfig(cfg *config.Config, format string, includeComments bool) ([]b
 		// unreachable through the MCP transport. It is retained for direct
 		// callers (e.g. tests) that bypass the SDK, where an unsupported
 		// format is a genuine caller error rather than a protocol violation
-		// (L-68: previously the two divergent error shapes — the SDK's IsError
+		// (previously the two divergent error shapes — the SDK's IsError
 		// envelope vs. this diagnostics payload — were undocumented).
 		return nil, fmt.Errorf("unsupported format %q", format)
 	}
@@ -508,35 +389,10 @@ func marshalConfigWithComments(cfg *config.Config) ([]byte, error) {
 		return nil, err
 	}
 
-	return append([]byte("# Generated by eidos/generate-config\n"), buf.Bytes()...), nil
+	return append([]byte("# Generated by eidos_generate_config\n"), buf.Bytes()...), nil
 }
 
-func resultFromError(err error) (*mcp.CallToolResult, GenerateConfigResult) {
-	result := GenerateConfigResult{
-		Diagnostics: []api.DiagnosticJSON{
-			{
-				Severity: "error",
-				Summary:  err.Error(),
-			},
-		},
-	}
-	// GenerateConfigResult marshals only plain strings, so json.Marshal cannot
-	// fail for this value in practice. The prior defensive branch returned a
-	// contradictory "failed to marshal error result" message that would have
-	// masked the original error the caller actually needs to see. Should a
-	// future field ever make marshal fallible, surface the original error
-	// verbatim rather than a misleading marshal complaint (L-72).
-	data, marshalErr := json.Marshal(result)
-	if marshalErr != nil {
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.TextContent{Text: err.Error()},
-			},
-		}, result
-	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(data)},
-		},
-	}, result
+// generateConfigErrorResult builds an eidos_generate_config error/panic result.
+func generateConfigErrorResult(err error) GenerateConfigResult {
+	return GenerateConfigResult{Diagnostics: errorDiags(err)}
 }

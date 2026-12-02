@@ -1,0 +1,11 @@
+resource "multi-file-pets_pet" "example" {
+  id   = "example"
+  name = "example"
+  profile = {
+    nickname = "example"
+    pet = {
+      id   = "example"
+      name = "example"
+    }
+  }
+}

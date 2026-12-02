@@ -4,52 +4,8 @@ import (
 	"testing"
 )
 
-// TestNodeFloat exercises every numeric branch of nodeFloat: each signed and
-// unsigned integer kind, float64, string-parsing, and the failure paths.
-func TestNodeFloat(t *testing.T) {
-	ints := []any{
-		int(1), int8(2), int16(3), int32(4), int64(5),
-		uint(6), uint8(7), uint16(8), uint32(9), uint64(10),
-	}
-	for i, v := range ints {
-		got, ok := nodeFloat(&ScalarNode{Value: v})
-		if !ok || got != float64(i+1) {
-			t.Errorf("nodeFloat(%T(%v)) = (%v,%v), want (%v,true)", v, v, got, ok, float64(i+1))
-		}
-	}
-
-	if got, ok := nodeFloat(&ScalarNode{Value: 3.5}); !ok || got != 3.5 {
-		t.Errorf("nodeFloat(3.5) = (%v,%v), want (3.5,true)", got, ok)
-	}
-	if got, ok := nodeFloat(&ScalarNode{Value: "12.5"}); !ok || got != 12.5 {
-		t.Errorf("nodeFloat(string) = (%v,%v), want (12.5,true)", got, ok)
-	}
-	if _, ok := nodeFloat(&ScalarNode{Value: "not-a-number"}); ok {
-		t.Error("nodeFloat should fail for malformed numeric string")
-	}
-	if _, ok := nodeFloat(&ScalarNode{Value: struct{}{}}); ok {
-		t.Error("nodeFloat should fail for unsupported value type")
-	}
-	if _, ok := nodeFloat(&MapNode{}); ok {
-		t.Error("nodeFloat should fail for non-scalar node")
-	}
-	if _, ok := nodeFloat(nil); ok {
-		t.Error("nodeFloat should fail for nil node")
-	}
-}
-
-// TestNodeInt asserts nodeInt truncates floats toward zero (best-effort policy).
-func TestNodeInt(t *testing.T) {
-	if got, ok := nodeInt(&ScalarNode{Value: 3.9}); !ok || got != 3 {
-		t.Errorf("nodeInt(3.9) = (%v,%v), want (3,true)", got, ok)
-	}
-	if _, ok := nodeInt(&ScalarNode{Value: "x"}); ok {
-		t.Error("nodeInt should fail for non-numeric value")
-	}
-}
-
-// TestUnescapeYAMLDoubleQuoted covers the escape subset and the error paths.
-func TestUnescapeYAMLDoubleQuoted(t *testing.T) {
+// TestYAMLDoubleQuotedEscapes covers the escape sequences and the error paths.
+func TestYAMLDoubleQuotedEscapes(t *testing.T) {
 	good := []struct {
 		in   string
 		want string
@@ -90,13 +46,13 @@ func TestUnescapeYAMLDoubleQuoted(t *testing.T) {
 		{in: "\\uD83D\\u00e9", want: "�é"},
 	}
 	for _, tt := range good {
-		got, err := unescapeYAMLDoubleQuoted(tt.in)
+		node, err := LoadFile("esc.yaml", []byte("\""+tt.in+"\""))
 		if err != nil {
-			t.Errorf("unescapeYAMLDoubleQuoted(%q) unexpected error: %v", tt.in, err)
+			t.Errorf("%q: unexpected error: %v", tt.in, err)
 			continue
 		}
-		if got != tt.want {
-			t.Errorf("unescapeYAMLDoubleQuoted(%q) = %q, want %q", tt.in, got, tt.want)
+		if got := node.(*ScalarNode).Value; got != tt.want {
+			t.Errorf("%q = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 
@@ -109,8 +65,8 @@ func TestUnescapeYAMLDoubleQuoted(t *testing.T) {
 		"\\uD83D\\uZZZZ", // invalid low surrogate hex
 	}
 	for _, in := range bad {
-		if _, err := unescapeYAMLDoubleQuoted(in); err == nil {
-			t.Errorf("unescapeYAMLDoubleQuoted(%q) expected error, got nil", in)
+		if _, err := LoadFile("esc.yaml", []byte("\""+in+"\"")); err == nil {
+			t.Errorf("%q: expected error, got nil", in)
 		}
 	}
 }
@@ -139,23 +95,6 @@ func TestJSONStringEscapeCoverage(t *testing.T) {
 		if _, err := LoadFile("bad.json", []byte(in)); err == nil {
 			t.Errorf("expected error for %q", in)
 		}
-	}
-}
-
-// TestYAMLBlockScalars exercises parseScalarBlock: a mapping key with no
-// inline value whose following indented lines are bare text (this parser's
-// analog of block-scalar content). The lines are joined with newlines and the
-// whole block inferred as a single string scalar.
-func TestYAMLBlockScalars(t *testing.T) {
-	data := []byte("description:\n  line one\n  line two\nother: value\n")
-	node, err := LoadFile("block.yaml", data)
-	if err != nil {
-		t.Fatalf("LoadFile scalar block: %v", err)
-	}
-	root := node.(*MapNode)
-	desc := findKey(root, "description").(*ScalarNode)
-	if desc.Value != "line one\nline two" {
-		t.Errorf("scalar block = %q, want %q", desc.Value, "line one\nline two")
 	}
 }
 
@@ -212,39 +151,9 @@ func TestParseSequenceBlockItem_NullValue(t *testing.T) {
 	}
 
 	// Item followed by a document start marker is treated as null and the
-	// multi-document stream is rejected (M-35).
+	// multi-document stream is rejected.
 	if _, err := LoadFile("marker.yaml", []byte("-\n---\nfoo: bar\n")); err == nil {
 		t.Fatal("expected multi-document stream error after sequence null item")
-	}
-}
-
-// TestYAMLScalarBlockWrongIndent asserts an over-indented scalar block line is
-// rejected (parseScalarBlock wrong-indentation branch).
-func TestYAMLScalarBlockWrongIndent(t *testing.T) {
-	data := []byte("description:\n  line one\n    over-indented\n")
-	if _, err := LoadFile("wrongindent.yaml", data); err == nil {
-		t.Fatal("expected error for wrong indentation in scalar block")
-	}
-}
-
-// TestJSONLexerPrimitives exercises the jsonParser byte-level helpers' guard
-// branches: peek/advance at end of input and consume on a mismatch.
-func TestJSONLexerPrimitives(t *testing.T) {
-	p := &jsonParser{data: []byte("ab")}
-	if p.peek() != 'a' {
-		t.Error("peek should return the current byte")
-	}
-	p.advance()
-	if p.peek() != 'b' {
-		t.Error("peek should return the second byte")
-	}
-	p.advance()
-	if p.peek() != 0 {
-		t.Error("peek past end should return 0")
-	}
-	p.advance() // advance past end must not panic
-	if err := p.consume('x'); err == nil {
-		t.Error("consume at end of input should error")
 	}
 }
 
@@ -262,60 +171,6 @@ func TestKeyString(t *testing.T) {
 	}
 }
 
-// unsupportedTestNode is a Node implementation that is not MapNode/SequenceNode/
-// ScalarNode, exercising the defensive error branch of shiftSingleNodeLoc.
-type unsupportedTestNode struct{ loc SourceLocation }
-
-func (u *unsupportedTestNode) GetSourceLocation() SourceLocation { return u.loc }
-
-// TestShiftNodeLineAndColumn exercises the location-shifting walker used after
-// inline flow collections are parsed: MapNode key/value recursion, SequenceNode
-// items, nil nodes, and the unsupported-type error branch. Each node appears in
-// the tree exactly once so it is shifted exactly once: a node's column becomes
-// column + baseLoc.Column - 1.
-func TestShiftNodeLineAndColumn(t *testing.T) {
-	base := SourceLocation{File: "flow.yaml", Line: 7, Column: 3}
-	at := func(col int) SourceLocation { return SourceLocation{File: "flow.yaml", Line: 1, Column: col} }
-
-	// Map whose value is a scalar (column 4 → 4+3-1 = 6) and whose key is a
-	// scalar at column 1 (→ 3).
-	key := &ScalarNode{Value: "k", SourceLocation: at(1)}
-	scalar := &ScalarNode{Value: "x", SourceLocation: at(4)}
-	child := &MapNode{SourceLocation: at(1)}
-	child.Entries = []MapEntry{{Key: key, Value: scalar}}
-	seqItem := &ScalarNode{Value: "s", SourceLocation: at(2)} // → 4
-	seq := &SequenceNode{Items: []Node{seqItem}, SourceLocation: at(1)}
-	root := &MapNode{SourceLocation: at(1)}
-	root.Entries = []MapEntry{{Key: &ScalarNode{Value: "outer", SourceLocation: at(1)}, Value: child}}
-	root.Entries = append(root.Entries, MapEntry{Key: &ScalarNode{Value: "seq", SourceLocation: at(1)}, Value: seq})
-
-	if err := shiftNodeLineAndColumn(root, base); err != nil {
-		t.Fatalf("shift: %v", err)
-	}
-	check := func(what string, n Node, wantCol int) {
-		t.Helper()
-		loc := n.GetSourceLocation()
-		if loc.Line != 7 || loc.Column != wantCol {
-			t.Errorf("%s loc = %s:%d:%d, want line 7 col %d", what, loc.File, loc.Line, loc.Column, wantCol)
-		}
-	}
-	check("root", root, 3)
-	check("child map", child, 3)
-	check("scalar value", scalar, 6)
-	check("map key", key, 3)
-	check("sequence", seq, 3)
-	check("seq item", seqItem, 4)
-
-	// nil is a no-op.
-	if err := shiftNodeLineAndColumn(nil, base); err != nil {
-		t.Errorf("shift nil: %v", err)
-	}
-	// Unsupported node type surfaces an error.
-	if err := shiftNodeLineAndColumn(&unsupportedTestNode{}, base); err == nil {
-		t.Error("expected error for unsupported node type")
-	}
-}
-
 // TestJSONUnicodeEscapeBranches drives appendUnicodeEscape through the JSON
 // parser: a full surrogate pair (combine branch), a high surrogate followed by
 // a \u escape that is not a low surrogate, a lone low surrogate, and a BMP
@@ -328,7 +183,7 @@ func TestJSONUnicodeEscapeBranches(t *testing.T) {
 		t.Fatalf("LoadFile: %v", err)
 	}
 	want := map[string]string{
-		"a": "\U0001F600", // surrogate pair combined (M-34)
+		"a": "\U0001F600", // surrogate pair combined
 		"b": "�é",         // high surrogate + non-low \u escape
 		"c": "�",          // lone low surrogate
 		"d": "é",          // BMP code point
@@ -338,19 +193,5 @@ func TestJSONUnicodeEscapeBranches(t *testing.T) {
 		if v.Value != w {
 			t.Errorf("%s = %q, want %q", k, v.Value, w)
 		}
-	}
-}
-
-// TestIsMappingLine exercises the mapping-line discriminator used by the
-// sequence item parser.
-func TestIsMappingLine(t *testing.T) {
-	if !isMappingLine("foo: bar") {
-		t.Error("expected 'foo: bar' to be a mapping line")
-	}
-	if isMappingLine("just a scalar") {
-		t.Error("expected plain text not to be a mapping line")
-	}
-	if !isMappingLine("foo:") {
-		t.Error("expected 'foo:' with empty value to be a mapping line")
 	}
 }

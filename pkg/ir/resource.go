@@ -1,6 +1,9 @@
 package ir
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // ResourceIR describes a Terraform managed resource produced from an OpenAPI
 // operation set. It carries the resource schema plus the CRUD operation mappings
@@ -10,10 +13,12 @@ import "time"
 // encoding/json treats `omitempty` as a no-op on non-pointer struct values, so
 // the tag is omitted here rather than misleadingly implying empty values drop.
 type ResourceIR struct {
-	Name        string         `json:"name"`
-	FullName    string         `json:"full_name,omitempty"`
-	TypeName    string         `json:"type_name,omitempty"`
-	Description string         `json:"description,omitempty"`
+	Name        string `json:"name"`
+	FullName    string `json:"full_name,omitempty"`
+	TypeName    string `json:"type_name,omitempty"`
+	Description string `json:"description,omitempty"`
+	// Docs is what else the documentation page says.
+	Docs        DocsIR         `json:"docs,omitzero"`
 	Schema      ObjectSchemaIR `json:"schema"`
 	CRUDMapping CRUDMappingIR  `json:"crud_mapping"`
 	IDAttribute string         `json:"id_attribute,omitempty"`
@@ -27,14 +32,16 @@ type ResourceIR struct {
 	// (zero-attribute) schema and so omitempty drops it from serialization.
 	IdentitySchema *ObjectSchemaIR `json:"identity_schema,omitempty"`
 	ImportIDFormat string          `json:"import_id_format,omitempty"`
+	// VariantOf is the name that the resource would have if its polymorphic
+	// schema were not split into one resource per variant. Overrides that name
+	// it apply to every variant.
+	VariantOf string `json:"variant_of,omitempty"`
 	// AllowComputedImport records the resource_overrides allow_computed_import
-	// acknowledgment (import by a Computed-only, server-assigned identifier)
-	// so generate-config re-emits it.
-	AllowComputedImport bool             `json:"allow_computed_import,omitempty"`
+	// setting, so that generate-config re-emits it. Importing by a
+	// Computed-only identifier is allowed unless it is false.
+	AllowComputedImport *bool            `json:"allow_computed_import,omitempty"`
 	Importable          bool             `json:"importable,omitempty"`
-	SensitiveAttrs      []string         `json:"sensitive_attrs,omitempty"`
 	Timeouts            *TimeoutConfigIR `json:"timeouts,omitempty"`
-	Tags                []string         `json:"tags,omitempty"`
 	DeprecationMessage  string           `json:"deprecation_message,omitempty"`
 	SourceOperation     string           `json:"source_operation,omitempty"`
 	// OverrideCreated marks a managed resource that was promoted from a
@@ -42,7 +49,7 @@ type ResourceIR struct {
 	// inferred by the CRUD grouping pass. Such resources are not reproducible
 	// from inference alone, so the config generator re-emits generate_resource
 	// plus the CRUD operation ids for them so a normalized generator.yaml
-	// round-trips (G8). False for inferred resources.
+	// round-trips. False for inferred resources.
 	OverrideCreated bool             `json:"override_created,omitempty"`
 	SchemaVersion   int              `json:"schema_version,omitempty"`
 	StateUpgrades   []StateUpgradeIR `json:"state_upgrades,omitempty"`
@@ -107,21 +114,15 @@ const (
 	ConditionalDeleteAlways       = "always"
 )
 
-// StateUpgradeIR describes a single migration from a prior schema version to the
-// current resource schema. FromVersion is the stored state version being
-// upgraded.
+// StateUpgradeIR describes one step of the schema's history, from FromVersion
+// to FromVersion+1, with the names that attributes and blocks have in these two
+// versions. The generated upgrader of a version combines all steps from there
+// on, because Terraform runs only that one.
 //
-// Renames maps old attribute names to their current names; BlockRenames maps old
-// block names to their current block names.
-//
-// AddedAttributes/AddedBlocks name current attributes/blocks that did not exist
-// in the prior schema; they are omitted from the prior schema and null-initialized
-// during upgrade.
-//
-// RemovedAttributes/RemovedBlocks name prior attributes/blocks absent from the
-// current schema. They are synthesized into the prior schema as Dynamic-typed
-// attributes so historical state decodes, then dropped during upgrade (the
-// upgrader simply does not copy them into the upgraded model).
+// Renames and BlockRenames map the names before the step to those after it.
+// AddedAttributes/AddedBlocks only exist after it and become null.
+// RemovedAttributes/RemovedBlocks only exist before it, and what a stored state
+// has for them is dropped.
 type StateUpgradeIR struct {
 	FromVersion       int               `json:"from_version"`
 	Renames           map[string]string `json:"renames,omitempty"`
@@ -137,13 +138,12 @@ type StateUpgradeIR struct {
 //
 // Create, Read, and Delete are non-pointer structs and so are serialized
 // unconditionally (encoding/json treats `omitempty` as a no-op on non-pointer
-// struct values); Update and Import are pointers and retain `omitempty`.
+// struct values); Update is a pointer and retains `omitempty`.
 type CRUDMappingIR struct {
 	Create OperationMappingIR  `json:"create"`
 	Read   OperationMappingIR  `json:"read"`
 	Update *OperationMappingIR `json:"update,omitempty"`
 	Delete OperationMappingIR  `json:"delete"`
-	Import *OperationMappingIR `json:"import,omitempty"`
 }
 
 // OperationMappingIR describes a single HTTP operation used by a resource,
@@ -155,15 +155,24 @@ type OperationMappingIR struct {
 	// built from. It is carried so the config generator can re-emit the
 	// create/read/update/delete operation ids for override-created resources,
 	// letting a normalized generator.yaml round-trip resources that CRUD
-	// inference would not itself reproduce (G8). Empty for mappings built without
+	// inference would not itself reproduce. Empty for mappings built without
 	// a parser operation or whose operation lacks an operationId.
-	OperationID    string    `json:"operation_id,omitempty"`
-	PathTemplate   string    `json:"path_template,omitempty"`
-	PathParams     []ParamIR `json:"path_params,omitempty"`
-	QueryParams    []ParamIR `json:"query_params,omitempty"`
-	HeaderParams   []ParamIR `json:"header_params,omitempty"`
-	CookieParams   []ParamIR `json:"cookie_params,omitempty"`
-	FormDataParams []ParamIR `json:"form_data_params,omitempty"`
+	OperationID  string    `json:"operation_id,omitempty"`
+	PathTemplate string    `json:"path_template,omitempty"`
+	PathParams   []ParamIR `json:"path_params,omitempty"`
+	// BodyConstants are properties that every request body has, with these
+	// values, such as the discriminator of a variant that has a resource of its
+	// own. They are not attributes.
+	BodyConstants map[string]string `json:"body_constants,omitempty"`
+	// PathBindings maps path placeholders to the names of the attributes that
+	// supply their values. A placeholder that is not in it is filled from an
+	// attribute of its name, from its parameter's schema, or from the resource
+	// identifier. A path_params override takes precedence over it.
+	PathBindings   map[string]string `json:"path_bindings,omitempty"`
+	QueryParams    []ParamIR         `json:"query_params,omitempty"`
+	HeaderParams   []ParamIR         `json:"header_params,omitempty"`
+	CookieParams   []ParamIR         `json:"cookie_params,omitempty"`
+	FormDataParams []ParamIR         `json:"form_data_params,omitempty"`
 	// MediaType is the request body's selected media type (e.g.
 	// "application/json", "application/x-www-form-urlencoded",
 	// "multipart/form-data", "application/xml"). It is empty for bodiless
@@ -171,14 +180,25 @@ type OperationMappingIR struct {
 	// carried into RequestSchema/BodySchema, selected deterministically
 	// (application/json preferred, else the first schema-bearing media type
 	// lexicographically) so the generator emits the matching body encoding
-	// (JSON / form-urlencoded / multipart / XML) instead of always JSON (A2).
-	MediaType      string    `json:"media_type,omitempty"`
-	BodySchema     *SchemaIR `json:"body_schema,omitempty"`
-	ResponseSchema *SchemaIR `json:"response_schema,omitempty"`
+	// (JSON / form-urlencoded / multipart / XML) instead of always JSON.
+	MediaType  string    `json:"media_type,omitempty"`
+	BodySchema *SchemaIR `json:"body_schema,omitempty"`
+	// BodyParams are the properties of a request body that is an object, for
+	// the renew and close operations of ephemeral resources. They take their
+	// values from attributes of the same name, like the parameters. The other
+	// constructs have attributes for the properties instead.
+	BodyParams []ParamIR `json:"body_params,omitempty"`
+	// BodyOmit lists the properties of the resource's schema that the
+	// operation's request body does not accept: those that its schema does not
+	// declare, or declares as readOnly. Each entry is a path of wire names, in
+	// which "*" stands for the elements of an array or map. It is only set for
+	// managed resources.
+	BodyOmit       [][]string `json:"body_omit,omitempty"`
+	ResponseSchema *SchemaIR  `json:"response_schema,omitempty"`
 	// ResponseEnvelope is the property name of a {data: ...} response envelope
 	// the transformer flattened out of the response schema (e.g. "data"). The
 	// generator unwraps the decoded response body by this key before applying it
-	// to the model, so the schema and the response stay consistent (E1). Empty
+	// to the model, so the schema and the response stay consistent. Empty
 	// when the response is not enveloped.
 	ResponseEnvelope string `json:"response_envelope,omitempty"`
 	// ResponseInnerPath is the property name to navigate into AFTER the response
@@ -197,7 +217,7 @@ type OperationMappingIR struct {
 	// generated readRemote then selects the array element whose identifier
 	// matches the resource's identifier attribute instead of blindly taking
 	// the first element, and reports the resource removed when no element
-	// matches (G39). False for instance reads whose response wraps a single
+	// matches. False for instance reads whose response wraps a single
 	// item in an array (a get-one wrapper, issue #35).
 	ResponseIsCollection bool `json:"response_is_collection,omitempty"`
 	// NestedCollectionPath is a dot-separated path into the read response
@@ -209,7 +229,7 @@ type OperationMappingIR struct {
 	// value at that level, which sidesteps a collection split across sibling
 	// arrays (passRules/dropRules) since the child's identifier is unique
 	// across them. When set, the generated readRemote selects the element
-	// whose identifier matches state (G39) instead of applying the whole
+	// whose identifier matches state instead of applying the whole
 	// parent object. Empty for instance reads and direct collection reads
 	// whose envelope is the array.
 	NestedCollectionPath string                 `json:"nested_collection_path,omitempty"`
@@ -234,12 +254,9 @@ type OperationMappingIR struct {
 	// security scheme name to scopes). OpenAPI security is OR across
 	// alternatives and AND within an alternative. When exactly one requirement
 	// is present, the wired body applies only that requirement's scheme
-	// interceptors (per-operation AND resolution, REMAINING_GAPS §1); when nil
-	// (the operation declares no security) the wired body applies all configured
-	// interceptors (inheriting the global default); when more than one (OR) the
-	// wired body applies all configured interceptors and the transformer warns,
-	// because choosing which alternative the practitioner intended is ambiguous
-	// for a non-interactive provider.
+	// interceptors (per-operation AND resolution). With more than one, the
+	// client applies the first whose credentials are all configured. When nil
+	// (the operation declares no security), the global default applies.
 	SecurityRequirements []map[string][]string `json:"security_requirements,omitempty"`
 }
 
@@ -251,6 +268,15 @@ type ParamIR struct {
 	Required    bool     `json:"required,omitempty"`
 	Schema      SchemaIR `json:"schema"`
 	Deprecated  bool     `json:"deprecated,omitempty"`
+	// ArraySeparator joins the elements of an array query parameter into one
+	// value. When it is empty, the parameter is repeated for each element.
+	ArraySeparator string `json:"array_separator,omitempty"`
+	// ObjectStyle says how an object query parameter is sent: "deepObject"
+	// (name[key]=value) or "form" (key=value).
+	ObjectStyle string `json:"object_style,omitempty"`
+	// PathPrefix precedes the value of a path parameter in the URL, like the
+	// ";id=" of the matrix style or the "." of the label style.
+	PathPrefix string `json:"path_prefix,omitempty"`
 }
 
 // ErrorMappingIR describes the response shape for a single HTTP error status
@@ -268,4 +294,16 @@ type TimeoutConfigIR struct {
 	Read   *time.Duration `json:"read,omitempty"`
 	Update *time.Duration `json:"update,omitempty"`
 	Delete *time.Duration `json:"delete,omitempty"`
+}
+
+// HasTimeoutsBlock reports whether the resource has a "timeouts" block, with
+// which the configuration changes its timeouts. An attribute or block of the
+// API with that name comes first. Then the timeouts cannot be changed.
+func (r ResourceIR) HasTimeoutsBlock() bool {
+	t := r.Timeouts
+	if t == nil || (t.Create == nil && t.Read == nil && t.Update == nil && t.Delete == nil) {
+		return false
+	}
+	return !slices.ContainsFunc(r.Schema.Attributes, func(a AttributeIR) bool { return a.Name == "timeouts" }) &&
+		!slices.ContainsFunc(r.Schema.Blocks, func(b BlockIR) bool { return b.Name == "timeouts" })
 }

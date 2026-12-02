@@ -2,7 +2,7 @@ swagger: "2.0"
 info:
   title: Form Data API
   version: "1.0.0"
-  description: Swagger 2.0 reference spec exercising formData end-to-end (PROJECT_DESIGN §23). The note resource sends primitive formData fields as application/x-www-form-urlencoded; the upload resource sends primitive + binary formData as multipart/form-data. Both grouped resources wire their create/read/delete bodies.
+  description: Swagger 2.0 reference spec exercising formData end-to-end. The note resource sends primitive formData fields as application/x-www-form-urlencoded when it is created, and as multipart/form-data when it is updated; the upload resource sends primitive + binary formData as multipart/form-data. Both grouped resources wire their create/read/delete bodies.
 host: formdata.example.com
 basePath: /v1
 schemes:
@@ -23,6 +23,12 @@ paths:
         - name: body
           in: formData
           type: string
+        - name: pages
+          in: formData
+          type: integer
+        - name: pinned
+          in: formData
+          type: boolean
       responses:
         "201":
           description: Note
@@ -36,6 +42,33 @@ paths:
           in: path
           required: true
           type: string
+      responses:
+        "200":
+          description: Note
+          schema:
+            $ref: "#/definitions/Note"
+    put:
+      operationId: updateNote
+      consumes:
+        - multipart/form-data
+      parameters:
+        - name: noteId
+          in: path
+          required: true
+          type: string
+        - name: title
+          in: formData
+          required: true
+          type: string
+        - name: body
+          in: formData
+          type: string
+        - name: pages
+          in: formData
+          type: integer
+        - name: pinned
+          in: formData
+          type: boolean
       responses:
         "200":
           description: Note
@@ -107,6 +140,10 @@ definitions:
         type: string
       body:
         type: string
+      pages:
+        type: integer
+      pinned:
+        type: boolean
   Upload:
     type: object
     properties:

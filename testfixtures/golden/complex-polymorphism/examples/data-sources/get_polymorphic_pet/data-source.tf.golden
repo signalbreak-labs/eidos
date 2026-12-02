@@ -1,0 +1,3 @@
+data "complex-polymorphism-api_get_polymorphic_pet" "example" {
+  id = "example"
+}

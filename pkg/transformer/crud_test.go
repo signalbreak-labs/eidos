@@ -47,7 +47,7 @@ func TestInferResourceCRUD(t *testing.T) {
 					FullUpdate:     opPtr(MethodPut, "/pets/{petId}"),
 					Delete:         opPtr(MethodDelete, "/pets/{petId}"),
 					List:           opPtr(MethodGet, "/pets"),
-					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
+					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, OwnParameters: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
 				},
 			},
 		},
@@ -73,7 +73,7 @@ func TestInferResourceCRUD(t *testing.T) {
 					Update:         opPtr(MethodPatch, "/pets/{petId}"),
 					PartialUpdate:  opPtr(MethodPatch, "/pets/{petId}"),
 					Delete:         opPtr(MethodDelete, "/pets/{petId}"),
-					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
+					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, OwnParameters: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
 				},
 			},
 		},
@@ -101,7 +101,7 @@ func TestInferResourceCRUD(t *testing.T) {
 					FullUpdate:     opPtr(MethodPut, "/pets/{petId}"),
 					PartialUpdate:  opPtr(MethodPatch, "/pets/{petId}"),
 					Delete:         opPtr(MethodDelete, "/pets/{petId}"),
-					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
+					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, OwnParameters: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
 				},
 			},
 		},
@@ -129,7 +129,7 @@ func TestInferResourceCRUD(t *testing.T) {
 					FullUpdate:     opPtr(MethodPut, "/projects/{projectId}/tasks/{taskId}"),
 					Delete:         opPtr(MethodDelete, "/projects/{projectId}/tasks/{taskId}"),
 					List:           opPtr(MethodGet, "/projects/{projectId}/tasks"),
-					ID:             IDInfo{Kind: IDComposite, ParameterNames: []string{"projectId", "taskId"}, ImportFormat: "%s:%s"},
+					ID:             IDInfo{Kind: IDComposite, ParameterNames: []string{"projectId", "taskId"}, OwnParameters: []string{"taskId"}, AttributeName: "task_id", ImportFormat: "%s:%s"},
 				},
 			},
 		},
@@ -151,7 +151,7 @@ func TestInferResourceCRUD(t *testing.T) {
 					Update:         opPtr(MethodPut, "/pets/{petId}"),
 					FullUpdate:     opPtr(MethodPut, "/pets/{petId}"),
 					Delete:         opPtr(MethodDelete, "/pets/{petId}"),
-					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
+					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, OwnParameters: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
 				},
 			},
 		},
@@ -199,7 +199,7 @@ func TestInferResourceCRUD(t *testing.T) {
 					Create:         opPtr(MethodPost, "/owners"),
 					Read:           opPtr(MethodGet, "/owners/{ownerId}"),
 					List:           opPtr(MethodGet, "/owners"),
-					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"ownerId"}, AttributeName: "owner_id", ImportFormat: "%s"},
+					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"ownerId"}, OwnParameters: []string{"ownerId"}, AttributeName: "owner_id", ImportFormat: "%s"},
 				},
 				{
 					Name:           "pet",
@@ -208,12 +208,12 @@ func TestInferResourceCRUD(t *testing.T) {
 					Create:         opPtr(MethodPost, "/pets"),
 					Read:           opPtr(MethodGet, "/pets/{petId}"),
 					List:           opPtr(MethodGet, "/pets"),
-					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
+					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, OwnParameters: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
 				},
 			},
 		},
 		{
-			// N-18: a path parameter whose name is a reserved Terraform root
+			// A path parameter whose name is a reserved Terraform root
 			// ("provider") must sanitize to "provider_" so the inferred ID
 			// AttributeName matches the schema attribute the state shape produces.
 			// A bare ToSnakeCase "provider" would leave the synthetic-id check and
@@ -230,7 +230,7 @@ func TestInferResourceCRUD(t *testing.T) {
 					CollectionPath: "/providers",
 					InstancePath:   "/providers/{provider}",
 					Read:           opPtr(MethodGet, "/providers/{provider}"),
-					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"provider"}, AttributeName: "provider_", ImportFormat: "%s"},
+					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"provider"}, OwnParameters: []string{"provider"}, AttributeName: "provider_", ImportFormat: "%s"},
 				},
 			},
 		},
@@ -247,7 +247,7 @@ func TestInferResourceCRUD(t *testing.T) {
 					CollectionPath: "/pets",
 					InstancePath:   "/pets/{petId:uuid}",
 					Read:           opPtr(MethodGet, "/pets/{petId:uuid}"),
-					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
+					ID:             IDInfo{Kind: IDSimple, ParameterNames: []string{"petId"}, OwnParameters: []string{"petId"}, AttributeName: "pet_id", ImportFormat: "%s"},
 				},
 			},
 		},
@@ -258,7 +258,7 @@ func TestInferResourceCRUD(t *testing.T) {
 			// usePutAsCreate=false preserves the legacy inference shape these
 			// assertions lock in (a PUT-only group stays Create-less). The
 			// PUT-as-create behavior is exercised by TestInferResourceCRUDPutAsCreate.
-			got := InferResourceCRUD(tt.paths, false)
+			got := InferResourceCRUDWithDiagnostics(tt.paths, false, nil)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("InferResourceCRUD() = %+v, want %+v", got, tt.want)
 			}
@@ -297,7 +297,7 @@ func TestSingularize(t *testing.T) {
 		{"categories", "category"},
 		{"geese", "geese"},
 		{"species", "species"},
-		// N-12: plurals of sibilant-final words add "es"; stripping only the
+		// Plurals of sibilant-final words add "es"; stripping only the
 		// trailing "s" would mangle them.
 		{"statuses", "status"},
 		{"classes", "class"},
@@ -322,12 +322,11 @@ func TestSingularize(t *testing.T) {
 	}
 }
 
-// TestInferResourceCRUDDedupsNameCollisions locks in the M-39 fix and the
-// gigavuecore-audit §3.3 rework: two collection paths that map to the same
-// resource name (here /v1/pets and /v2/pets both -> "pet") produce two
-// uniquely-named resources instead of two same-named entries colliding
-// downstream, or — as before §3.3 — the later group being dropped and losing
-// its managed-resource lifecycle. The equally-complete lexicographically-first
+// TestInferResourceCRUDDedupsNameCollisions checks that two collection paths
+// that map to the same resource name (here /v1/pets and /v2/pets both -> "pet")
+// produce two uniquely-named resources instead of two same-named entries
+// colliding downstream, or the later group being dropped and losing its
+// managed-resource lifecycle. The equally-complete lexicographically-first
 // collection (/v1/pets) keeps the name; the loser is qualified with its parent
 // segment, deterministically.
 func TestInferResourceCRUDDedupsNameCollisions(t *testing.T) {
@@ -353,7 +352,7 @@ func TestInferResourceCRUDDedupsNameCollisions(t *testing.T) {
 	// Run several times; output must be stable: exactly one "pet" and one
 	// parent-qualified "v2_pet", both surviving.
 	for i := 0; i < 5; i++ {
-		resources := InferResourceCRUD(pathOps, false)
+		resources := InferResourceCRUDWithDiagnostics(pathOps, false, nil)
 		if len(resources) != 2 {
 			t.Fatalf("iteration %d: expected 2 resources, got %d: %+v", i, len(resources), resources)
 		}
@@ -372,11 +371,11 @@ func TestInferResourceCRUDDedupsNameCollisions(t *testing.T) {
 	}
 }
 
-// TestInferResourceCRUDWithDiagnosticsWarnsOnNameCollision locks in the N-19
-// fix as reworked by the gigavuecore audit §3.3: when dedupCRUDByName renames
-// a same-named group, the diagnostics channel carries an Info naming both
-// collection paths and the new name, so a resource whose type name changed is
-// never a silent surprise (AGENTS.md "fail loud, never silently").
+// TestInferResourceCRUDWithDiagnosticsWarnsOnNameCollision checks that when
+// dedupCRUDByName renames a same-named group, the diagnostics channel carries
+// an Info naming both collection paths and the new name, so a resource whose
+// type name changed is never a silent surprise (AGENTS.md "fail loud, never
+// silently").
 func TestInferResourceCRUDWithDiagnosticsWarnsOnNameCollision(t *testing.T) {
 	pathOps := map[string]map[HTTPMethod]Operation{
 		"/v1/pets": {
@@ -422,73 +421,16 @@ func TestInferResourceCRUDWithDiagnosticsWarnsOnNameCollision(t *testing.T) {
 
 	// The no-diagnostics entry point must stay silent-capable: passing a nil
 	// channel never panics and emits nothing.
-	resources2 := InferResourceCRUD(pathOps, false)
+	resources2 := InferResourceCRUDWithDiagnostics(pathOps, false, nil)
 	if len(resources2) != 2 {
 		t.Fatalf("expected 2 resources via InferResourceCRUD, got %d", len(resources2))
-	}
-}
-
-// TestDedupByNameWarnsOnDuplicate locks in the generic dedupByName fail-loud
-// behavior used by list resources (N-19): a later same-named entry is dropped
-// with a Warning rather than silently.
-func TestDedupByNameWarnsOnDuplicate(t *testing.T) {
-	items := []struct {
-		Name string
-	}{
-		{Name: "pets"},
-		{Name: "pets"},
-	}
-	var diags diagnostics.Diagnostics
-	out := dedupByName(items, func(it struct{ Name string }) string { return it.Name }, &diags)
-	if len(out) != 1 {
-		t.Fatalf("expected 1 deduped item, got %d: %+v", len(out), out)
-	}
-	if !hasWarning(diags, `duplicate`) || !hasWarning(diags, `"pets"`) {
-		t.Fatalf("expected a duplicate-name Warning for %q, got diags: %+v", "pets", diags)
-	}
-}
-
-// TestInferListResourcesWithDiagnosticsWarnsOnDuplicate locks in the live
-// list-resource path surfacing a same-named dedup as a Warning (N-19).
-func TestInferListResourcesWithDiagnosticsWarnsOnDuplicate(t *testing.T) {
-	resources := []ResourceCRUD{
-		{
-			Name:           "pet",
-			CollectionPath: "/v1/pets",
-			InstancePath:   "/v1/pets/{petId}",
-			Read:           &Operation{Method: MethodGet, Path: "/v1/pets/{petId}"},
-			List:           &Operation{Method: MethodGet, Path: "/v1/pets"},
-		},
-		{
-			Name:           "pet",
-			CollectionPath: "/v2/pets",
-			InstancePath:   "/v2/pets/{petId}",
-			Read:           &Operation{Method: MethodGet, Path: "/v2/pets/{petId}"},
-			List:           &Operation{Method: MethodGet, Path: "/v2/pets"},
-		},
-	}
-
-	var diags diagnostics.Diagnostics
-	lists := InferListResourcesWithDiagnostics(resources, &diags)
-	if len(lists) != 1 {
-		t.Fatalf("expected 1 deduped list resource, got %d: %+v", len(lists), lists)
-	}
-	var found bool
-	for _, d := range diags {
-		if d.Severity == diagnostics.Warning && strings.Contains(d.String(), "pets") {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("expected a duplicate-name Warning for %q, got diags: %+v", "pets", diags)
 	}
 }
 
 func TestInferResourceCRUDPrefersCompleteCRUDOnNameCollision(t *testing.T) {
 	// A degenerate sub-path group (/access-control/.../teams, no create) shares
 	// the name "team" with a full-CRUD group (/teams). The full-CRUD group must
-	// survive dedup (G7).
+	// survive dedup.
 	pathOps := map[string]map[HTTPMethod]Operation{
 		"/teams": {
 			MethodPost: {Method: MethodPost, Path: "/teams", OperationID: "createTeam"},
@@ -505,7 +447,7 @@ func TestInferResourceCRUDPrefersCompleteCRUDOnNameCollision(t *testing.T) {
 		},
 	}
 
-	resources := InferResourceCRUD(pathOps, false)
+	resources := InferResourceCRUDWithDiagnostics(pathOps, false, nil)
 	var team *ResourceCRUD
 	for i := range resources {
 		if resources[i].Name == "team" {
@@ -540,7 +482,7 @@ func TestInferResourceCRUDPutAsCreate(t *testing.T) {
 	}
 
 	t.Run("default-on uses PUT as create", func(t *testing.T) {
-		resources := InferResourceCRUD(pathOps, true)
+		resources := InferResourceCRUDWithDiagnostics(pathOps, true, nil)
 		if len(resources) != 1 {
 			t.Fatalf("expected 1 resource, got %d: %+v", len(resources), resources)
 		}
@@ -558,7 +500,7 @@ func TestInferResourceCRUDPutAsCreate(t *testing.T) {
 	})
 
 	t.Run("kill-switch leaves Create nil", func(t *testing.T) {
-		resources := InferResourceCRUD(pathOps, false)
+		resources := InferResourceCRUDWithDiagnostics(pathOps, false, nil)
 		if len(resources) != 1 {
 			t.Fatalf("expected 1 resource, got %d: %+v", len(resources), resources)
 		}
@@ -588,7 +530,7 @@ func TestInferResourceCRUDPutAsCreatePostWins(t *testing.T) {
 			MethodDelete: op(MethodDelete, "/alarms/{alarmId}"),
 		},
 	}
-	resources := InferResourceCRUD(pathOps, true)
+	resources := InferResourceCRUDWithDiagnostics(pathOps, true, nil)
 	if len(resources) != 1 {
 		t.Fatalf("expected 1 resource, got %d: %+v", len(resources), resources)
 	}

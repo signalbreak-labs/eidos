@@ -1,0 +1,4 @@
+# Tests compare these files byte for byte with what is generated, so Git must
+# not change their line endings, as it does by default on Windows.
+/testfixtures/golden/** text eol=lf
+/examples/mycloud-provider/** text eol=lf

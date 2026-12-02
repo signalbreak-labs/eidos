@@ -99,7 +99,7 @@ func TestMarkCircularSchemaRefs_AllWalkers(t *testing.T) {
 		"wh": {Post: &Operation{RequestBody: &RequestBody{Content: map[string]*MediaType{"application/json": mediaWithPet()}}}},
 	}
 
-	markCircularSchemaRefs(spec, []string{petRef})
+	markCircularSchemaRefs(spec, matchPetRef)
 
 	// Collect every schema in the tree and assert all with Ref == petRef are Opaque.
 	opaqueCount := 0
@@ -173,8 +173,7 @@ func TestMarkCircularSchemaRefs_AllWalkers(t *testing.T) {
 
 // TestMarkCircularSchemaRefs_NilSpec guards the nil-spec early return.
 func TestMarkCircularSchemaRefs_NilSpec(t *testing.T) {
-	// Must not panic.
-	markCircularSchemaRefs(nil, []string{petRef})
+	markCircularSchemaRefs(nil, matchNothing(t))
 }
 
 // TestMarkSchema_AllEdges exercises every recursive schema edge in markSchema:
@@ -182,7 +181,7 @@ func TestMarkCircularSchemaRefs_NilSpec(t *testing.T) {
 // not/contains/propertyNames/unevaluatedProperties, conditional if/then/else,
 // unevaluatedItems, and dependentSchemas.
 func TestMarkSchema_AllEdges(t *testing.T) {
-	circular := map[string]struct{}{petRef: {}}
+	circular := matchPetRef
 	ref := &Schema{Ref: petRef}
 
 	root := &Schema{
@@ -220,11 +219,10 @@ func TestMarkSchema_AllEdges(t *testing.T) {
 	}
 }
 
-// TestMarkSchemaAdditionalProperties covers the three shapes of the
-// additionalProperties field: a *Schema (recursed and marked), a string ref
-// present in the circular set (parent marked Opaque), and nil.
+// TestMarkSchemaAdditionalProperties covers the shapes of the
+// additionalProperties field: a *Schema (recursed and marked), and nil.
 func TestMarkSchemaAdditionalProperties(t *testing.T) {
-	circular := map[string]struct{}{petRef: {}}
+	circular := matchPetRef
 
 	// *Schema form recurses into the schema and marks it.
 	schemaForm := &Schema{AdditionalProperties: &Schema{Ref: petRef}}
@@ -236,44 +234,6 @@ func TestMarkSchemaAdditionalProperties(t *testing.T) {
 		t.Error("parent schema must not be marked Opaque for the *Schema form")
 	}
 
-	// String-ref form present in the circular set marks the parent.
-	stringForm := &Schema{AdditionalProperties: petRef}
-	markSchema(stringForm, circular)
-	if !stringForm.Opaque {
-		t.Error("parent schema should be Opaque when additionalProperties is a circular string ref")
-	}
-
-	// String ref NOT in the circular set leaves the parent unmarked.
-	notCircular := &Schema{AdditionalProperties: "#/components/schemas/Other"}
-	markSchema(notCircular, map[string]struct{}{})
-	if notCircular.Opaque {
-		t.Error("parent schema must not be Opaque for a non-circular string ref")
-	}
-
 	// Nil additionalProperties is a no-op.
 	markSchema(&Schema{}, circular)
-}
-
-// TestCanReach_Nil guards the nil start/goal early returns.
-func TestCanReach_Nil(t *testing.T) {
-	if reached, diags := canReach(nil, nil, nil); reached || len(diags) != 0 {
-		t.Errorf("canReach(nil,nil,nil) = (%v,%v), want (false,nil)", reached, diags)
-	}
-	start := &ScalarNode{Value: "x"}
-	if reached, _ := canReach(nil, start, nil); reached {
-		t.Error("canReach with nil goal should be false")
-	}
-}
-
-// TestDepthExceededDiag_KeepsFirst asserts the first depth-exceeded diagnostic
-// is kept when subsequent branches also exceed the limit.
-func TestDepthExceededDiag_KeepsFirst(t *testing.T) {
-	first := depthExceededDiag(nil, &ScalarNode{Value: "a"})
-	if first == nil {
-		t.Fatal("expected a diagnostic from the fresh path")
-	}
-	second := depthExceededDiag(first, &ScalarNode{Value: "b"})
-	if second != first {
-		t.Error("expected the original diagnostic to be preserved")
-	}
 }

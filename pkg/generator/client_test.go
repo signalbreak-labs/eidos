@@ -30,7 +30,6 @@ func TestClientFiles_Render(t *testing.T) {
 		"internal/client/errors.go",
 		"internal/client/logging.go",
 		"internal/client/logging_test.go",
-		"internal/client/models.go",
 		"internal/client/pagination.go",
 		"internal/client/retry.go",
 	}
@@ -48,13 +47,13 @@ func TestClientFiles_Render(t *testing.T) {
 		"func (c *Client) NewRequest",
 		"func (c *Client) Do",
 		"func (c *Client) Close",
-		"baseURL:     \"https://api.example.com\"",
+		"defaultBaseURL    = \"https://api.example.com\"",
 		"User-Agent",
 		"func WithLogging",
 		"logging            LoggingConfig",
 		"NewLoggingRoundTripper",
-		// Per-operation security (REMAINING_GAPS §1): scheme-keyed interceptors
-		// and the WithSchemes request option that selectively applies them.
+		// Per-operation security: scheme-keyed interceptors and the WithSchemes
+		// request option that selectively applies them.
 		"func WithSchemeInterceptor",
 		"func WithSchemes",
 		"type RequestOption func(*requestOptions)",
@@ -84,26 +83,11 @@ func TestClientFiles_Render(t *testing.T) {
 		}
 	}
 
-	modelsSrc := readFile(t, h.OutputDir, "internal/client/models.go")
-	for _, want := range []string{
-		"type Envelope struct",
-		"type ErrorResponse struct",
-		"type Empty struct",
-		"json:\"data\"",
-		"json:\"message\"",
-		"json:\"code\"",
-	} {
-		if !strings.Contains(modelsSrc, want) {
-			t.Errorf("models.go missing %q\ncontent:\n%s", want, modelsSrc)
-		}
-	}
-
 	errorsSrc := readFile(t, h.OutputDir, "internal/client/errors.go")
 	for _, want := range []string{
 		"type APIError struct",
 		"func NewAPIError",
 		"func IsNotFound",
-		"func IsRetryable",
 	} {
 		if !strings.Contains(errorsSrc, want) {
 			t.Errorf("errors.go missing %q\ncontent:\n%s", want, errorsSrc)
@@ -126,9 +110,8 @@ func TestClientFiles_Render(t *testing.T) {
 	paginationSrc := readFile(t, h.OutputDir, "internal/client/pagination.go")
 	for _, want := range []string{
 		"type Pagination struct",
-		"func DefaultPagination",
 		"func ExtractLinkHeader",
-		"func ListAllPages",
+		"func (c *Client) ListAllPages",
 		"offset",
 		"cursor",
 		"link_header",
@@ -221,12 +204,12 @@ func sampleClientIR() ir.ProviderIR {
 			{URL: "https://api.example.com", Description: "Production API"},
 		},
 		ClientIR: ir.ClientIR{
-			BaseURLTemplate: "https://api.example.com",
-			UserAgent:       "mycloud-terraform-provider/1.0.0",
-			RetryMax:        4,
-			RetryWaitMin:    500 * time.Millisecond,
-			RetryWaitMax:    20 * time.Second,
-			Timeout:         45 * time.Second,
+			BaseURL:      "https://api.example.com",
+			UserAgent:    "mycloud-terraform-provider/1.0.0",
+			RetryMax:     new(int),
+			RetryWaitMin: 500 * time.Millisecond,
+			RetryWaitMax: 20 * time.Second,
+			Timeout:      new(time.Duration),
 			Pagination: &ir.PaginationIR{
 				Style:        "offset",
 				PageParam:    "page",
@@ -269,64 +252,100 @@ func generateClientModule(t *testing.T, providerIR ir.ProviderIR) string {
 }
 
 // TestClientConfigFromIR_Defaults asserts a zero-value ClientIR falls back to
-// the generator's client defaults (L-5): the spec's first server URL, the
-// default user agent, 30s timeout, 3 retries, and 1s/30s backoff.
+// the generator's client defaults: no base URL, the default user agent, 30s timeout, 3 retries, and 1s/30s backoff.
 func TestClientConfigFromIR_Defaults(t *testing.T) {
-	p := ir.ProviderIR{
-		Servers: []ir.ServerIR{{URL: "https://api.example.com"}},
+	cfg := clientConfigFromIR(ir.ProviderIR{})
+	if cfg.BaseURL != "" {
+		t.Errorf("BaseURL = %s, want none", cfg.BaseURL)
 	}
-	cfg := clientConfigFromIR(p)
-	if cfg.BaseURL != `"https://api.example.com"` {
-		t.Errorf("BaseURL = %s, want spec server URL", cfg.BaseURL)
-	}
-	if cfg.UserAgent != `"eidos-generated-client"` {
+	if cfg.UserAgent != "eidos-generated-client" {
 		t.Errorf("UserAgent = %s, want default", cfg.UserAgent)
 	}
-	if cfg.Timeout != "30 * time.Second" {
+	if cfg.Timeout != 30*time.Second {
 		t.Errorf("Timeout = %s, want 30s default", cfg.Timeout)
 	}
 	if cfg.RetryMax != 3 {
 		t.Errorf("RetryMax = %d, want 3", cfg.RetryMax)
 	}
-	if cfg.RetryWaitMin != "1 * time.Second" {
+	if cfg.RetryWaitMin != time.Second {
 		t.Errorf("RetryWaitMin = %s, want 1s default", cfg.RetryWaitMin)
 	}
-	if cfg.RetryWaitMax != "30 * time.Second" {
+	if cfg.RetryWaitMax != 30*time.Second {
 		t.Errorf("RetryWaitMax = %s, want 30s default", cfg.RetryWaitMax)
 	}
 }
 
 // TestClientConfigFromIR_Overrides asserts a populated ClientIR overrides the
-// generator's client defaults (L-5).
+// generator's client defaults.
 func TestClientConfigFromIR_Overrides(t *testing.T) {
+	timeout, retries := 90*time.Second, 7
 	p := ir.ProviderIR{
 		Servers: []ir.ServerIR{{URL: "https://api.example.com"}},
 		ClientIR: ir.ClientIR{
-			BaseURLTemplate: "https://api.example.com/v2",
-			UserAgent:       "custom-agent",
-			Timeout:         90 * time.Second,
-			RetryMax:        7,
-			RetryWaitMin:    2 * time.Second,
-			RetryWaitMax:    time.Minute,
+			BaseURL:      "https://api.example.com/v2",
+			UserAgent:    "custom-agent",
+			Timeout:      &timeout,
+			RetryMax:     &retries,
+			RetryWaitMin: 2 * time.Second,
+			RetryWaitMax: time.Minute,
 		},
 	}
 	cfg := clientConfigFromIR(p)
-	if cfg.BaseURL != `"https://api.example.com/v2"` {
+	if cfg.BaseURL != "https://api.example.com/v2" {
 		t.Errorf("BaseURL = %s, want override", cfg.BaseURL)
 	}
-	if cfg.UserAgent != `"custom-agent"` {
+	if cfg.UserAgent != "custom-agent" {
 		t.Errorf("UserAgent = %s, want override", cfg.UserAgent)
 	}
-	if cfg.Timeout != "90 * time.Second" {
+	if cfg.Timeout != timeout {
 		t.Errorf("Timeout = %s, want 90s override", cfg.Timeout)
 	}
 	if cfg.RetryMax != 7 {
 		t.Errorf("RetryMax = %d, want 7", cfg.RetryMax)
 	}
-	if cfg.RetryWaitMin != "2 * time.Second" {
+	if cfg.RetryWaitMin != 2*time.Second {
 		t.Errorf("RetryWaitMin = %s, want 2s override", cfg.RetryWaitMin)
 	}
-	if cfg.RetryWaitMax != "1 * time.Minute" {
+	if cfg.RetryWaitMax != time.Minute {
 		t.Errorf("RetryWaitMax = %s, want 1m override", cfg.RetryWaitMax)
+	}
+}
+
+// TestClientFiles_Behavior runs testdata/behavior/client_behavior_test.go
+// inside a generated client package, against real HTTP servers.
+func TestClientFiles_Behavior(t *testing.T) {
+	tmp := generateClientModule(t, sampleClientIR())
+	suite, err := os.ReadFile(filepath.Join("testdata", "behavior", "client_behavior_test.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "internal", "client", "client_behavior_test.go"), suite, 0o600); err != nil { //nolint:gosec // G703: the path is fixed, below a temporary directory
+		t.Fatal(err)
+	}
+	ctx, cancel := contextWithTimeout(t, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "test", "-run", "TestBehavior_", "./internal/client")
+	cmd.Dir = tmp
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test failed: %v\n%s", err, out)
+	}
+}
+
+// TestClientConfigFromIR_Zero checks that 0 turns retries and the timeout off
+// rather than selecting the default, and that a single configured wait moves
+// the other bound when they would cross.
+func TestClientConfigFromIR_Zero(t *testing.T) {
+	cfg := clientConfigFromIR(ir.ProviderIR{ClientIR: ir.ClientIR{
+		RetryMax: new(int), Timeout: new(time.Duration), RetryWaitMax: 100 * time.Millisecond,
+	}})
+	if cfg.RetryMax != 0 || cfg.Timeout != 0 {
+		t.Errorf("RetryMax = %d, Timeout = %s, want both 0", cfg.RetryMax, cfg.Timeout)
+	}
+	if cfg.RetryWaitMin != 100*time.Millisecond || cfg.RetryWaitMax != 100*time.Millisecond {
+		t.Errorf("waits = %s to %s, want both 100ms", cfg.RetryWaitMin, cfg.RetryWaitMax)
+	}
+	cfg = clientConfigFromIR(ir.ProviderIR{ClientIR: ir.ClientIR{RetryWaitMin: time.Minute}})
+	if cfg.RetryWaitMin != time.Minute || cfg.RetryWaitMax != time.Minute {
+		t.Errorf("waits = %s to %s, want both 1m", cfg.RetryWaitMin, cfg.RetryWaitMax)
 	}
 }

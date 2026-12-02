@@ -1,0 +1,38 @@
+---
+page_title: "lookup_tags Function - search-api"
+subcategory: ""
+description: |-
+  Look up tags
+---
+
+# lookup_tags Function
+
+Look up tags
+
+~> **Note:** This function is not wired to a remote API endpoint. Terraform requires functions to be pure: the same arguments have to give the same result, without access to the network or the provider configuration, so a function cannot call the API. Calling it returns an error until its Run method is written by hand.
+
+## Example Usage
+
+```terraform
+# Example: provider::search-api::lookup_tags("<q>")
+output "example" {
+  value = provider::search-api::lookup_tags("<q>")
+}
+```
+
+## Signature
+
+```text
+lookup_tags(q: String) -> List of String
+```
+
+## Arguments
+
+The following arguments are supported:
+
+* `q` (String)
+
+
+## Return
+
+The function returns a value of type `List of String`.

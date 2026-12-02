@@ -1,0 +1,44 @@
+provider:
+    name: complex-polymorphism-api
+    display_name: terraform-provider-complex-polymorphism-api
+    version: 0.1.0
+    description: Reference spec exercising oneOf, anyOf, allOf, discriminator, readOnly, writeOnly, and nullable schemas.
+    protocol_version: 6
+servers:
+    - url: https://example.com
+datasource_overrides:
+    - operation: listAnimals
+      datasource_name: list_animals
+      description: List animals using anyOf union
+    - operation: getPolymorphicPet
+      datasource_name: get_polymorphic_pet
+      description: Get a polymorphic pet
+action_overrides:
+    - operation: createPolymorphicPet
+      name: create_polymorphic_pet
+      description: Create a polymorphic pet
+auth:
+    - name: oauth2
+      scheme: oauth2
+      token_url: https://example.com/oauth/token
+polymorphism:
+    strategy: dynamic_union
+    oneOf:
+        - schema: Pet
+          variants:
+            - schema: Cat
+              discriminator:
+                property_name: petType
+                mapping:
+                    cat: Cat
+            - schema: Dog
+              discriminator:
+                property_name: petType
+                mapping:
+                    dog: Dog
+          discriminator:
+            property_name: petType
+            mapping:
+                cat: '#/components/schemas/Cat'
+                dog: '#/components/schemas/Dog'
+generate_terraform_tests: false
