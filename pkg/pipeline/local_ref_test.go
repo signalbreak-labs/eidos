@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -277,9 +278,14 @@ paths:
 	}
 	outside := writeLocalRefFile(t, dir, "elsewhere/openapi.yaml", strings.ReplaceAll(spec, "../shared", "../project/shared"))
 	// Names the pipeline shows for specs that have no file of their own, and a
-	// URL that also happens to be a path below the working directory.
+	// URL that also happens to be a path below the working directory. Windows
+	// file names cannot have a colon, so there no URL is also a path.
 	t.Chdir(filepath.Join(dir, "project", "api"))
-	for _, name := range []string{"request.yaml", "spec", "https:/example.com/openapi.yaml"} {
+	names := []string{"request.yaml", "spec"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "https:/example.com/openapi.yaml")
+	}
+	for _, name := range names {
 		writeLocalRefFile(t, ".", name, spec)
 	}
 

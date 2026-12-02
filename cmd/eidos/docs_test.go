@@ -70,7 +70,9 @@ func TestDocs_SampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate: %v\n%s", err, with)
 	}
-	without, err := run("generate", "--spec", cfg.Spec.Path, "--dry-run")
+	// The spec path from generator.yaml is printed with the separators of the
+	// system, so the command line must use them too.
+	without, err := run("generate", "--spec", filepath.FromSlash(cfg.Spec.Path), "--dry-run")
 	if err != nil {
 		t.Fatalf("generate: %v\n%s", err, without)
 	}
