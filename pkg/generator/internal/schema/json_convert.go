@@ -860,7 +860,9 @@ func unionToJSON(v types.Object, order []string, wireMap map[string]string, path
 // jsonToUnion converts a JSON value into a oneOf/anyOf variant object. If the
 // alternative that is set in current, the plan or the state, can hold the
 // value, it stays set. Otherwise the alternative that fits best is set, and the
-// first one in spec order if several fit equally well (see unionFit).
+// first one in spec order if several fit equally well (see unionFit). A value
+// that no alternative can hold is null if the union has alternatives that the
+// schema leaves out ("#cut").
 func jsonToUnion(attrTypes map[string]attr.Type, current map[string]attr.Value, order []string, raw any, wireMap map[string]string, path string) (attr.Value, error) {
 	chosen, best := "", 0
 	for _, name := range order {
@@ -874,6 +876,11 @@ func jsonToUnion(attrTypes map[string]attr.Type, current map[string]attr.Value, 
 		}
 	}
 	if chosen == "" {
+		if wireMap[path+"#cut"] != "" {
+			// The schema leaves out the alternatives that recurse deeper than
+			// max_recursion_depth, and Terraform does not manage their values.
+			return types.ObjectNull(attrTypes), nil
+		}
 		return nil, fmt.Errorf("JSON value of type %T matches none of the alternatives %s", raw, strings.Join(order, ", "))
 	}
 	values := make(map[string]attr.Value, len(attrTypes))

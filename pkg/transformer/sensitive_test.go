@@ -303,3 +303,17 @@ func TestLooksSensitive_CollectionsOfStrings(t *testing.T) {
 		}
 	}
 }
+
+// TestInferSensitiveAttributes_NotSensitive covers x-terraform-sensitive:
+// false, which says that a value whose name looks secret is not.
+func TestInferSensitiveAttributes_NotSensitive(t *testing.T) {
+	obj := &ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+		{Name: "secret_uris", NotSensitive: true, Schema: ir.SchemaIR{Collection: &ir.CollectionType{Kind: ir.Map, ElementType: ir.SchemaIR{Type: ir.TypeString}}}},
+		{Name: "client_secret", Schema: ir.SchemaIR{Type: ir.TypeString}},
+	}}
+	InferSensitiveAttributes(obj)
+	if obj.Attributes[0].Sensitive || !obj.Attributes[1].Sensitive {
+		t.Errorf("secret_uris Sensitive = %v, client_secret Sensitive = %v; want false and true",
+			obj.Attributes[0].Sensitive, obj.Attributes[1].Sensitive)
+	}
+}

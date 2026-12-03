@@ -69,13 +69,16 @@ type AttributeIR struct {
 	// empty when the API does not describe it as part of the response. It
 	// decides what it means when the property is missing.
 	ReadPresence string `json:"read_presence,omitempty"`
+	// NotSensitive says that the value is not a secret, whatever the name of
+	// the attribute says (x-terraform-sensitive: false). Names are only a
+	// hint: InferSensitiveAttributes leaves such an attribute alone.
+	NotSensitive bool `json:"not_sensitive,omitempty"`
 	// PathPlaceholder is the path placeholder (e.g. "id") this attribute
 	// supplies when the attribute is named differently: a parent path
-	// parameter whose own name collides with a server-assigned response
-	// property — /projects/{id}/members/{userId} with a member `id` — is
-	// exposed as project_id so it does not shadow the child's id. The
-	// generator resolves a placeholder to the attribute carrying it before
-	// any name match.
+	// parameter with a generic name such as id belongs to the parent, so
+	// /projects/{id}/members/{userId} has project_id for it, which can also be
+	// a property of the member. The generator resolves a placeholder to the
+	// attribute carrying it before any name match.
 	PathPlaceholder string `json:"path_placeholder,omitempty"`
 	// WholeBody marks an attribute whose value is a whole request or response
 	// body, instead of one of the properties of an object.
@@ -167,7 +170,11 @@ type SchemaIR struct {
 	// value itself (not an object holding it). This gives a typed shape to a
 	// union that would otherwise render as Dynamic — which the plugin
 	// framework rejects inside a collection.
-	VariantUnion          bool                 `json:"variant_union,omitempty"`
+	VariantUnion bool `json:"variant_union,omitempty"`
+	// CutAlternatives marks a VariantUnion whose spec has more alternatives,
+	// which recurse past max_recursion_depth. A value of one of them is not
+	// managed by Terraform: the generated provider reads it as null.
+	CutAlternatives       bool                 `json:"cut_alternatives,omitempty"`
 	Required              bool                 `json:"required,omitempty"`
 	Optional              bool                 `json:"optional,omitempty"`
 	Computed              bool                 `json:"computed,omitempty"`

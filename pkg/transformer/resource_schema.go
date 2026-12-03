@@ -75,8 +75,9 @@ func typedUnionSchema(s ir.SchemaIR, spec SchemaSpec) ir.SchemaIR {
 			return s
 		}
 	}
-	// A single-member oneOf/anyOf is just that member.
-	if len(s.Union.Variants) == 1 {
+	// A single-member oneOf/anyOf is just that member, unless the others
+	// recurse too deeply: then it has the type it has at the levels above.
+	if len(s.Union.Variants) == 1 && !spec.CutAlternatives {
 		only := s.Union.Variants[0]
 		only.Name = ""
 		return only
@@ -101,7 +102,7 @@ func typedUnionSchema(s ir.SchemaIR, spec SchemaSpec) ir.SchemaIR {
 			Computed:    true,
 		})
 	}
-	return ir.SchemaIR{Attributes: attrs, VariantUnion: true}
+	return ir.SchemaIR{Attributes: attrs, VariantUnion: true, CutAlternatives: spec.CutAlternatives}
 }
 
 // variantAttributeName names a union variant's attribute: the snake_cased
@@ -779,11 +780,10 @@ func pathParameterNamed(ops []*Operation, name string) Parameter {
 
 // parentPathParamRenames maps parent path placeholders — those followed by
 // more path segments, e.g. {id} in /projects/{id}/members/{userId} — whose
-// attribute name collides (per collides) to a name qualified by the
-// preceding literal segment, singularized: {id} after "projects" becomes
-// project_id. A placeholder with no preceding literal segment, or whose
-// qualified name would be unchanged, is left alone. The result is
-// deterministic for a given input.
+// attribute name is generic (genericNames) or collides (per collides) to a
+// name qualified by the preceding literal segment, singularized: {id} after
+// "projects" becomes project_id. A placeholder with no preceding literal
+// segment is left alone. The result is deterministic for a given input.
 func parentPathParamRenames(paths []string, collides func(snake string) bool) map[string]string {
 	out := map[string]string{}
 	for _, path := range paths {
@@ -802,11 +802,8 @@ func parentPathParamRenames(paths []string, collides func(snake string) bool) ma
 				continue
 			}
 			snake := SanitizeAttributeName(ph)
-			if !collides(snake) {
-				continue
-			}
-			if qualified := qualifiedParentName(prevLiteral, snake); qualified != snake {
-				out[ph] = qualified
+			if slices.Contains(genericNames, snake) || collides(snake) {
+				out[ph] = qualifiedParentName(prevLiteral, snake)
 			}
 		}
 	}
@@ -1859,10 +1856,10 @@ func ObjectSchemaFromSpecWithDiagnostics(spec *SchemaSpec, diags *diagnostics.Di
 // single object, not an array — array responses are a documented follow-up).
 func DataSourceSchema(op Operation, diags *diagnostics.Diagnostics) ir.ObjectSchemaIR {
 	attrs := map[string]ir.AttributeIR{}
-	// A parent path parameter whose name collides with a server-assigned
-	// response property (the child's own id) gets its own attribute (e.g.
-	// project_id for /projects/{id}/members/{userId}) instead of merging with
-	// the output.
+	// A parent path parameter with a generic name, or one that a
+	// server-assigned response property (the child's own id) has, gets a
+	// qualified attribute (e.g. project_id for /projects/{id}/members/{userId}),
+	// as for the managed resource (addParentAttributes).
 	renames := parentPathParamRenames([]string{op.Path}, func(snake string) bool {
 		return responseHasServerAssigned(op.ResponseSchema, snake)
 	})

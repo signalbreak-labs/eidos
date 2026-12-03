@@ -226,4 +226,5 @@ func applyPropertyFlags(attr *ir.AttributeIR, spec SchemaSpec) {
 		attr.DeprecationMessage = "This attribute is deprecated."
 	}
 	attr.Sensitive = attr.Sensitive || spec.WriteOnly || spec.Sensitive
+	attr.NotSensitive = attr.NotSensitive || spec.NotSensitive
 }

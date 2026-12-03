@@ -79,6 +79,7 @@ func (r refinement) annotations(out, by *SchemaSpec) {
 	out.Nullable = out.Nullable || by.Nullable
 	out.Deprecated = out.Deprecated || by.Deprecated
 	out.Sensitive = out.Sensitive || by.Sensitive
+	out.NotSensitive = out.NotSensitive || by.NotSensitive
 }
 
 // refine narrows out to the values that by accepts as well. Where two

@@ -37,7 +37,7 @@ var expiryWords = []string{"expires", "expiry", "expiration", "expire", "ttl", "
 func HasSecretOrExpiry(object *SchemaSpec) bool {
 	for name, prop := range object.Properties {
 		snake := ToSnakeCase(name)
-		if strings.EqualFold(prop.Type, "string") && looksSensitive(snake, ir.SchemaIR{Type: ir.TypeString, Format: prop.Format}) {
+		if strings.EqualFold(prop.Type, "string") && !prop.NotSensitive && looksSensitive(snake, ir.SchemaIR{Type: ir.TypeString, Format: prop.Format}) {
 			return true
 		}
 		for _, word := range strings.Split(snake, "_") {
@@ -94,7 +94,7 @@ func ResultSchemaFromResponseWithDiagnostics(spec *SchemaSpec, diags *diagnostic
 			// attribute must be Computed (a Computed parent cannot carry
 			// Required children).
 			markResultSchemaComputed(&schema)
-			if prop.WriteOnly || strings.EqualFold(prop.Format, "password") {
+			if prop.WriteOnly || !prop.NotSensitive && strings.EqualFold(prop.Format, "password") {
 				schema.Sensitive = true
 			}
 			attr := propertyAttribute(names[name], name, prop, schema)

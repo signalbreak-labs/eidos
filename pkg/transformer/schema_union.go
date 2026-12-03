@@ -77,7 +77,7 @@ func (f *schemaFinisher) resolveUnion(s *SchemaSpec) {
 	case len(base.Properties) > 0 && allObjects && s.Discriminator == nil:
 		*s = f.flatten(base, members)
 		return
-	case len(members) == 1 && s.Discriminator == nil:
+	case len(members) == 1 && s.Discriminator == nil && !s.CutAlternatives:
 		member := members[0]
 		*s = base
 		refinement{keepText: true}.refine(s, &member, "")
@@ -157,6 +157,7 @@ func (f *schemaFinisher) widen(a, b SchemaSpec, name string) SchemaSpec {
 		Type: a.Type, Description: a.Description, Location: a.Location,
 		Nullable: a.Nullable || b.Nullable, ReadOnly: a.ReadOnly && b.ReadOnly, WriteOnly: a.WriteOnly && b.WriteOnly,
 		ForceNew: a.ForceNew || b.ForceNew, Deprecated: a.Deprecated && b.Deprecated, Sensitive: a.Sensitive || b.Sensitive,
+		NotSensitive: a.NotSensitive && b.NotSensitive,
 	}
 	if out.Description == "" {
 		out.Description = b.Description

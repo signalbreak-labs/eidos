@@ -48,13 +48,21 @@ type SchemaSpec struct {
 	// Sensitive is the `x-terraform-sensitive: true` schema extension, which
 	// marks a secret whose name does not give it away.
 	Sensitive bool
+	// NotSensitive is `x-terraform-sensitive: false`: the value is not a
+	// secret, whatever the name of its property says.
+	NotSensitive bool
 	// RecursionCut marks the point where a recursive schema was cut after
 	// SchemaOptions.MaxRecursionDepth expansions (or an array/map of such a
 	// point). The IR builders leave a property with this flag out of the
 	// schema: an empty placeholder would render as Dynamic, which the plugin
 	// framework rejects inside a collection and so degraded the whole
 	// enclosing list.
-	RecursionCut         bool
+	RecursionCut bool
+	// CutAlternatives marks a oneOf/anyOf from which alternatives that
+	// recurse past MaxRecursionDepth were left out. The others stay a union,
+	// even if only one is left, so that the attribute has the same type at
+	// every level of the recursion.
+	CutAlternatives      bool
 	Required             []string
 	Items                *SchemaSpec
 	Properties           map[string]SchemaSpec

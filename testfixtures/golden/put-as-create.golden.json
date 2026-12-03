@@ -97,7 +97,7 @@
     {
       "path": "internal/provider/json_convert.go",
       "reason": "JSON/model conversion helpers for wired CRUD bodies",
-      "sha256": "8d93f3d0c343b447e49a6999236d95680add653ff1942cd52f422bc34dc6b6b4",
+      "sha256": "b72de2588760a09cc5329cbbea34a918a273690523dfac6b9d3df6a87d25331d",
       "same_as": "mycloud"
     },
     {

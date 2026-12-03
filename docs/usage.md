@@ -615,7 +615,7 @@ resource_overrides:
 | `import_format` | string | Import ID format. Brace-enclosed attributes with a delimiter for composite IDs, e.g. `{alias}` or `{project_id}:{resource_id}`. Required read query parameters that map to a user-settable attribute and are not already in the format are appended automatically (e.g. `{alias}` → `{alias}/{cluster_id}` when the read requires `clusterId`), with an Info diagnostic. |
 | `allow_computed_import` | bool | Whether the resource can be imported by a `Computed`-only (server-assigned) identifier, whose value the practitioner looks up in the API or its UI. Defaults to `true`. With `false`, a resource with no other identifier is not importable; an `id_attribute` or `import_format` that names such an attribute still applies, with a warning. |
 | `timeouts` | TimeoutConfig | Per-resource CRUD timeouts. |
-| `force_new` | []string | Attributes that trigger replacement on change. A bare name matches a **top-level** attribute only; address a nested attribute with a dotted path, optionally marking list/set/map element steps with `[]` (`items[].name` or `items.name`). An entry that matches no attribute is surfaced as a `Warning`. Schema properties can also declare `x-terraform-force-new: true`, which applies at exactly the property it is declared on. |
+| `force_new` | []string | Attributes that trigger replacement on change. A bare name matches a **top-level** attribute only; address a nested attribute with a dotted path, optionally marking list/set/map element steps with `[]` (`items[].name` or `items.name`). An entry that matches no attribute is surfaced as a `Warning`. Schema properties can also declare `x-terraform-force-new: true`, which applies at exactly the property it is declared on. A write-only argument can be named by its property, its `<name>_wo` or its `<name>_wo_version`: Terraform plans no value for a write-only argument, so a change of its `<name>_wo_version` replaces the object. |
 | `computed_attributes` | []string | Attributes forced to `Computed`. |
 | `use_state_for_unknown` | []string | `Computed` attributes whose value does not change on an in-place update (e.g. `created_at`). They get `UseStateForUnknown()`, so updates plan the prior value instead of `(known after apply)`. Scoped like `force_new`: a bare name is top-level only, a nested attribute takes a path (`items[].id`). Do not list attributes the server changes on update (`version`, `updated_at`). A `Computed`-only resource identifier gets the modifier automatically. Entries that match nothing or name a non-`Computed` attribute are surfaced as a `Warning`. |
 | `exclude_attributes` | []string | Attributes (and matching blocks) removed from the resource schema. A name matches at any nesting depth, case-insensitively and ignoring underscores; a path (`owner.email`) removes one attribute. An attribute that fills the URL or a required parameter of a request is kept, with a warning. Used when a child resource manages a nested collection separately (e.g. `port_filter_rule` owning `port_filter`'s `rules`). |
@@ -642,16 +642,17 @@ resource_overrides:
 **Parent path parameters.** For a nested resource such as
 `/v1/projects/{id}/members/{userId}`, every path parameter that is needed to
 create it and does not identify it gets a `Required` attribute that forces
-replacement. A property of the same name and type becomes that attribute.
-Otherwise an attribute is added, which is left out of request bodies. Generic
-names such as `id` and `name` belong to the resource itself, so the parent's
-parameter is named after the preceding path segment: `{id}` becomes
-`project_id`. These attributes fill the parameter in every request, even where
-the paths name it differently, and are part of the import ID
-(`{project_id}:{user_id}`). The last parameter is filled from the attribute of
-its name, or else from the resource's identifier. The data source for the same
-read gets the same `project_id` input. To bind a placeholder to a different
-attribute, use `path_params`.
+replacement. Generic names such as `id` and `name` belong to the resource
+itself, so the parent's parameter is named after the preceding path segment:
+`{id}` becomes `project_id`. A property with the attribute's name and the
+parameter's type becomes that attribute: `projectId` for `{projectId}` and for
+`{id}`, whether or not the resource has an `id` of its own. Otherwise an
+attribute is added, which is left out of request bodies. These attributes fill
+the parameter in every request, even where the paths name it differently, and
+are part of the import ID (`{project_id}:{user_id}`). The last parameter is
+filled from the attribute of its name, or else from the resource's identifier.
+The data source for the same read gets the same `project_id` input. To bind a
+placeholder to a different attribute, use `path_params`.
 
 Either `schema` or `operation` is required. The per-CRUD operation fields
 (`create_operation`/`read_operation`/`update_operation`/`delete_operation`) let
@@ -1202,7 +1203,11 @@ How many times a recursive schema (an `Item` that contains `items`) is
 expanded. The default is 2 and the maximum is 10. At the limit, the property
 that would recurse further is left out of the generated schema and an `Info`
 diagnostic names the schema, so values nested deeper are not managed by
-Terraform. Each extra level adds another copy of the schema to the provider.
+Terraform. So is an alternative of a `oneOf` or `anyOf` that would recurse
+further: the attribute keeps an attribute for each of the other alternatives,
+so it has the same type at every level, and it is null when the API returns a
+value of the left-out one. Each extra level adds another copy of the schema to
+the provider.
 
 ### `limits`
 
@@ -1338,7 +1343,7 @@ Eidos honors these extensions in the specification:
 |-----------|----|--------|
 | `x-terraform-action`, `x-terraform-ephemeral`, `x-terraform-list`, `x-terraform-function` | Operations | `true` makes the operation an action, ephemeral resource, list resource or function. |
 | `x-terraform-force-new` | Schema properties | `true` makes a change of this property replace the resource. |
-| `x-terraform-sensitive` | Schema properties | `true` makes the attribute sensitive. |
+| `x-terraform-sensitive` | Schema properties | `true` makes the attribute sensitive. `false` keeps its name or `format: password` from doing so. |
 | `x-pagination` | Operations | How the results are paginated (see [`pagination`](#pagination)). |
 | `x-nullable` | Swagger 2.0 schemas | `true` makes the value nullable. |
 
@@ -1719,7 +1724,8 @@ Required properties and parameters of requests are required, and everything else
 is optional and, if responses have it, computed. Attributes are sensitive if
 their name says that they are secret (in any spelling, such as `apiKey` or
 `client-secret`), if their format is `password`, or if the schema has
-`x-terraform-sensitive: true`.
+`x-terraform-sensitive: true`. `x-terraform-sensitive: false` says that the
+value is not a secret, whatever its name or format says, so that plans show it.
 
 **Names.** Constructs are named after the resource or the operationId, in
 snake_case. An operation without one is named after its method and path, with a
@@ -1747,7 +1753,7 @@ if the server assigns them. Several are separated by colons, for example
   Child resources with `read_collection_path` never clear a missing property. A resource that is read from a list needs its identifier: if it is null, the read is an error.
 - **Requests**: a body has only what that operation's request schema accepts: no `readOnly` properties, and nothing that only supplies parameters. Null values are left out, except inside free-form values. Updates and deletes go to the object in the state. If an attribute in the path or for a required parameter has no value, no request is sent. So a `404` for a delete always means that the object is gone.
 - **Replacement**: changing an attribute that addresses the object replaces it. If the API can also set an attribute that forces replacement, only a change in the configuration counts. A resource that the API cannot update is replaced by every change except one of its `timeouts`.
-- **Write-only arguments**: a `writeOnly` property, or one in `write_only_attributes`, becomes `<name>_wo`. It needs Terraform 1.11. It is sent with every create and update, and is never in the plan or the state. Change `<name>_wo_version` to send a new value. This replaces the object if its update does not accept the property. Where Terraform allows no write-only argument (in an object that the API also returns, in a set, or for something that identifies the object, supplies a parameter or is sent by the delete), it is a sensitive argument that is stored in the state, and eidos warns about it. Entries of `write_only_attributes` in such an object make the object configurable instead, with an `Info`. Other constructs have no write-only arguments: there, `writeOnly` makes an attribute sensitive if Terraform allows that.
+- **Write-only arguments**: a `writeOnly` property, or one in `write_only_attributes`, becomes `<name>_wo`. It needs Terraform 1.11. It is sent with every create and update, and is never in the plan or the state. Change `<name>_wo_version` to send a new value. This replaces the object if its update does not accept the property, or if the property is in `force_new` or has `x-terraform-force-new: true`. Where Terraform allows no write-only argument (in an object that the API also returns, in a set, or for something that identifies the object, supplies a parameter or is sent by the delete), it is a sensitive argument that is stored in the state, and eidos warns about it. Entries of `write_only_attributes` in such an object make the object configurable instead, with an `Info`. Other constructs have no write-only arguments: there, `writeOnly` makes an attribute sensitive if Terraform allows that.
 - **Other inputs**: cookie parameters are attributes. Object query parameters with `style: deepObject`, or with `form` and `explode: true`, are maps of strings. Both are also true for data sources and list resources. `matrix` and `label` path parameters of resources have their prefix. A JSON body of a `DELETE` is sent, and properties that only it has are attributes, whose values come from the state. If operations declare a parameter with different types, its attribute is a string, with a warning. Other arrays and objects in parameters have to be written as text (warning), and other delete bodies are not sent (warning).
 
 ## Current limitations
@@ -1770,7 +1776,7 @@ if the server assigns them. Several are separated by colons, for example
 - JSON Schema constraints (enum, const, `not` with either of them, minLength/maxLength in characters, pattern, all numeric bounds, multipleOf, minItems/maxItems, the same constraints of collection elements except booleans, minProperties/maxProperties and propertyNames of maps, patternProperties of closed maps, and dependentRequired) are enforced by validators on managed-resource attributes, and, where they apply, on provider-config attributes (see `PROJECT_DESIGN.md` §5.4). A declared bound of `0` is preserved (`minimum: 0` forbids negative values). A constraint that cannot be enforced is left out with a `Warning` that names its place: contradictory limits, a `pattern` that Go regular expressions do not support (such as a lookahead), an invalid `multipleOf`, or enum members of another type. Keywords that are never enforced (`if`/`then`/`else`, `dependentSchemas`, `prefixItems`, ...) get one `Warning` each.
 - Properties or parameters that correspond to the same attribute name all keep an attribute: the one that is spelled like it (`foo_bar`) gets the name, and the others (`fooBar`) are numbered (`foo_bar_2`), with a `Warning`. Names that only differ by an underscore before a digit (`foo2` and `foo_2`) are numbered, too. Letters that Terraform does not allow in names are written without diacritics (`größe` → `grosse`) or as code points (`名` → `u21517`, `$` → `u36`). If a request and a response, or a parameter and a response property, have different types under one name, the attribute is for the input, and a computed attribute with the suffix `_response` has the value of the response (except for the identifier of a resource, which has the type of the response).
 - An object with `properties` and a typed `additionalProperties` manages only its fixed properties. A schema with several types, an array without `items`, and a collection with elements of any type become dynamic attributes. All of these are reported.
-- `x-terraform-sensitive: true` makes an attribute `Sensitive`. Terraform hides the value, but still stores it in the state; use `write_only_attributes` to avoid that. `deprecated: true` deprecates the attribute or, on the schema of a resource, the resource.
+- `x-terraform-sensitive: true` makes an attribute `Sensitive`. Terraform hides the value, but still stores it in the state; use `write_only_attributes` to avoid that. `x-terraform-sensitive: false` keeps an attribute whose name or format looks secret, such as `secretUris`, from being `Sensitive`. `deprecated: true` deprecates the attribute or, on the schema of a resource, the resource.
 - A resource whose API has a property `timeouts` has no `timeouts` block. Timeouts in `generator.yaml` still apply, but cannot be changed in a configuration.
 - Placeholder values in generated configuration text (docs examples, acceptance-test configs, `.tftest.hcl` modules) are only used if the validators generated from the same schema would accept them. That includes strings built from a `pattern`, and enough (in sets: different) elements for `minItems` and `minProperties`. If no value is found, for example for contradictory constraints, or if more than 100 elements are needed, the placeholder does not satisfy them and must be substituted by hand. Data sources, actions, ephemeral resources, list resources, and functions carry the constraints in the IR but do not yet emit validators; wiring them is follow-up work (see `PROJECT_DESIGN.md` §23.2).
 - Auth interceptors are generated for API key, HTTP basic/bearer, OAuth2 `client_credentials` and `password` grants, OAuth2 `authorization_code` (refresh-only — the initial code exchange is interactive and must happen out-of-band; the practitioner supplies a `refresh_token` and the provider refreshes it, handling rotation), and OpenID Connect (discovery, or an `oidc_token_url` override, then a client-credentials token fetch). The OAuth2 `implicit` flow has no interceptor (interactive redirect; deprecated in OAuth 2.1) and warns at runtime when configured. A spec that declares more than one HTTP bearer scheme qualifies each scheme's provider attribute with the scheme name (`account_token`, `agent_token`, …) so distinct tokens can be set per scheme; a single bearer scheme keeps the canonical `bearer_token`.

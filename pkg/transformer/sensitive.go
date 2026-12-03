@@ -79,7 +79,8 @@ func attrWireName(attr ir.AttributeIR) string {
 // Sensitive, recursing into nested object schemas, blocks, collection element
 // types, and union variants. It only ever adds Sensitive; attributes already
 // marked Sensitive (by security-scheme inference, write-only processing, or an
-// override) are left untouched.
+// override) are left untouched, and so are those whose property has
+// x-terraform-sensitive: false (NotSensitive).
 //
 // This catches secrets the spec does not flag with writeOnly/format=password
 // but names clearly (e.g. Gigamon's httpPassword, secretKey, accessKey) so they
@@ -95,7 +96,7 @@ func InferSensitiveAttributes(obj *ir.ObjectSchemaIR) {
 	}
 	for i := range obj.Attributes {
 		attr := &obj.Attributes[i]
-		if !attr.Sensitive && looksSensitive(attrWireName(*attr), attr.Schema) {
+		if !attr.Sensitive && !attr.NotSensitive && looksSensitive(attrWireName(*attr), attr.Schema) {
 			// AttributeIR is the single source of truth for attribute flags; the
 			// embedded SchemaIR no longer duplicates them.
 			attr.Sensitive = true
@@ -185,7 +186,7 @@ func warnUnmarkableSensitive(obj *ir.ObjectSchemaIR, kind, name string, diags *d
 	}
 	for i := range obj.Attributes {
 		attr := &obj.Attributes[i]
-		if attr.Sensitive || looksSensitive(attrWireName(*attr), attr.Schema) {
+		if attr.Sensitive || !attr.NotSensitive && looksSensitive(attrWireName(*attr), attr.Schema) {
 			*diags = append(*diags, diagnostics.Diagnostic{
 				Severity: diagnostics.Warning,
 				Summary:  "Secret attribute cannot be marked Sensitive",

@@ -1129,18 +1129,19 @@ func refSchemaSpec(spec *parser.Spec, s *parser.Schema, depth, cycleDepth int, v
 // the memoizing wrapper so shared sub-schemas are converted once.
 func schemaSpecFromParserDepthInner(spec *parser.Spec, s *parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) *SchemaSpec {
 	out := &SchemaSpec{
-		Type:        schemaTypeString(s.Type),
-		Description: s.Description,
-		Format:      s.Format,
-		Nullable:    s.Nullable,
-		UniqueItems: s.UniqueItems,
-		WriteOnly:   s.WriteOnly,
-		ReadOnly:    s.ReadOnly,
-		ForceNew:    extensionTruthy(s.Extensions, "x-terraform-force-new"),
-		Deprecated:  s.Deprecated,
-		Sensitive:   extensionTruthy(s.Extensions, "x-terraform-sensitive"),
-		Required:    s.Required,
-		Location:    s.SourceLocation,
+		Type:         schemaTypeString(s.Type),
+		Description:  s.Description,
+		Format:       s.Format,
+		Nullable:     s.Nullable,
+		UniqueItems:  s.UniqueItems,
+		WriteOnly:    s.WriteOnly,
+		ReadOnly:     s.ReadOnly,
+		ForceNew:     extensionTruthy(s.Extensions, "x-terraform-force-new"),
+		Deprecated:   s.Deprecated,
+		Sensitive:    extensionTruthy(s.Extensions, "x-terraform-sensitive"),
+		NotSensitive: extensionFalse(s.Extensions, "x-terraform-sensitive"),
+		Required:     s.Required,
+		Location:     s.SourceLocation,
 	}
 	if types := nonNullTypes(s.Type); len(types) > 1 && out.Type == "" {
 		out.Types = types
@@ -1372,7 +1373,7 @@ func flattenCompositionInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema
 		if len(union.members) == 0 {
 			continue
 		}
-		members := unionSpecsFromParser(spec, union.members, depth, cycleDepth, visited, memo, diags)
+		members, cut := unionSpecsFromParser(spec, union.members, depth, cycleDepth, visited, memo, diags)
 		// A null alternative only says that the value can be null: this is how
 		// OpenAPI 3.1 specs write an optional value of another type.
 		values := slices.DeleteFunc(members, isNull)
@@ -1382,6 +1383,11 @@ func flattenCompositionInto(out *SchemaSpec, spec *parser.Spec, s *parser.Schema
 			memo.report.noteUnenforced("oneOf or anyOf next to an allOf member that has one too", s.SourceLocation)
 		case len(values) > 0:
 			*union.out = values
+			out.CutAlternatives = cut
+		case cut && !out.hasShape():
+			// Every alternative recurses further: like a property that does,
+			// the value is left out.
+			out.RecursionCut = true
 		}
 	}
 	if len(s.OneOf) > 0 || len(s.AnyOf) > 0 {
@@ -1397,15 +1403,20 @@ func isNull(s SchemaSpec) bool {
 // unionSpecsFromParser converts oneOf/anyOf variant schemas, recording each
 // variant's RefName from its $ref's final segment (e.g. "Cat") so union
 // variants carry the concrete schema names the split-resources strategy and
-// the discriminator mapping need. Nil members are skipped.
-func unionSpecsFromParser(spec *parser.Spec, members []*parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) []SchemaSpec {
-	out := make([]SchemaSpec, 0, len(members))
+// the discriminator mapping need. Nil members are skipped, and so are those
+// that recurse past max_recursion_depth, which cut reports.
+func unionSpecsFromParser(spec *parser.Spec, members []*parser.Schema, depth, cycleDepth int, visited map[string]bool, memo schemaMemo, diags *diagnostics.Diagnostics) (out []SchemaSpec, cut bool) {
+	out = make([]SchemaSpec, 0, len(members))
 	for _, member := range members {
 		if member == nil {
 			continue
 		}
 		converted := schemaSpecFromParserDepth(spec, member, depth+1, cycleDepth, visited, memo, diags)
-		if converted == nil || converted.RecursionCut {
+		if converted == nil {
+			continue
+		}
+		if converted.RecursionCut {
+			cut = true
 			continue
 		}
 		if converted.RefName == "" {
@@ -1413,7 +1424,7 @@ func unionSpecsFromParser(spec *parser.Spec, members []*parser.Schema, depth, cy
 		}
 		out = append(out, *converted)
 	}
-	return out
+	return out, cut
 }
 
 // discriminatorSpecFromParser converts an OpenAPI discriminator object,
@@ -1515,7 +1526,7 @@ func infoRecursionTruncated(diags *diagnostics.Diagnostics, refName string, maxD
 		name = "(inline schema)"
 	}
 	detail := fmt.Sprintf(
-		"Schema %q is recursive. It is expanded %d level(s) deep; the property that recurses further is left out of the generated schema, so values nested deeper are not managed by Terraform. Set generator.yaml max_recursion_depth to model more levels.",
+		"Schema %q is recursive. It is expanded %d level(s) deep; the property or oneOf/anyOf alternative that recurses further is left out of the generated schema, so values nested deeper are not managed by Terraform. Set generator.yaml max_recursion_depth to model more levels.",
 		name, maxDepth,
 	)
 	for _, d := range *diags {
@@ -1742,6 +1753,18 @@ func shallowCopyExtensions(ext map[string]any) map[string]any {
 
 // extensionTruthy reports whether the named x-* extension is set to a truthy
 // value (boolean true or the string "true", case-insensitive).
+// extensionFalse reports whether an extension is set to false (as a bool or
+// the string "false"), which is not the same as leaving it out.
+func extensionFalse(ext map[string]any, key string) bool {
+	switch v := ext[key].(type) {
+	case bool:
+		return !v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "false")
+	}
+	return false
+}
+
 func extensionTruthy(ext map[string]any, key string) bool {
 	switch v := ext[key].(type) {
 	case bool:
