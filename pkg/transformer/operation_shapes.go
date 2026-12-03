@@ -157,7 +157,9 @@ func markReadPresence(attrs []ir.AttributeIR, spec *SchemaSpec) {
 		}
 		name := wireName(*a)
 		prop, ok := object.Properties[name]
-		if !ok || prop.WriteOnly || a.PathPlaceholder != "" {
+		// An attribute added for a parent's path parameter has no property:
+		// one of its name in the response is something else.
+		if !ok || prop.WriteOnly || a.PathPlaceholder != "" && a.WireName == "" {
 			continue
 		}
 		a.ReadPresence = ir.ReadOptional

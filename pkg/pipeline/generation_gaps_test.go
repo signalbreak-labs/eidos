@@ -245,6 +245,149 @@ func TestChildResource_ParentIDPathParamRenamed(t *testing.T) {
 	}
 }
 
+// projectChildrenSpec has two children of a project whose paths name the
+// project {id}: a member without an id property, and a task whose own id is
+// read-only. Both have a projectId property.
+const projectChildrenSpec = `openapi: 3.0.3
+info: {title: Projects, version: "1.0"}
+servers: [{url: "https://api.example.com"}]
+paths:
+  /v1/projects/{id}/members:
+    post:
+      operationId: createMember
+      parameters: [{in: path, name: id, required: true, schema: {type: string}}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}
+      responses: {'201': {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}}
+  /v1/projects/{id}/members/{userId}:
+    parameters:
+      - {in: path, name: id, required: true, schema: {type: string}}
+      - {in: path, name: userId, required: true, schema: {type: string}}
+    get:
+      operationId: getMember
+      responses: {'200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}}
+    put:
+      operationId: updateMember
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}
+      responses: {'200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Member'}}}}}
+    delete:
+      operationId: deleteMember
+      responses: {'204': {description: deleted}}
+  /v1/projects/{id}/tasks:
+    post:
+      operationId: createTask
+      parameters: [{in: path, name: id, required: true, schema: {type: string}}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/Task'}}}}
+      responses: {'201': {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Task'}}}}}
+  /v1/projects/{id}/tasks/{taskId}:
+    parameters:
+      - {in: path, name: id, required: true, schema: {type: string}}
+      - {in: path, name: taskId, required: true, schema: {type: string}}
+    get:
+      operationId: getTask
+      responses: {'200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Task'}}}}}
+    put:
+      operationId: updateTask
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/Task'}}}}
+      responses: {'200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Task'}}}}}
+    delete:
+      operationId: deleteTask
+      responses: {'204': {description: deleted}}
+components:
+  schemas:
+    Member:
+      type: object
+      required: [projectId, userId, role]
+      properties:
+        projectId: {type: string}
+        userId: {type: string}
+        role: {type: string}
+    Task:
+      type: object
+      required: [projectId, title]
+      properties:
+        id: {type: string, readOnly: true}
+        projectId: {type: string}
+        title: {type: string}`
+
+// TestChildResource_GenericParentPathParam covers a parent's {id} on children
+// that do not have an id of their own (member) or have one beside a property
+// for the parent (task). The project_id property fills {id} in every request,
+// of the resource and of the data source, and no attribute named id stands
+// for the project.
+func TestChildResource_GenericParentPathParam(t *testing.T) {
+	cfg := &config.Config{
+		Provider: config.ProviderConfig{Name: "projects", Version: "0.1.0"},
+		ResourceOverrides: []config.ResourceOverride{
+			{Operation: "createMember", ResourceName: "member", DatasourceName: "member", IDAttribute: "user_id", GenerateDatasource: boolPtr(true)},
+			{Operation: "createTask", ResourceName: "task", DatasourceName: "task", IDAttribute: "id", GenerateDatasource: boolPtr(true)},
+		},
+	}
+	p, _, diags, err := BuildProviderIR([]byte(projectChildrenSpec), cfg)
+	if err != nil || diags.HasErrors() {
+		t.Fatalf("BuildProviderIR: %v %v", err, diags)
+	}
+	parent := func(kind string, attrs []ir.AttributeIR) {
+		t.Helper()
+		a, ok := attrByName(attrs, "project_id")
+		if !ok || !a.Required || a.PathPlaceholder != "id" || a.WireName != "projectId" {
+			t.Errorf("%s project_id = %+v (found %v), want the Required projectId property for {id}", kind, a, ok)
+		}
+	}
+	bindings := func(r ir.ResourceIR, own string) {
+		t.Helper()
+		create := r.CRUDMapping.Create.PathBindings["id"]
+		if create != "project_id" {
+			t.Errorf("%s create binds {id} to %q, want project_id", r.Name, create)
+		}
+		for _, m := range []ir.OperationMappingIR{r.CRUDMapping.Read, *r.CRUDMapping.Update, r.CRUDMapping.Delete} {
+			if got := m.PathBindings["id"]; got != "project_id" {
+				t.Errorf("%s %s binds {id} to %q, want project_id", r.Name, m.Method, got)
+			}
+			if got := m.PathBindings[own]; own != "" && got != "id" {
+				t.Errorf("%s %s binds {%s} to %q, want id", r.Name, m.Method, own, got)
+			}
+		}
+	}
+
+	member := findResource(t, p, "member")
+	parent("member resource", member.Schema.Attributes)
+	if a, _ := attrByName(member.Schema.Attributes, "project_id"); !a.ForceNew || a.PathParam || a.ReadPresence != ir.ReadAlways {
+		t.Errorf("member project_id = %+v, want it to force replacement, stay in the body and be read", a)
+	}
+	if a, ok := attrByName(member.Schema.Attributes, "id"); ok {
+		t.Errorf("member has an id attribute: %+v", a)
+	}
+	bindings(member, "")
+	if member.ImportIDFormat != "{project_id}:{user_id}" {
+		t.Errorf("member ImportIDFormat = %q, want {project_id}:{user_id}", member.ImportIDFormat)
+	}
+
+	task := findResource(t, p, "task")
+	parent("task resource", task.Schema.Attributes)
+	if a, _ := attrByName(task.Schema.Attributes, "project_id"); !a.ForceNew {
+		t.Errorf("task project_id = %+v, want it to force replacement", a)
+	}
+	if a, _ := attrByName(task.Schema.Attributes, "id"); !a.ComputedOnly() || a.PathPlaceholder != "" {
+		t.Errorf("task id = %+v, want the Computed-only task id", a)
+	}
+	bindings(task, "taskId")
+
+	for _, ds := range p.DataSources {
+		switch ds.Name {
+		case "member":
+			parent("member data source", ds.Schema.Attributes)
+			if a, ok := attrByName(ds.Schema.Attributes, "id"); ok {
+				t.Errorf("member data source has an id attribute: %+v", a)
+			}
+		case "task":
+			parent("task data source", ds.Schema.Attributes)
+			if a, _ := attrByName(ds.Schema.Attributes, "id"); !a.ComputedOnly() {
+				t.Errorf("task data source id = %+v, want Computed only", a)
+			}
+		}
+	}
+}
+
 // widgetsSpec has a server-assigned (readOnly) id addressed by {id}, plus a
 // required readOnly created_at — both valid OpenAPI that used to warn.
 const widgetsSpec = `openapi: 3.0.3
@@ -344,5 +487,195 @@ func TestImportComputedID(t *testing.T) {
 	r, diags = build(config.ResourceOverride{})
 	if got := importWarnings(diags); len(got) != 0 || !r.Importable || r.ImportIDFormat != "{id}" {
 		t.Errorf("no setting: want importable by {id}, got importable=%v format=%q, %+v", r.Importable, r.ImportIDFormat, got)
+	}
+}
+
+// rulesSpec has a oneOf in a recursive schema, one of whose alternatives
+// recurses on its own (Rule.match), and a oneOf that has only such an
+// alternative (Rule.only).
+const rulesSpec = `openapi: 3.0.3
+info: {title: Rules, version: "1.0"}
+servers: [{url: "https://api.example.com"}]
+paths:
+  /v1/rulesets:
+    post:
+      operationId: createRuleSet
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RuleSet'}}}}
+      responses: {'201': {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/RuleSet'}}}}}
+  /v1/rulesets/{name}:
+    parameters: [{in: path, name: name, required: true, schema: {type: string}}]
+    get:
+      operationId: getRuleSet
+      responses: {'200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/RuleSet'}}}}}
+    delete:
+      operationId: deleteRuleSet
+      responses: {'204': {description: deleted}}
+components:
+  schemas:
+    RuleSet:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string}
+        rules: {type: array, items: {$ref: '#/components/schemas/Rule'}}
+    Rule:
+      type: object
+      properties:
+        match: {$ref: '#/components/schemas/Condition'}
+        only: {oneOf: [{$ref: '#/components/schemas/ConditionMap'}]}
+        rules: {type: array, items: {$ref: '#/components/schemas/Rule'}}
+    Condition:
+      oneOf:
+        - {type: string}
+        - {$ref: '#/components/schemas/ConditionMap'}
+    ConditionMap:
+      type: object
+      additionalProperties:
+        anyOf:
+          - {type: string}
+          - {$ref: '#/components/schemas/ConditionMap'}`
+
+// TestRecursionCutUnionAlternative covers a oneOf at the depth where
+// max_recursion_depth cuts one of its alternatives: it stays an object with an
+// attribute for each other alternative, as at the levels above, and the IR
+// says that alternatives are missing. A oneOf whose alternatives are all cut
+// is left out, like a property that recurses further.
+func TestRecursionCutUnionAlternative(t *testing.T) {
+	cfg := &config.Config{Provider: config.ProviderConfig{Name: "rules", Version: "0.1.0"}, MaxRecursionDepth: 3}
+	p, _, diags, err := BuildProviderIR([]byte(rulesSpec), cfg)
+	if err != nil || diags.HasErrors() {
+		t.Fatalf("BuildProviderIR: %v %v", err, diags)
+	}
+	attrs := findResource(t, p, "ruleset").Schema.Attributes
+	for depth := 1; ; depth++ {
+		rules, ok := attrByName(attrs, "rules")
+		if !ok {
+			if depth != 4 {
+				t.Fatalf("the rules end at level %d, want 4", depth)
+			}
+			break
+		}
+		attrs = rules.Schema.Collection.ElementType.Attributes
+		match, _ := attrByName(attrs, "match")
+		alternatives := make([]string, 0, len(match.Schema.Attributes))
+		for _, a := range match.Schema.Attributes {
+			alternatives = append(alternatives, a.Name)
+		}
+		want, cut := "string condition_map", false
+		if depth == 3 {
+			want, cut = "string", true
+		}
+		if !match.Schema.VariantUnion || strings.Join(alternatives, " ") != want || match.Schema.CutAlternatives != cut {
+			t.Errorf("match at level %d: alternatives %v, cut %v, want %q, cut %v", depth, alternatives, match.Schema.CutAlternatives, want, cut)
+		}
+		if _, ok := attrByName(attrs, "only"); ok == (depth == 3) {
+			t.Errorf("only at level %d: found %v", depth, ok)
+		}
+	}
+}
+
+// tokenSpec has a writeOnly property that create and update share, but that
+// the API only uses on create.
+const tokenSpec = `openapi: 3.0.3
+info: {title: Tokens, version: "1.0"}
+servers: [{url: "https://api.example.com"}]
+paths:
+  /v1/tokens:
+    post:
+      operationId: createToken
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/Token'}}}}
+      responses: {'201': {description: created, content: {application/json: {schema: {$ref: '#/components/schemas/Token'}}}}}
+  /v1/tokens/{id}:
+    parameters: [{in: path, name: id, required: true, schema: {type: string}}]
+    get:
+      operationId: getToken
+      responses: {'200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Token'}}}}}
+    put:
+      operationId: updateToken
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/Token'}}}}
+      responses: {'200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Token'}}}}}
+    delete:
+      operationId: deleteToken
+      responses: {'204': {description: deleted}}
+components:
+  schemas:
+    Token:
+      type: object
+      required: [name]
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}
+        ttlDays: {type: integer, writeOnly: true}`
+
+// TestForceNewWriteOnly covers force_new for a write-only property, by each of
+// its names: the version of the write-only argument forces replacement, since
+// Terraform plans no value for the argument itself.
+func TestForceNewWriteOnly(t *testing.T) {
+	for _, entry := range []string{"ttl_days", "ttl_days_wo", "ttl_days_wo_version"} {
+		cfg := &config.Config{
+			Provider:          config.ProviderConfig{Name: "tokens", Version: "0.1.0"},
+			ResourceOverrides: []config.ResourceOverride{{Operation: "createToken", ResourceName: "token", ForceNew: []string{entry}}},
+		}
+		p, _, diags, err := BuildProviderIR([]byte(tokenSpec), cfg)
+		if err != nil || diags.HasErrors() {
+			t.Fatalf("%s: BuildProviderIR: %v %v", entry, err, diags)
+		}
+		for _, d := range diags {
+			if strings.Contains(d.Summary, "force_new") || strings.Contains(d.Summary, "replacement") {
+				t.Errorf("%s: unexpected diagnostic %+v", entry, d)
+			}
+		}
+		attrs := findResource(t, p, "token").Schema.Attributes
+		wo, _ := attrByName(attrs, "ttl_days_wo")
+		version, _ := attrByName(attrs, "ttl_days_wo_version")
+		if !wo.WriteOnly || wo.ForceNew || !version.ForceNew {
+			t.Errorf("%s: ttl_days_wo WriteOnly %v ForceNew %v, ttl_days_wo_version ForceNew %v; want only the version to force replacement",
+				entry, wo.WriteOnly, wo.ForceNew, version.ForceNew)
+		}
+	}
+}
+
+// TestNotSensitiveExtension covers x-terraform-sensitive: false on properties
+// whose names look secret: their attributes are not Sensitive, at any depth and
+// in data sources too, while other names still are.
+func TestNotSensitiveExtension(t *testing.T) {
+	spec := strings.Replace(tokenSpec, "        ttlDays: {type: integer, writeOnly: true}", `        ttlDays: {type: integer, writeOnly: true}
+        secretUris: {type: object, additionalProperties: {type: string}, x-terraform-sensitive: false}
+        clientSecret: {type: string}
+        vault:
+          type: object
+          properties:
+            secretPath: {type: string, x-terraform-sensitive: "false"}
+            password: {type: string, format: password, x-terraform-sensitive: false}`, 1)
+	cfg := &config.Config{
+		Provider:          config.ProviderConfig{Name: "tokens", Version: "0.1.0"},
+		ResourceOverrides: []config.ResourceOverride{{Operation: "createToken", ResourceName: "token", GenerateDatasource: boolPtr(true)}},
+	}
+	p, _, diags, err := BuildProviderIR([]byte(spec), cfg)
+	if err != nil || diags.HasErrors() {
+		t.Fatalf("BuildProviderIR: %v %v", err, diags)
+	}
+	check := func(kind string, attrs []ir.AttributeIR) {
+		t.Helper()
+		uris, _ := attrByName(attrs, "secret_uris")
+		secret, _ := attrByName(attrs, "client_secret")
+		vault, _ := attrByName(attrs, "vault")
+		path, _ := attrByName(vault.Schema.Attributes, "secret_path")
+		password, _ := attrByName(vault.Schema.Attributes, "password")
+		if uris.Sensitive || !secret.Sensitive || path.Sensitive || password.Sensitive {
+			t.Errorf("%s: Sensitive of secret_uris %v, client_secret %v, vault.secret_path %v, vault.password %v; want false, true, false, false",
+				kind, uris.Sensitive, secret.Sensitive, path.Sensitive, password.Sensitive)
+		}
+	}
+	check("resource", findResource(t, p, "token").Schema.Attributes)
+	found := false
+	for _, ds := range p.DataSources {
+		if ds.Name == "token" {
+			found = true
+			check("data source", ds.Schema.Attributes)
+		}
+	}
+	if !found {
+		t.Fatal("token data source missing")
 	}
 }

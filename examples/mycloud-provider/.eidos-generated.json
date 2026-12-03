@@ -557,7 +557,7 @@
     "internal/provider/data_source_list_workspaces_remote_test.go": "sha256:e5deaaaa62bff509ec3f1a2a15cd42902690c2e6b0d8666fcc5010111ac90fa8",
     "internal/provider/data_source_list_workspaces_test.go": "sha256:14ab63dda289529612a8ba2f42acd25b805d64aaa5e29b060d02e97dff335a1c",
     "internal/provider/field_rules.go": "sha256:649be6d11bd3656a867f8ea0ed5dac828b23c9e2ff7549d04dbd5fd31622786d",
-    "internal/provider/json_convert.go": "sha256:8d93f3d0c343b447e49a6999236d95680add653ff1942cd52f422bc34dc6b6b4",
+    "internal/provider/json_convert.go": "sha256:b72de2588760a09cc5329cbbea34a918a273690523dfac6b9d3df6a87d25331d",
     "internal/provider/json_state.go": "sha256:9b1a37b6ba7d0f31da9d177bb9b05b8bcbf35dd9bfa83c1a69096dfe014a9d13",
     "internal/provider/list_config.go": "sha256:60279d965c7982d43a01ccf19a8c6f8168a6476db77053c539e407433be3fa0c",
     "internal/provider/list_config_remote_test.go": "sha256:75e5dddd858c4bf68e3f40cb0a294bdb5442d1ff1db2b175d4e236772c3abf8c",

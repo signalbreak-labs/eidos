@@ -987,6 +987,10 @@ func applyResourceStateUpgradeOverride(r *ir.ResourceIR, override config.Resourc
 }
 
 func applyResourceAttributeOverrides(r *ir.ResourceIR, override config.ResourceOverride, diags *diagnostics.Diagnostics) error {
+	// Before force_new, which treats write-only attributes differently.
+	if len(override.WriteOnlyAttributes) > 0 {
+		addWriteOnlyAttributes(&r.Schema, override.WriteOnlyAttributes, r.Name, diags)
+	}
 	if len(override.ForceNew) > 0 {
 		applyForceNewOverride(&r.Schema, override.ForceNew, r.Name, diags)
 	}
@@ -1000,9 +1004,6 @@ func applyResourceAttributeOverrides(r *ir.ResourceIR, override config.ResourceO
 	}
 	if err := applyFlagOverride(r, override.SensitiveAttributes, "sensitive", diags); err != nil {
 		return err
-	}
-	if len(override.WriteOnlyAttributes) > 0 {
-		addWriteOnlyAttributes(&r.Schema, override.WriteOnlyAttributes, r.Name, diags)
 	}
 	applyExcludeOverride(r, override.ExcludeAttributes, diags)
 	return nil
@@ -1173,14 +1174,13 @@ func requestAttributes(r *ir.ResourceIR) map[string]bool {
 	if identifier == "" {
 		identifier = "id"
 	}
+	steps := map[*ir.OperationMappingIR]string{&r.CRUDMapping.Create: "create", &r.CRUDMapping.Read: "read", &r.CRUDMapping.Delete: "delete"}
+	if r.CRUDMapping.Update != nil {
+		steps[r.CRUDMapping.Update] = "update"
+	}
 	for _, m := range crudMappings(r) {
 		for _, placeholder := range PathPlaceholders(m.PathTemplate) {
-			name := m.PathBindings[placeholder]
-			for _, a := range r.Schema.Attributes {
-				if name == "" && (a.PathPlaceholder == placeholder || a.Name == placeholder || a.WireName == placeholder) {
-					name = a.Name
-				}
-			}
+			name := placeholderAttribute(r, steps[m], m, placeholder)
 			if name == "" {
 				name = identifier
 			}
@@ -1202,6 +1202,25 @@ func requestAttributes(r *ir.ResourceIR) map[string]bool {
 	return needed
 }
 
+// placeholderAttribute returns the name of the attribute that fills a
+// placeholder in the path of m, the operation of step, or "" if it is the
+// identifier. It goes in the order of the generator's resolvePathSubstitution.
+func placeholderAttribute(r *ir.ResourceIR, step string, m *ir.OperationMappingIR, placeholder string) string {
+	if name, ok := r.PathParamOverrides[step][placeholder]; ok {
+		return name
+	}
+	if name := m.PathBindings[placeholder]; name != "" {
+		return name
+	}
+	if i := slices.IndexFunc(r.Schema.Attributes, func(a ir.AttributeIR) bool { return a.PathPlaceholder == placeholder }); i >= 0 {
+		return r.Schema.Attributes[i].Name
+	}
+	if i := slices.IndexFunc(r.Schema.Attributes, func(a ir.AttributeIR) bool { return a.Name == placeholder || a.WireName == placeholder }); i >= 0 {
+		return r.Schema.Attributes[i].Name
+	}
+	return ""
+}
+
 // applyForceNewOverride marks the attributes named by a force_new override as
 // requiring replacement. Unlike the computed/sensitive overrides, force_new is
 // scoped: a bare name ("name") matches a top-level attribute only, and a nested
@@ -1209,11 +1228,18 @@ func requestAttributes(r *ir.ResourceIR) map[string]bool {
 // a bare name at every depth made a nested, optional `items[].name` force the
 // whole resource to be replaced whenever a list item was added, renamed or
 // reordered. An entry that resolves to no attribute is surfaced as a Warning
-// rather than silently ignored.
+// rather than silently ignored. A write-only attribute can also be named by
+// its _wo or _wo_version name. Terraform plans no value for it, so its version
+// forces replacement instead (ApplyWriteOnlyAttributes).
 func applyForceNewOverride(obj *ir.ObjectSchemaIR, entries []string, resourceName string, diags *diagnostics.Diagnostics) {
 	for _, entry := range entries {
 		attr, reason := resolveAttributePath(obj, entry)
+		if attr == nil {
+			attr = writeOnlyAttributeNamed(obj, entry)
+		}
 		if attr != nil {
+			// For a write-only attribute, ApplyWriteOnlyAttributes moves the
+			// flag to its <name>_wo_version.
 			attr.ForceNew = true
 			continue
 		}
@@ -1228,6 +1254,22 @@ func applyForceNewOverride(obj *ir.ObjectSchemaIR, entries []string, resourceNam
 			})
 		}
 	}
+}
+
+// writeOnlyAttributeNamed returns the write-only attribute that entry names by
+// one of the names that ApplyWriteOnlyAttributes gives it and its version
+// later ("ttl_days_wo" and "ttl_days_wo_version" for "ttl_days"), or nil.
+func writeOnlyAttributeNamed(obj *ir.ObjectSchemaIR, entry string) *ir.AttributeIR {
+	for _, suffix := range []string{"_wo_version", "_wo"} {
+		base, ok := strings.CutSuffix(strings.TrimSpace(entry), suffix)
+		if !ok {
+			continue
+		}
+		if attr, _ := resolveAttributePath(obj, base); attr != nil && attr.WriteOnly {
+			return attr
+		}
+	}
+	return nil
 }
 
 // applyUseStateForUnknownOverride adds a UseStateForUnknown plan modifier to

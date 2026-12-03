@@ -2879,6 +2879,69 @@ func TestApplyOverrides_PathParams(t *testing.T) {
 	}
 }
 
+// TestApplyOverrides_ExcludeAttributeReplacedByPathParams covers an attribute
+// whose placeholder path_params binds to another attribute in every request:
+// the URLs no longer contain its value, so exclude_attributes removes it.
+func TestApplyOverrides_ExcludeAttributeReplacedByPathParams(t *testing.T) {
+	provider := &ir.ProviderIR{
+		Resources: []ir.ResourceIR{{
+			Name:            "member",
+			TypeName:        "member",
+			SourceOperation: "createMember",
+			IDAttribute:     "user_id",
+			Schema: ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+				{Name: "id", Required: true, PathParam: true, PathPlaceholder: "id", Schema: ir.SchemaIR{Type: ir.TypeString}},
+				{Name: "project_id", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+				{Name: "user_id", Required: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+			}},
+			CRUDMapping: ir.CRUDMappingIR{
+				Create: ir.OperationMappingIR{Method: "POST", PathTemplate: "/v1/projects/{id}/members"},
+				Read:   ir.OperationMappingIR{Method: "GET", PathTemplate: "/v1/projects/{id}/members/{userId}"},
+				Delete: ir.OperationMappingIR{Method: "DELETE", PathTemplate: "/v1/projects/{id}/members/{userId}"},
+			},
+		}},
+	}
+	override := config.ResourceOverride{
+		Operation:         "createMember",
+		ExcludeAttributes: []string{"id"},
+		PathParams: map[string]map[string]string{
+			"create": {"id": "project_id"},
+			"read":   {"id": "project_id", "userId": "user_id"},
+			"delete": {"id": "project_id", "userId": "user_id"},
+		},
+	}
+	cfg := &config.Config{
+		Provider:          config.ProviderConfig{Name: "test", Version: "0.0.1"},
+		ResourceOverrides: []config.ResourceOverride{override},
+	}
+	diags := &diagnostics.Diagnostics{}
+	if err := ApplyOverridesWithDiagnostics(provider, cfg, diags); err != nil {
+		t.Fatalf("ApplyOverridesWithDiagnostics() error = %v", err)
+	}
+	if _, ok := findAttr(provider.Resources[0].Schema.Attributes, "id"); ok {
+		t.Errorf("id is still in the schema: %+v (diagnostics %v)", provider.Resources[0].Schema.Attributes, *diags)
+	}
+	for _, d := range *diags {
+		if strings.Contains(d.Summary, "exclude_attributes") {
+			t.Errorf("unexpected diagnostic: %+v", d)
+		}
+	}
+
+	// Without the delete binding, {id} of the delete is still filled from id.
+	provider.Resources[0].Schema.Attributes = append(provider.Resources[0].Schema.Attributes,
+		ir.AttributeIR{Name: "id", Required: true, PathParam: true, PathPlaceholder: "id", Schema: ir.SchemaIR{Type: ir.TypeString}})
+	provider.Resources[0].PathParamOverrides = nil
+	delete(override.PathParams, "delete")
+	cfg.ResourceOverrides = []config.ResourceOverride{override}
+	*diags = nil
+	if err := ApplyOverridesWithDiagnostics(provider, cfg, diags); err != nil {
+		t.Fatalf("ApplyOverridesWithDiagnostics() error = %v", err)
+	}
+	if _, ok := findAttr(provider.Resources[0].Schema.Attributes, "id"); !ok {
+		t.Error("id was removed although the delete URL contains its value")
+	}
+}
+
 func TestApplyOverrides_PathParamsValidation(t *testing.T) {
 	provider := &ir.ProviderIR{
 		Resources: []ir.ResourceIR{{

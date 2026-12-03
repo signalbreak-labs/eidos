@@ -146,6 +146,10 @@ func collectSchemaWireNames(s ir.SchemaIR, prefix string, out map[string]string)
 			names = append(names, attr.Name)
 		}
 		out[strings.TrimSuffix(prefix, ".")+"#union"] = strings.Join(names, ",")
+		if s.CutAlternatives {
+			// The other alternatives recurse too deeply to be in the schema.
+			out[strings.TrimSuffix(prefix, ".")+"#cut"] = "true"
+		}
 	}
 	collectObjectWireNames(ir.ObjectSchemaIR{Attributes: s.Attributes, Blocks: s.Blocks}, prefix, out)
 }

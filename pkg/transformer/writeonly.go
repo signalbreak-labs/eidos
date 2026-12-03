@@ -64,16 +64,26 @@ func applyWriteOnly(obj *ir.ObjectSchemaIR, path, obstacle string, diags *diagno
 
 		companionName := attr.Name + "_version"
 		if _, exists := seen[companionName]; exists {
+			if attr.ForceNew {
+				warn(diags, "Write-only attribute cannot force replacement", fmt.Sprintf(
+					"%q is write-only and forces replacement, but the name of its version attribute %q is in use. "+
+						"Terraform plans no value for a write-only attribute, so a change of it does not replace the object.",
+					path+attr.Name, path+companionName))
+			}
 			continue
 		}
 		seen[companionName] = struct{}{}
 
+		// Terraform plans no value for a write-only attribute, so a change
+		// can only force replacement through the version.
+		result[len(result)-1].ForceNew = false
 		result = append(result, ir.AttributeIR{
 			Name:        companionName,
 			Description: fmt.Sprintf("Increment this value when %s changes.", attr.Name),
 			Optional:    true,
 			Schema:      ir.SchemaIR{Type: ir.TypeInt},
 			VersionOf:   attr.Name,
+			ForceNew:    attr.ForceNew,
 		})
 	}
 

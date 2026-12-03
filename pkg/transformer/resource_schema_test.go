@@ -947,7 +947,7 @@ func TestDescriptionsReachAttributes(t *testing.T) {
 		// must not end up describing the surviving required attribute.
 		obj := DataSourceSchema(Operation{
 			Method: MethodGet,
-			Path:   "/projects/{id}/state",
+			Path:   "/projects/{id}",
 			Parameters: []Parameter{
 				{Name: "id", In: "path", Required: true, Type: "string", Description: "The project identifier."},
 				{Name: "ID", In: "query", Type: "string", Description: "Deprecated uppercase alias."},

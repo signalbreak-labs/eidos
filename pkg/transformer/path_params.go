@@ -94,7 +94,8 @@ func (s pathSlot) fixedParameter(c ResourceCRUD) bool {
 }
 
 // attribute returns the index of the attribute that supplies the parent's
-// parameter, or -1. It is the one added for it, or the one of its name.
+// parameter, or -1. It is the one that addParentAttributes marked for it, or the
+// one of its name.
 func (s pathSlot) attribute(attrs []ir.AttributeIR) int {
 	for _, name := range s.names {
 		if i := slices.IndexFunc(attrs, func(a ir.AttributeIR) bool { return a.PathPlaceholder == name }); i >= 0 {
@@ -109,6 +110,19 @@ func (s pathSlot) attribute(attrs []ir.AttributeIR) int {
 	return -1
 }
 
+// attributeNames returns the names that the attribute for the parameter can
+// have, in the order addParentAttributes tries them. A generic name belongs to
+// the resource itself, so the parent's is always qualified: {id} after
+// "projects" is project_id.
+func (s pathSlot) attributeNames() []string {
+	name := SanitizeAttributeName(s.names[0])
+	qualified := qualifiedParentName(s.literal, name)
+	if slices.Contains(genericNames, name) || qualified == name {
+		return []string{qualified}
+	}
+	return []string{name, qualified}
+}
+
 func attributeIndex(attrs []ir.AttributeIR, name string) int {
 	return slices.IndexFunc(attrs, func(a ir.AttributeIR) bool { return a.Name == name })
 }
@@ -117,10 +131,7 @@ func attributeIndex(attrs []ir.AttributeIR, name string) int {
 // parameter whose own name is taken: {id} after "projects" is project_id.
 func qualifiedParentName(literal, name string) string {
 	parent := SingularName(literal)
-	if parent == "" {
-		return name
-	}
-	if parent == name {
+	if parent == "" || parent == name {
 		return "parent_" + name
 	}
 	return SanitizeAttributeName(parent + "_" + name)
@@ -130,39 +141,37 @@ func qualifiedParentName(literal, name string) string {
 // parameter of the resource's parents. It forces replacement, because a change
 // moves the resource to another parent.
 //
-// A property of the same name and type is that attribute, unless its name is a
-// generic one. Otherwise an attribute is added that only fills the URL.
+// The attribute is the property of its name (pathSlot.attributeNames) if it has
+// the parameter's type and does not identify the resource. Otherwise an
+// attribute is added that only fills the URL. An attribute that is not named
+// after the parameter records it in PathPlaceholder.
 func addParentAttributes(attrs []ir.AttributeIR, c ResourceCRUD, requestSpec *SchemaSpec, childRead bool) []ir.AttributeIR {
 	if childRead {
 		return attrs // reconcileOperationParameters added them all
 	}
 	parents, own := resourceSlots(c)
+	claimed := map[string]bool{}
 	for _, slot := range parents {
 		if slot.fixedParameter(c) {
 			continue
 		}
-		name := SanitizeAttributeName(slot.names[0])
 		param := pathParameterNamed([]*Operation{c.Read, c.Update, c.Delete, c.Create}, slot.names[0])
 		param.In, param.Name = "path", slot.names[0]
 		schema := parameterSchema(param, nil)
-		identifies := slices.ContainsFunc(own, func(s pathSlot) bool {
-			return slices.ContainsFunc(s.names, func(n string) bool { return SanitizeAttributeName(n) == name })
-		})
-		if i := attributeIndex(attrs, name); i >= 0 {
+		name, i := parentAttribute(attrs, slot, own, schema.Type, claimed)
+		claimed[name] = true
+		if i >= 0 {
 			attr := &attrs[i]
-			if !identifies && !slices.Contains(genericNames, name) && attr.Schema.Type != "" && attr.Schema.Type == schema.Type {
-				attr.Required, attr.Optional, attr.Computed = true, false, false
-				attr.RequestInput, attr.ForceNew = true, true
-				attr.PathParam = attr.PathParam || !acceptsProperty(requestSpec, name)
-				if attr.Description == "" {
-					attr.Description = param.Description
-				}
-				continue
+			attr.Required, attr.Optional, attr.Computed = true, false, false
+			attr.RequestInput, attr.ForceNew = true, true
+			attr.PathParam = attr.PathParam || !acceptsProperty(requestSpec, name)
+			if name != SanitizeAttributeName(slot.names[0]) {
+				attr.PathPlaceholder = slot.names[0]
 			}
-			name = qualifiedParentName(slot.literal, name)
-			if attributeIndex(attrs, name) >= 0 {
-				continue
+			if attr.Description == "" {
+				attr.Description = param.Description
 			}
+			continue
 		}
 		attrs = append(attrs, ir.AttributeIR{
 			Name:            name,
@@ -176,6 +185,32 @@ func addParentAttributes(attrs []ir.AttributeIR, c ResourceCRUD, requestSpec *Sc
 		})
 	}
 	return attrs
+}
+
+// parentAttribute returns the name of the attribute that supplies the parameter
+// of a parent, and its index if there is one already. It is the first of the
+// slot's names that no attribute has, or whose attribute can hold the value. An
+// attribute can if it has the parameter's type (typ), another parent does not
+// use it, and it does not identify the resource itself.
+func parentAttribute(attrs []ir.AttributeIR, slot pathSlot, own []pathSlot, typ ir.PrimitiveType, claimed map[string]bool) (string, int) {
+	names := slot.attributeNames()
+	for _, name := range names {
+		i := attributeIndex(attrs, name)
+		if i < 0 {
+			return name, -1
+		}
+		identifies := slices.ContainsFunc(own, func(s pathSlot) bool {
+			return slices.ContainsFunc(s.names, func(n string) bool { return SanitizeAttributeName(n) == name })
+		})
+		if !claimed[name] && !identifies && attrs[i].Schema.Type != "" && attrs[i].Schema.Type == typ {
+			return name, i
+		}
+	}
+	used := nameSet{}
+	for _, a := range attrs {
+		used.add(a.Name)
+	}
+	return used.unused(names[len(names)-1]), -1
 }
 
 // hasProperty reports whether an object has a property for this attribute.

@@ -24,6 +24,33 @@ func TestApplyWriteOnlyAttributesEmpty(t *testing.T) {
 	}
 }
 
+// TestApplyWriteOnlyAttributesForceNew covers a write-only attribute that
+// forces replacement: Terraform plans no value for it, so its version does.
+func TestApplyWriteOnlyAttributesForceNew(t *testing.T) {
+	obj := &ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+		{Name: "ttl_days", Optional: true, WriteOnly: true, ForceNew: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
+	}}
+	var diags diagnostics.Diagnostics
+	ApplyWriteOnlyAttributesWithDiagnostics(obj, &diags)
+	if len(obj.Attributes) != 2 || len(diags) != 0 {
+		t.Fatalf("attributes %+v, diagnostics %v", obj.Attributes, diags)
+	}
+	if wo, version := obj.Attributes[0], obj.Attributes[1]; wo.ForceNew || !version.ForceNew || version.Name != "ttl_days_wo_version" {
+		t.Errorf("ttl_days_wo ForceNew %v, %s ForceNew %v; want only the version to force replacement", wo.ForceNew, version.Name, version.ForceNew)
+	}
+
+	// Without a version attribute of its own, the flag would do nothing.
+	obj = &ir.ObjectSchemaIR{Attributes: []ir.AttributeIR{
+		{Name: "ttl_days", Optional: true, WriteOnly: true, ForceNew: true, Schema: ir.SchemaIR{Type: ir.TypeInt}},
+		{Name: "ttl_days_wo_version", Optional: true, Schema: ir.SchemaIR{Type: ir.TypeString}},
+	}}
+	diags = nil
+	ApplyWriteOnlyAttributesWithDiagnostics(obj, &diags)
+	if len(diags) != 1 || !strings.Contains(diags[0].Summary, "cannot force replacement") {
+		t.Errorf("diagnostics = %v, want a warning that the attribute cannot force replacement", diags)
+	}
+}
+
 func TestApplyWriteOnlyAttributesSimple(t *testing.T) {
 	obj := &ir.ObjectSchemaIR{
 		Attributes: []ir.AttributeIR{
