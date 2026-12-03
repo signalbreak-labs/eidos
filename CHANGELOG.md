@@ -7,6 +7,13 @@ from the [Conventional Commits](https://www.conventionalcommits.org/) of each
 release, and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1](https://github.com/signalbreak-labs/eidos/compare/v0.12.0...v0.12.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* v0.12 bug report fixes ([f4e433e](https://github.com/signalbreak-labs/eidos/commit/f4e433ea89bec22dd8d1657334da15f1865469e9))
+
 ## [0.12.0](https://github.com/signalbreak-labs/eidos/compare/v0.11.0...v0.12.0) (2026-12-02)
 
 
