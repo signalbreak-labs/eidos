@@ -7,6 +7,13 @@ from the [Conventional Commits](https://www.conventionalcommits.org/) of each
 release, and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2](https://github.com/signalbreak-labs/eidos/compare/v0.12.1...v0.12.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** bump the go-minor-patch group with 2 updates ([#97](https://github.com/signalbreak-labs/eidos/issues/97)) ([38afbb8](https://github.com/signalbreak-labs/eidos/commit/38afbb8bf1dfd8c32a5b2f2e9b93d1b9a3c2f0bb))
+
 ## [0.12.1](https://github.com/signalbreak-labs/eidos/compare/v0.12.0...v0.12.1) (2026-12-03)
 
 
