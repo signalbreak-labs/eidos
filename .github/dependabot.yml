@@ -1,20 +1,53 @@
 version: 2
 
+# Patch and minor updates are grouped into one PR per ecosystem, so a week's
+# bumps cost one CI run instead of one each. Major updates stay separate PRs.
+# .github/workflows/dependabot-auto-merge.yml merges the grouped Actions and Go
+# module PRs once CI passes; everything else waits for a person.
+#
+# Commit prefixes decide whether release-please cuts a release
+# (release-please-config.json): `fix(deps)` for Go modules, which are compiled
+# into the eidos binary, so a dependency fix ships as a patch release;
+# `build(deps)` for CI and the image base, which do not change the binary.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-
-  - package-ecosystem: "docker"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    groups:
+      actions-minor-patch:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    commit-message:
+      prefix: "fix"
+      include: "scope"
+    groups:
+      go-minor-patch:
+        update-types: ["minor", "patch"]
+
+  # The Dockerfile's golang image pins the same Go release as go.mod's
+  # `toolchain` line, and the two must move together (see the Dockerfile).
+  # Dependabot cannot edit go.mod's toolchain line, so new Go minor and major
+  # releases are ignored here and bumped by hand with go.mod. Patch releases
+  # and digest refreshes still open a PR, as a reminder; they are never
+  # auto-merged.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    ignore:
+      - dependency-name: "golang"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
