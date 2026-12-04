@@ -33,6 +33,13 @@ updates:
     groups:
       go-minor-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      # pflag 1.1.0 prints every bool flag in help as `--flag[=true|false]`,
+      # which changes eidos' help output and fails TestDocs_CommandsAndFlags,
+      # and so would block the whole group. Held until that display can be
+      # turned off (spf13/pflag#454) or the docs adopt it.
+      - dependency-name: "github.com/spf13/pflag"
+        versions: [">= 1.1.0"]
 
   # The Dockerfile's golang image pins the same Go release as go.mod's
   # `toolchain` line, and the two must move together (see the Dockerfile).
