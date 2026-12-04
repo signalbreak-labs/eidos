@@ -4,22 +4,25 @@ on:
   push:
     branches:
       - main
-      - initiative/**
-      - epic/**
-  # Run CI on pull requests from any branch (including Brehon worker branches and
-  # forks). The workflow only needs the actions:write permission to upload build
-  # artifacts; secrets are not exposed to fork PRs by default.
+  # Run CI on pull requests from any branch, forks included. Secrets are not
+  # exposed to fork PRs, and nothing below needs them to pass.
   pull_request:
     branches:
       - '**'
+  # Weekly run on main: govulncheck reports new advisories against unchanged
+  # code, and the e2e jobs download Terraform, so either can start failing
+  # without a commit. This surfaces that before it lands on an unrelated PR.
+  schedule:
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
 
 # Cancel superseded runs on the same ref. PRs cancel in progress; pushes to
-# long-lived branches run to completion so a green run is always recorded.
+# main run to completion so a green run is always recorded. The event is part
+# of the group so the weekly run never replaces a queued push run on main.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -52,9 +55,6 @@ jobs:
   build-and-test:
     name: Build and Test
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -102,23 +102,11 @@ jobs:
           git add --intent-to-add -- examples/mycloud-provider/
           git diff --exit-code -- examples/mycloud-provider/
 
-      # upload-artifact needs actions:write, which fork PRs don't get (their
-      # token is read-only), so the upload would fail and redden external
-      # contributors' PRs. Skip it on fork PRs; the Codecov step below still
-      # runs (tokenless, fail_ci_if_error: false).
-      - name: Upload coverage artifact
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: coverage-report
-          path: coverage.out
-          if-no-files-found: error
-
       # Upload coverage with the CODECOV_TOKEN repository secret (Codecov's
       # token-based flow; the app install provides the same repo activation).
-      # Fork PRs cannot read secrets, so the action falls back to tokenless
-      # there; fail_ci_if_error stays false so coverage reporting never gates
-      # the build for external contributors.
+      # Fork and Dependabot PRs cannot read it, so the action falls back to
+      # tokenless there; fail_ci_if_error stays false so coverage reporting
+      # never gates the build.
       - name: Upload to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         with:
@@ -160,6 +148,8 @@ jobs:
   # output to decide whether the expensive GoReleaser snapshot run is needed.
   changes:
     name: Detect changes
+    # A scheduled run has no change set; release-tooling is skipped with it.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     # dorny/paths-filter calls the pull-request files API on pull_request
     # events, which requires pull-requests: read on the token. Without it the
@@ -237,16 +227,8 @@ jobs:
   # ubuntu, so compile-check every target platform to catch OS/Arch-specific
   # breakage (e.g. runtime.GOOS conditionals) before it reaches a user.
   cross-build:
-    name: Cross-build (${{ matrix.goos }}/${{ matrix.goarch }})
+    name: Cross-build
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        goos: [linux, darwin, windows]
-        goarch: [amd64, arm64]
-        exclude:
-          - goos: windows
-            goarch: arm64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -257,12 +239,27 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build
-        run: GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 go build -o /dev/null ./cmd/eidos
-
-      # vet type-checks the _test.go files too, which the build above skips.
-      - name: Vet (including tests)
-        run: GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 go vet ./...
+      # The targets of .goreleaser.yml. vet type-checks the _test.go files
+      # too, which the build skips. One job loops over the targets because a
+      # job per target spent most of its time on setup. Every target runs even
+      # after one fails, so the log names each broken one.
+      - name: Build and vet each target
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          failed=""
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            echo "::group::${target}"
+            export GOOS="${target%/*}" GOARCH="${target#*/}"
+            if ! { go build -o /dev/null ./cmd/eidos && go vet ./...; }; then
+              failed="${failed} ${target}"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "${failed}" ]; then
+            echo "::error::Cross-build failed for:${failed}"
+            exit 1
+          fi
 
   # cross-build only compiles. Path handling (write mode, --force cleanup,
   # relative-file $ref resolution) depends on the filesystem, so run the
@@ -270,8 +267,6 @@ jobs:
   test-os:
     name: Filesystem tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Windows is informational until it has a recorded green run; macOS gates.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -294,7 +289,7 @@ jobs:
 
   # govulncheck checks the dependency graph against the Go vulnerability
   # database (gosec in golangci-lint is pattern-based and does not see this).
-  # If it becomes noisy on upstream CVEs, move it to a scheduled workflow.
+  # The weekly scheduled run catches advisories published between PRs.
   vuln:
     name: Vulnerability scan
     runs-on: ubuntu-latest

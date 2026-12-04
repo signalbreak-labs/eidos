@@ -1,44 +1,131 @@
 name: Dependabot auto-merge
 
-# Auto-merges green dependabot PRs so routine dependency updates land without a
-# human. Uses the signalbreak-release-bot app token (not GITHUB_TOKEN) so the
-# merge is authorized by an identity on the main ruleset's bypass list.
+# Merges Dependabot's patch and minor updates of GitHub Actions and Go modules
+# once CI has passed on them, so routine dependency updates land without a
+# human. Left for a person: major updates, Docker image updates (the golang
+# image moves with go.mod's toolchain line, by hand), and any update that
+# changes go.mod's `go` or `toolchain` directive.
 #
-# `pull_request_target` is required: dependabot PRs from a fork of a private
-# repo cannot run normal pull_request workflows with secrets. The only thing
-# this workflow does with the PR is read its metadata and enable auto-merge —
-# it never checks out or executes PR code, so the target event is safe here.
-on: pull_request_target
+# Trigger: workflow_run fires when CI completes on a Dependabot branch, so the
+# whole CI run gates the merge without a job polling for it, and no other PR
+# starts this workflow. workflow_run runs the default-branch copy of this file
+# with the repository's secrets; it never checks out or runs PR code, and only
+# reads PR metadata through the API.
+#
+# Merge: the main ruleset requires a code-owner review, which a bot cannot
+# give, and GitHub's auto-merge waits for every requirement. The
+# signalbreak-release-bot app is on the ruleset's bypass list for pull
+# requests, so the job merges with its token, and `--admin` uses the bypass.
+# The bypass skips the required status checks as well, so the trigger
+# condition (CI concluded success) is the gate, and --match-head-commit merges
+# only the commit CI tested. Merges pushed with the app token trigger
+# release-please on main, which GITHUB_TOKEN pushes would not.
+#
+# GitHub refuses a GitHub App's merge that changes .github/workflows/ unless
+# the app has the Workflows permission, which GitHub Actions updates need.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches:
+      - "dependabot/github_actions/**"
+      - "dependabot/go_modules/**"
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
+
+# A rebase of the Dependabot branch starts a new CI run; only the newest one
+# can merge (--match-head-commit refuses the others anyway).
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
 
 jobs:
-  auto-merge:
-    # Check the PR author, not only the actor: github.actor is whoever
-    # triggered this event. Requiring both also skips a Dependabot PR after
-    # someone else pushes to its branch.
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+  merge:
+    name: Merge
+    # workflow_run.actor pushed the commit CI ran on: requiring dependabot[bot]
+    # skips the branch once someone else has pushed to it. The repository
+    # check skips fork PRs whose branch is named dependabot/... .
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
+      # Anything this step does not recognize as a patch or minor update made
+      # only by Dependabot is left open with a notice, not a failure.
+      - name: Check the update
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "::notice title=Not auto-merged::$1"
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          prs=$(gh pr list --repo "$REPO" --head "$HEAD_BRANCH" --state open \
+            --json number,author,headRefOid)
+          [ "$(jq length <<<"$prs")" -eq 1 ] || skip "no single open PR for $HEAD_BRANCH"
+          pr=$(jq -r '.[0].number' <<<"$prs")
+          [ "$(jq -r '.[0].author.login' <<<"$prs")" = "app/dependabot" ] ||
+            skip "#$pr was not opened by Dependabot"
+          [ "$(jq -r '.[0].headRefOid' <<<"$prs")" = "$HEAD_SHA" ] ||
+            skip "#$pr has commits CI has not finished testing"
+
+          authors=$(gh api "repos/$REPO/pulls/$pr/commits" --paginate \
+            --jq '.[].author.login' | sort -u | paste -sd, -)
+          [ "$authors" = "dependabot[bot]" ] || skip "#$pr has commits by $authors"
+
+          # Dependabot writes one update-type line per updated dependency into
+          # the commit message (the metadata dependabot/fetch-metadata reads).
+          msg=$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq .commit.message)
+          types=$(grep -oE 'update-type: version-update:semver-[a-z]+' <<<"$msg" |
+            sed 's/.*semver-//' | sort -u | paste -sd' ' - || true)
+          [ -n "$types" ] || skip "#$pr has no update-type metadata"
+          for t in $types; do
+            case "$t" in
+              patch | minor) ;;
+              *) skip "#$pr includes a $t update" ;;
+            esac
+          done
+
+          # A dependency that needs a newer Go makes Dependabot raise go.mod's
+          # go/toolchain directives, which CI builds with: never unreviewed.
+          gomod=$(gh api "repos/$REPO/pulls/$pr/files" --paginate \
+            --jq '.[] | select(.filename == "go.mod") | .patch')
+          if grep -qE '^[-+](go|toolchain) ' <<<"$gomod"; then
+            skip "#$pr changes go.mod's go or toolchain directive"
+          fi
+
+          echo "Merging #$pr ($types)"
+          {
+            echo "merge=true"
+            echo "pr=$pr"
+          } >> "$GITHUB_OUTPUT"
+
+      # client-id also takes the numeric app ID: the action uses the value as
+      # the JWT issuer, and GitHub accepts either ID there.
       - name: Get GitHub App token
+        if: steps.check.outputs.merge == 'true'
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ vars.RELEASE_PLEASE_APP_ID }}
+          client-id: ${{ vars.RELEASE_PLEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
 
-      - name: Fetch dependabot metadata
-        id: meta
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-
-      # Auto-merge patch and minor updates only; drop the `update-type` gate to
-      # also auto-merge major bumps.
-      - name: Enable auto-merge
-        if: ${{ steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor' }}
-        uses: peter-evans/enable-pull-request-automerge@a660677d5469627102a1c1e11409dd063606628d # v3.0.0
-        with:
-          token: ${{ steps.app-token.outputs.token }}
-          pull-request-number: ${{ github.event.pull_request.number }}
-          merge-method: squash
+      - name: Merge
+        if: steps.check.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.check.outputs.pr }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: gh pr merge "$PR" --repo "$REPO" --squash --admin --match-head-commit "$HEAD_SHA"
