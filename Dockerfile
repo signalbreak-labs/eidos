@@ -20,7 +20,7 @@
 # digest (the multi-arch index). Bump go.mod and both FROM lines together.
 
 # --- builder: compile the eidos binary from source ---
-FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS builder
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
 
 # buildx sets TARGETOS/TARGETARCH per platform; Go cross-compiles natively, so a
 # linux/arm64 image builds on an amd64 runner without emulating the Go toolchain.
@@ -41,7 +41,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/eidos ./cmd/eidos
 
 # --- runtime: Go toolchain + GoReleaser + eidos ---
-FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS runtime
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS runtime
 
 # GoReleaser version is pinned to match the Release workflow's
 # goreleaser-action version, so the image's goreleaser matches what eidos
